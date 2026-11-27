@@ -256,6 +256,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleNodeDelete)
 	case "/api/nodes/import":
 		s.requirePost(w, r, s.handleNodesImport)
+	case "/api/nodes/disconnect-draining":
+		s.requirePost(w, r, s.handleDisconnectDraining)
 	case "/api/nodes/qr":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -865,6 +867,24 @@ func (s *uiServer) handleClearLogs(w http.ResponseWriter, r *http.Request) {
 	s.eng.ClearLogs()
 	s.setToast("运行日志已清空", false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handleDisconnectDraining(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID uint64 `json:"id"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+	closed := s.eng.DisconnectDrainingNode(req.ID)
+	if closed {
+		s.setToast("已断开旧节点保留连接", false)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"closed":         closed,
+		"draining_nodes": s.eng.DrainingNodes(),
+	})
 }
 
 func (s *uiServer) handleDiagnostic(w http.ResponseWriter, r *http.Request) {

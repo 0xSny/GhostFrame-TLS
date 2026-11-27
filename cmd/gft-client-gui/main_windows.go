@@ -117,11 +117,7 @@ func main() {
 	eng.Logf("Kestrel Pro %s (Kestrel-RTC) native desktop initialized", client.Version)
 
 	if *autoConnect || eng.ShouldAutoConnect() {
-		go func() {
-			if err := eng.Connect(); err != nil {
-				_, _ = eng.RecoverSystemProxyIfDirty()
-			}
-		}()
+		eng.StartAutoConnectLoop()
 	}
 
 	runErr := winui.RunWithOptions(eng, winui.RunOptions{StartHidden: *trayMode})

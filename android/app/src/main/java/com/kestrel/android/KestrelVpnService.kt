@@ -47,7 +47,9 @@ class KestrelVpnService : VpnService(), SocketProtector {
             val active = nm.activeNotifications.any { it.id == NOTIFICATION_ID }
             if (!active) return
             val label = when (phase) {
+                KestrelTunnelPhase.CORE_READY -> "本地代理已就绪 (Core 模式)"
                 KestrelTunnelPhase.PROTECTED -> "VPN 已保护 · ${remark.ifBlank { "Kestrel-RTC" }}"
+                KestrelTunnelPhase.RECOVERING -> "系统已接管 · 上游恢复中 (${lastErr.take(32)})"
                 KestrelTunnelPhase.LINK_CONNECTING -> "系统已接管 · 链路连接中..."
                 KestrelTunnelPhase.SYSTEM_CAPTURED -> "系统已接管 · 准备隧道..."
                 KestrelTunnelPhase.FAILED -> "链路异常 (${lastErr.take(40)})"
@@ -108,12 +110,6 @@ class KestrelVpnService : VpnService(), SocketProtector {
                 val route = intent.getStringExtra(EXTRA_ROUTE_MODE) ?: "rule"
                 val ipv6 = intent.getBooleanExtra(EXTRA_ENABLE_IPV6, false)
                 val remark = intent.getStringExtra(EXTRA_NODE_REMARK) ?: ""
-                prefs.edit()
-                    .putString(KEY_LAST_VPN_CFG, cfg)
-                    .putString(KEY_LAST_VPN_ROUTE, route)
-                    .putBoolean(KEY_LAST_VPN_IPV6, ipv6)
-                    .putString(KEY_LAST_VPN_REMARK, remark)
-                    .apply()
                 worker.execute {
                     handleReload(cfg, route, ipv6, remark)
                 }
@@ -224,7 +220,15 @@ class KestrelVpnService : VpnService(), SocketProtector {
             Mobile.setSocketProtector(this)
             val relEnv = parseEnvelope(Mobile.reloadEngineJSON(configJson))
             if (!relEnv.first) {
-                KestrelRuntime.onServiceError(relEnv.second.ifBlank { "热重载失败" })
+                val errMsg = relEnv.second.ifBlank { "热重载失败" }
+                if (errMsg.contains("rollback failed", ignoreCase = true)) {
+                    shutdownTunnel()
+                    KestrelRuntime.onServiceError(errMsg)
+                    stopForegroundCompat()
+                    stopSelf()
+                } else {
+                    KestrelRuntime.showToast(errMsg)
+                }
                 return
             }
 
@@ -236,15 +240,29 @@ class KestrelVpnService : VpnService(), SocketProtector {
                 establishAndAttachTun(enableIPv6)
                 activeEnableIPv6 = enableIPv6
             }
+
+            // Commit recovery prefs ONLY after both Go engine reload and required TUN setup succeed.
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(KEY_VPN_USER_STOPPED, false)
+                .putString(KEY_LAST_VPN_CFG, configJson)
+                .putString(KEY_LAST_VPN_ROUTE, routeMode)
+                .putBoolean(KEY_LAST_VPN_IPV6, enableIPv6)
+                .putString(KEY_LAST_VPN_REMARK, remark)
+                .apply()
+
             KestrelRuntime.onServiceStarted(remark)
             val label = if (routeMode == KestrelRouteMode.CORE.rawValue) {
-                "本地代理运行中 (Core 模式)"
+                "本地代理已就绪 (Core 模式)"
             } else {
                 "系统已接管 · 链路连接中..."
             }
             updateNotification(label)
         } catch (t: Throwable) {
-            KestrelRuntime.onServiceError(t.message ?: "热重载异常")
+            val msg = t.message ?: "热重载异常"
+            shutdownTunnel()
+            KestrelRuntime.onServiceError(msg)
+            stopForegroundCompat()
+            stopSelf()
         }
     }
 

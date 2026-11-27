@@ -19,14 +19,14 @@ import (
 
 const (
 	dnsCacheCap    = 1024
-	dnsCacheMinTTL = 30 * time.Second
 	dnsCacheMaxTTL = 300 * time.Second
 )
 
 type dnsCacheItem struct {
-	key     string
-	resp    []byte
-	expires time.Time
+	key      string
+	resp     []byte
+	storedAt time.Time
+	expires  time.Time
 }
 
 // SplitDNSServer serves non-leaking UDP + TCP DNS for side-router transparent mode.
@@ -48,6 +48,7 @@ type SplitDNSServer struct {
 	cacheMu sync.Mutex
 	lru     *list.List
 	entries map[string]*list.Element
+	nowFn   func() time.Time
 
 	queries    atomic.Uint64
 	directHits atomic.Uint64
@@ -65,6 +66,7 @@ func NewSplitDNSServer(addr string, eng *client.Engine, directDNS []string, filt
 		closed:    make(chan struct{}),
 		lru:       list.New(),
 		entries:   make(map[string]*list.Element, 256),
+		nowFn:     time.Now,
 	}
 	s.filterAAAA.Store(filterAAAA)
 	return s
@@ -278,7 +280,7 @@ func (s *SplitDNSServer) HandlePacket(req []byte) []byte {
 	case client.ActionDirect:
 		s.directHits.Add(1)
 		if qtype == 1 && len(smartWireResp) >= 12 {
-			s.cachePut(cacheKey, smartWireResp, dnsCacheMinTTL)
+			s.cachePut(cacheKey, smartWireResp)
 			return smartWireResp
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -287,7 +289,7 @@ func (s *SplitDNSServer) HandlePacket(req []byte) []byte {
 		if err != nil || len(resp) < 12 {
 			return buildRCodeResponse(req, qEnd, 2) // SERVFAIL
 		}
-		s.cachePut(cacheKey, resp, dnsCacheMinTTL)
+		s.cachePut(cacheKey, resp)
 		return resp
 
 	default:
@@ -298,7 +300,7 @@ func (s *SplitDNSServer) HandlePacket(req []byte) []byte {
 		if err != nil || len(resp) < 12 {
 			return buildRCodeResponse(req, qEnd, 2) // SERVFAIL (never leak to local ISP DNS)
 		}
-		s.cachePut(cacheKey, resp, 120*time.Second)
+		s.cachePut(cacheKey, resp)
 		return resp
 	}
 }
@@ -371,8 +373,15 @@ func (s *SplitDNSServer) queryDirectConcurrent(ctx context.Context, req []byte, 
 	return nil, lastErr
 }
 
+func (s *SplitDNSServer) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
 func (s *SplitDNSServer) cacheGet(key string, txID []byte) ([]byte, bool) {
-	now := time.Now()
+	now := s.now()
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	el, ok := s.entries[key]
@@ -380,43 +389,56 @@ func (s *SplitDNSServer) cacheGet(key string, txID []byte) ([]byte, bool) {
 		return nil, false
 	}
 	item := el.Value.(*dnsCacheItem)
-	if now.After(item.expires) {
+	if !now.Before(item.expires) {
+		s.lru.Remove(el)
+		delete(s.entries, key)
+		return nil, false
+	}
+	elapsedSec := uint32(0)
+	if d := now.Sub(item.storedAt); d > 0 {
+		elapsedSec = uint32(d / time.Second)
+	}
+	cp := make([]byte, len(item.resp))
+	copy(cp, item.resp)
+	if minRem, ok := processDNSTTLs(cp, elapsedSec, true); !ok || minRem == 0 {
 		s.lru.Remove(el)
 		delete(s.entries, key)
 		return nil, false
 	}
 	s.lru.MoveToFront(el)
-	cp := make([]byte, len(item.resp))
-	copy(cp, item.resp)
 	if len(cp) >= 2 && len(txID) >= 2 {
 		cp[0], cp[1] = txID[0], txID[1]
 	}
 	return cp, true
 }
 
-func (s *SplitDNSServer) cachePut(key string, resp []byte, ttl time.Duration) {
+func (s *SplitDNSServer) cachePut(key string, resp []byte) {
 	if len(resp) < 12 {
 		return
 	}
-	// Only cache NOERROR responses with >=1 answer or clean empty authority.
+	// Only cache NOERROR responses.
 	if resp[3]&0x0F != 0 {
 		return
 	}
-	if ttl < dnsCacheMinTTL {
-		ttl = dnsCacheMinTTL
+	minTTL, hasRR := processDNSTTLs(resp, 0, false)
+	if !hasRR || minTTL == 0 {
+		return
 	}
+	ttl := time.Duration(minTTL) * time.Second
 	if ttl > dnsCacheMaxTTL {
 		ttl = dnsCacheMaxTTL
 	}
 	cp := make([]byte, len(resp))
 	copy(cp, resp)
-	exp := time.Now().Add(ttl)
+	now := s.now()
+	exp := now.Add(ttl)
 
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	if el, ok := s.entries[key]; ok {
 		it := el.Value.(*dnsCacheItem)
 		it.resp = cp
+		it.storedAt = now
 		it.expires = exp
 		s.lru.MoveToFront(el)
 		return
@@ -430,8 +452,86 @@ func (s *SplitDNSServer) cachePut(key string, resp []byte, ttl time.Duration) {
 		delete(s.entries, old.key)
 		s.lru.Remove(back)
 	}
-	el := s.lru.PushFront(&dnsCacheItem{key: key, resp: cp, expires: exp})
+	el := s.lru.PushFront(&dnsCacheItem{key: key, resp: cp, storedAt: now, expires: exp})
 	s.entries[key] = el
+}
+
+func skipDNSName(msg []byte, pos int) (int, bool) {
+	for pos < len(msg) {
+		l := int(msg[pos])
+		if l == 0 {
+			return pos + 1, true
+		}
+		if l&0xC0 == 0xC0 {
+			if pos+2 > len(msg) {
+				return 0, false
+			}
+			return pos + 2, true
+		}
+		if l&0xC0 != 0 || l > 63 || pos+1+l > len(msg) {
+			return 0, false
+		}
+		pos += 1 + l
+	}
+	return 0, false
+}
+
+// processDNSTTLs computes the minimum non-OPT RR TTL in resp. When rewrite is true,
+// each non-OPT RR TTL is decremented by elapsedSec in-place.
+func processDNSTTLs(resp []byte, elapsedSec uint32, rewrite bool) (uint32, bool) {
+	if len(resp) < 12 {
+		return 0, false
+	}
+	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
+	anCount := int(binary.BigEndian.Uint16(resp[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(resp[8:10]))
+	arCount := int(binary.BigEndian.Uint16(resp[10:12]))
+
+	pos := 12
+	for i := 0; i < qdCount; i++ {
+		next, ok := skipDNSName(resp, pos)
+		if !ok || next+4 > len(resp) {
+			return 0, false
+		}
+		pos = next + 4
+	}
+
+	totalRRs := anCount + nsCount + arCount
+	if totalRRs == 0 {
+		return 0, false
+	}
+	var minTTL uint32
+	hasRR := false
+	for i := 0; i < totalRRs; i++ {
+		next, ok := skipDNSName(resp, pos)
+		if !ok || next+10 > len(resp) {
+			return 0, false
+		}
+		rrType := binary.BigEndian.Uint16(resp[next : next+2])
+		ttl := binary.BigEndian.Uint32(resp[next+4 : next+8])
+		rdLen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
+		pos = next + 10 + rdLen
+		if pos > len(resp) {
+			return 0, false
+		}
+		if rrType == 41 { // EDNS0 OPT pseudo-RR
+			continue
+		}
+		rem := ttl
+		if rewrite {
+			if ttl <= elapsedSec {
+				rem = 0
+			} else {
+				rem = ttl - elapsedSec
+			}
+			binary.BigEndian.PutUint32(resp[next+4:next+8], rem)
+		}
+		if !hasRR || rem < minTTL {
+			minTTL = rem
+			hasRR = true
+		}
+	}
+	return minTTL, hasRR
 }
 
 func isLocalDomain(qname string) bool {

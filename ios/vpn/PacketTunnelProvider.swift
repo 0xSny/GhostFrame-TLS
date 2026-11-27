@@ -349,11 +349,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 )
                                 let rbSem = DispatchSemaphore(value: 0)
                                 var rbSettingsErr: Error?
+                                var rbCallbackArrived = false
                                 self.setTunnelNetworkSettings(prevSettings) { err in
                                     rbSettingsErr = err
+                                    rbCallbackArrived = true
                                     rbSem.signal()
                                 }
-                                _ = rbSem.wait(timeout: .now() + 5)
+                                let rbWait = rbSem.wait(timeout: .now() + 5)
+                                if rbWait == .timedOut || !rbCallbackArrived {
+                                    _ = GhostMobileBridge.stopEngine()
+                                    let timeoutErr = NSError(
+                                        domain: "com.kestrel.duo.tunnel",
+                                        code: 1003,
+                                        userInfo: [NSLocalizedDescriptionKey: "Timed out restoring previous tunnel network settings"]
+                                    )
+                                    self.cancelTunnelWithError(timeoutErr)
+                                    replyOnce(TunnelIPCResponse(ok: false, payload: nil, error: reason))
+                                    return
+                                }
                                 if let rbErr = rbSettingsErr {
                                     _ = GhostMobileBridge.stopEngine()
                                     self.cancelTunnelWithError(rbErr)

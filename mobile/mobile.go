@@ -251,7 +251,7 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 	oldEngine := engineInst
 	engineInst = nil
 	dir := dataDirState
-	lastConfigRaw = configJSON
+	prevConfigRaw := lastConfigRaw
 	tok := strings.TrimSpace(cfg.MgmtToken)
 	if tok == "" {
 		if preserveTUN && mgmtToken != "" {
@@ -278,10 +278,30 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 		savedWriter, savedMTU = peekLastTUN()
 	}
 
+	rollbackPrevious := func(cause error) error {
+		if !preserveTUN || strings.TrimSpace(prevConfigRaw) == "" {
+			return cause
+		}
+		if rbErr := startEngineWithOptions(prevConfigRaw, false); rbErr != nil {
+			return fmt.Errorf("%w (rollback failed: %v)", cause, rbErr)
+		}
+		if savedWriter != nil {
+			var prevCfg mobileStartConfig
+			if json.Unmarshal([]byte(prevConfigRaw), &prevCfg) == nil &&
+				!strings.EqualFold(strings.TrimSpace(prevCfg.RouteMode), string(client.RouteCore)) {
+				if tunErr := startTUNFn(savedWriter, savedMTU); tunErr != nil {
+					_ = StopEngine()
+					return fmt.Errorf("%w (rollback failed restoring TUN: %v)", cause, tunErr)
+				}
+			}
+		}
+		return fmt.Errorf("%w (previous tunnel restored)", cause)
+	}
+
 	client.SetNoSysProxy(true)
 	eng, err := client.NewEngine(filepath.Join(dir, "mobile_runtime.json"))
 	if err != nil {
-		return fmt.Errorf("mobile: init engine failed: %w", err)
+		return rollbackPrevious(fmt.Errorf("mobile: init engine failed: %w", err))
 	}
 
 	socksAddr := fmt.Sprintf("127.0.0.1:%d", socksPort)
@@ -290,7 +310,7 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 
 	if err := eng.SetRouteMode(routeMode); err != nil {
 		eng.Close()
-		return fmt.Errorf("mobile: invalid route_mode: %w", err)
+		return rollbackPrevious(fmt.Errorf("mobile: invalid route_mode: %w", err))
 	}
 	_ = eng.SetEnableIPv6(cfg.EnableIPv6)
 	if cfg.CustomRules != nil {
@@ -300,14 +320,14 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 	}
 	if err := eng.SetLink(link); err != nil {
 		eng.Close()
-		return fmt.Errorf("mobile: apply link failed: %w", err)
+		return rollbackPrevious(fmt.Errorf("mobile: apply link failed: %w", err))
 	}
 	if isTunnel && routeMode != client.RouteCore {
 		eng.SetDirectDNSBypass(true)
 	}
 	if err := eng.StartServers(); err != nil {
 		eng.Close()
-		return fmt.Errorf("mobile: start local proxy failed: %w", err)
+		return rollbackPrevious(fmt.Errorf("mobile: start local proxy failed: %w", err))
 	}
 
 	restoreTUNIfNeeded := func() error {
@@ -327,6 +347,7 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 
 	mu.Lock()
 	engineInst = eng
+	lastConfigRaw = configJSON
 	lastConnectErr = ""
 	if cfg.AsyncConnect {
 		stopCh := make(chan struct{})
@@ -336,7 +357,7 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 		mu.Unlock()
 		if tunErr := restoreTUNIfNeeded(); tunErr != nil {
 			_ = StopEngine()
-			return tunErr
+			return rollbackPrevious(tunErr)
 		}
 		go connectWithRetryAsync(eng, stopCh, wakeCh)
 		return nil
@@ -351,11 +372,11 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 		}
 		mu.Unlock()
 		eng.Close()
-		return fmt.Errorf("mobile: tunnel connect failed: %w", err)
+		return rollbackPrevious(fmt.Errorf("mobile: tunnel connect failed: %w", err))
 	}
 	if tunErr := restoreTUNIfNeeded(); tunErr != nil {
 		_ = StopEngine()
-		return tunErr
+		return rollbackPrevious(tunErr)
 	}
 	return nil
 }

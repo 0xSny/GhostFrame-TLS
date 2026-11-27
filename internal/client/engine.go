@@ -122,9 +122,31 @@ type Engine struct {
 	// Fixed-capacity 1000-entry rolling ring log
 	logRing *LogRingBuffer
 
+	autoConnMu     sync.Mutex
+	autoConnStopCh chan struct{}
+	autoConnWakeCh chan struct{}
+
+	drainingMu     sync.Mutex
+	drainingScheds []*drainingScheduler
+	drainSeq       atomic.Uint64
+
 	stopStats chan struct{}
 	stopOnce  sync.Once
 	statsOnce sync.Once
+}
+
+type drainingScheduler struct {
+	id        uint64
+	sched     *gft.ApexScheduler
+	nodeName  string
+	startedAt time.Time
+}
+
+// DrainingNodeInfo describes a previous node scheduler still draining active streams after a lossless switch.
+type DrainingNodeInfo struct {
+	ID            uint64 `json:"id"`
+	NodeName      string `json:"node_name"`
+	ActiveStreams int    `json:"active_streams"`
 }
 
 // directStreamConn adapts a direct net.Conn to gft.DataStream for Rule/Direct routing.
@@ -448,7 +470,11 @@ func (e *Engine) SetProxyPorts(socksPort, httpPort int) error {
 	}
 
 	if connected && routeMode != RouteCore {
+		if err := UpdateSystemProxyBackupApplied(e.proxyBackupPath, newHTTPAddr); err != nil {
+			e.Logf("Failed to update proxy backup applied addr to %s: %v", newHTTPAddr, err)
+		}
 		if err := SetSystemProxy(newHTTPAddr, true); err != nil {
+			_ = UpdateSystemProxyBackupApplied(e.proxyBackupPath, oldHTTPAddr)
 			e.Logf("Failed to refresh system proxy to %s: %v", newHTTPAddr, err)
 		} else {
 			e.mu.Lock()
@@ -736,6 +762,7 @@ func (e *Engine) SelectNode(idx int) error {
 		return ErrSwitchCancelled
 	}
 	prevSched := e.sched
+	prevLink := e.activeSchedLink
 	e.sched = newSched
 	e.activeSchedLink = targetLink
 	e.state = StateConnected
@@ -768,18 +795,132 @@ func (e *Engine) SelectNode(idx int) error {
 		}
 	}
 
+	if e.smartCache != nil {
+		e.smartCache.BumpNetGen()
+	}
+
 	if prevSched != nil && prevSched != newSched {
-		go func(old *gft.ApexScheduler) {
-			select {
-			case <-e.stopStats:
-			case <-time.After(400 * time.Millisecond):
+		prevName := "previous"
+		if prevLink != nil {
+			if prevLink.Remark != "" {
+				prevName = prevLink.Remark
+			} else {
+				prevName = fmt.Sprintf("%s:%d", prevLink.Host, prevLink.Port)
 			}
-			old.Close()
-		}(prevSched)
+		}
+		e.enqueueDrainingScheduler(prevSched, prevName)
 	}
 
 	e.Logf("Losslessly switched to #%d (%s) via [%s] (RTT=%dms)", newIdx+1, targetName, st.Mode, st.RTTMs)
 	return nil
+}
+
+func (e *Engine) enqueueDrainingScheduler(old *gft.ApexScheduler, nodeName string) {
+	if old == nil {
+		return
+	}
+	if old.Stats().ActiveStreams <= 0 {
+		go old.Close()
+		return
+	}
+	ds := &drainingScheduler{
+		id:        e.drainSeq.Add(1),
+		sched:     old,
+		nodeName:  nodeName,
+		startedAt: time.Now(),
+	}
+	e.drainingMu.Lock()
+	e.drainingScheds = append(e.drainingScheds, ds)
+	count := len(e.drainingScheds)
+	e.drainingMu.Unlock()
+	if count >= 8 {
+		e.Logf("[Switch] %d previous nodes still draining active streams; disconnect idle legacy nodes if needed", count)
+	}
+	go e.monitorDrainingScheduler(ds)
+}
+
+func (e *Engine) monitorDrainingScheduler(ds *drainingScheduler) {
+	t := time.NewTicker(150 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-e.stopStats:
+			return
+		case <-t.C:
+			e.drainingMu.Lock()
+			stillPresent := false
+			for _, cur := range e.drainingScheds {
+				if cur == ds {
+					stillPresent = true
+					break
+				}
+			}
+			e.drainingMu.Unlock()
+			if !stillPresent {
+				return
+			}
+			if ds.sched.Stats().ActiveStreams <= 0 {
+				e.removeDrainingScheduler(ds)
+				ds.sched.Close()
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) removeDrainingScheduler(ds *drainingScheduler) {
+	e.drainingMu.Lock()
+	kept := e.drainingScheds[:0]
+	for _, cur := range e.drainingScheds {
+		if cur != ds {
+			kept = append(kept, cur)
+		}
+	}
+	e.drainingScheds = kept
+	e.drainingMu.Unlock()
+}
+
+// DrainingNodes returns previous node schedulers still keeping pre-switch streams alive.
+func (e *Engine) DrainingNodes() []DrainingNodeInfo {
+	e.drainingMu.Lock()
+	snap := append([]*drainingScheduler(nil), e.drainingScheds...)
+	e.drainingMu.Unlock()
+	if len(snap) == 0 {
+		return nil
+	}
+	out := make([]DrainingNodeInfo, 0, len(snap))
+	for _, ds := range snap {
+		st := ds.sched.Stats()
+		if st.ActiveStreams <= 0 {
+			continue
+		}
+		out = append(out, DrainingNodeInfo{
+			ID:            ds.id,
+			NodeName:      ds.nodeName,
+			ActiveStreams: st.ActiveStreams,
+		})
+	}
+	return out
+}
+
+// DisconnectDrainingNode closes a specific draining scheduler (or all when id == 0).
+func (e *Engine) DisconnectDrainingNode(id uint64) bool {
+	e.drainingMu.Lock()
+	var toClose []*drainingScheduler
+	kept := e.drainingScheds[:0]
+	for _, ds := range e.drainingScheds {
+		if id == 0 || ds.id == id {
+			toClose = append(toClose, ds)
+		} else {
+			kept = append(kept, ds)
+		}
+	}
+	e.drainingScheds = kept
+	e.drainingMu.Unlock()
+	for _, ds := range toClose {
+		ds.sched.Close()
+	}
+	return len(toClose) > 0
 }
 
 // DeleteNode deletes a saved node by index without corrupting ActiveNode ordering.
@@ -1821,8 +1962,94 @@ func (e *Engine) NodeHostIPv6s() []string {
 	return ips
 }
 
+// StartAutoConnectLoop runs a cancellable exponential-backoff auto-connect loop
+// so cold-start offline boots recover automatically once network connectivity arrives.
+func (e *Engine) StartAutoConnectLoop() {
+	e.autoConnMu.Lock()
+	if e.autoConnStopCh != nil {
+		e.autoConnMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	wakeCh := make(chan struct{}, 1)
+	e.autoConnStopCh = stopCh
+	e.autoConnWakeCh = wakeCh
+	e.autoConnMu.Unlock()
+
+	go e.runAutoConnectLoop(stopCh, wakeCh)
+}
+
+func (e *Engine) stopAutoConnectLoop() {
+	e.autoConnMu.Lock()
+	stopCh := e.autoConnStopCh
+	e.autoConnStopCh = nil
+	e.autoConnWakeCh = nil
+	e.autoConnMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+}
+
+func (e *Engine) runAutoConnectLoop(stopCh <-chan struct{}, wakeCh <-chan struct{}) {
+	backoff := 2 * time.Second
+	const maxBackoff = 15 * time.Second
+	recoveredDirty := false
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+		if e.IsConnected() {
+			e.autoConnMu.Lock()
+			if e.autoConnStopCh == stopCh {
+				e.autoConnStopCh = nil
+				e.autoConnWakeCh = nil
+			}
+			e.autoConnMu.Unlock()
+			return
+		}
+		if err := e.connectOnce(false); err == nil {
+			e.autoConnMu.Lock()
+			if e.autoConnStopCh == stopCh {
+				e.autoConnStopCh = nil
+				e.autoConnWakeCh = nil
+			}
+			e.autoConnMu.Unlock()
+			return
+		}
+		if !recoveredDirty {
+			recoveredDirty = true
+			_, _ = e.RecoverSystemProxyIfDirty()
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-stopCh:
+			timer.Stop()
+			return
+		case <-wakeCh:
+			timer.Stop()
+			backoff = 2 * time.Second
+		case <-timer.C:
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
 // Connect starts the ApexScheduler (QUIC Dual-Track + uTLS SessionPool).
 func (e *Engine) Connect() error {
+	return e.connectOnce(true)
+}
+
+func (e *Engine) connectOnce(stopAuto bool) error {
+	if stopAuto {
+		e.stopAutoConnectLoop()
+	}
 	e.mu.Lock()
 	if e.state == StateConnected || e.state == StateConnecting {
 		e.mu.Unlock()
@@ -1919,10 +2146,12 @@ func (e *Engine) Connect() error {
 
 // Disconnect stops the ApexScheduler and restores system proxy cleanly.
 func (e *Engine) Disconnect() {
+	e.stopAutoConnectLoop()
 	e.disconnectWithWait(0)
 }
 
 func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
+	e.stopAutoConnectLoop()
 	e.mu.Lock()
 	if e.state != StateConnected && e.state != StateConnecting {
 		e.mu.Unlock()
@@ -1942,11 +2171,12 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 	e.sched = nil
 	e.activeSchedLink = nil
 	wasApplied := e.sysProxyApplied
+	httpAddr := e.config.HTTPAddr
 	e.sysProxyApplied = false
 	e.mu.Unlock()
 
 	if wasApplied {
-		_ = DisableAndRestoreSystemProxy(e.proxyBackupPath)
+		_ = DisableAndRestoreSystemProxyFor(e.proxyBackupPath, httpAddr)
 		e.Logf("System proxy restored cleanly")
 	}
 	closeScheds := func() {
@@ -1956,6 +2186,7 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 		if sched != nil {
 			sched.Close()
 		}
+		e.DisconnectDrainingNode(0)
 	}
 	if maxSchedWait > 0 && (connSched != nil || sched != nil) {
 		done := make(chan struct{})
@@ -2044,6 +2275,19 @@ func (e *Engine) checkSysProxyDrift() {
 
 // OnSystemWake resets stale RTT estimators and probes live tunnels after sleep/resume or network change.
 func (e *Engine) OnSystemWake() {
+	if e.smartCache != nil {
+		e.smartCache.BumpNetGen()
+	}
+	e.autoConnMu.Lock()
+	wakeCh := e.autoConnWakeCh
+	e.autoConnMu.Unlock()
+	if wakeCh != nil {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+
 	e.mu.RLock()
 	sched := e.sched
 	connected := e.state == StateConnected
@@ -2055,16 +2299,29 @@ func (e *Engine) OnSystemWake() {
 }
 
 // RestoreSystemProxySync synchronously restores pre-session system proxy during WM_QUERYENDSESSION/shutdown.
+// Safe to invoke repeatedly; never disables an unrelated third-party proxy without ownership proof.
 func (e *Engine) RestoreSystemProxySync() {
 	e.mu.Lock()
 	applied := e.sysProxyApplied
 	backupPath := e.proxyBackupPath
+	httpAddr := e.config.HTTPAddr
 	e.sysProxyApplied = false
 	e.proxyDrifted.Store(false)
 	e.mu.Unlock()
-	if applied || backupPath != "" {
-		_ = DisableAndRestoreSystemProxy(backupPath)
+
+	expected := ""
+	if applied {
+		expected = httpAddr
 	}
+	if !applied {
+		if backupPath == "" {
+			return
+		}
+		if _, err := os.Stat(backupPath); os.IsNotExist(err) {
+			return
+		}
+	}
+	_ = DisableAndRestoreSystemProxyFor(backupPath, expected)
 }
 
 // RebindSystemProxy re-applies the local GhostFrame system proxy after external drift.
@@ -2520,6 +2777,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"sni_rtt_ms":       sniRTTMs,
 		"active_node":      activeIdx,
 		"nodes":            nodes,
+		"draining_nodes":   e.DrainingNodes(),
 		"config_load_err":  e.ConfigLoadError(),
 	}
 	if includeHistory {

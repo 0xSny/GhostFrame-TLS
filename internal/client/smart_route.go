@@ -9,18 +9,20 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ghostframe/internal/netbind"
 )
 
 const (
-	smartRouteCacheCap       = 4096
-	smartRouteProxyCacheTTL  = 15 * time.Minute
-	smartRouteDirectCacheTTL = 30 * time.Minute
-	smartTunnelDNSTimeout    = 800 * time.Millisecond
-	smartDNSProbeTimeout     = 250 * time.Millisecond
-	defaultRecentRouteCap    = 80
+	smartRouteCacheCap        = 4096
+	smartRouteProxyCacheTTL   = 15 * time.Minute
+	smartRouteDirectCacheTTL  = 30 * time.Minute
+	smartRouteTimeoutBackoff  = 5 * time.Second
+	smartTunnelDNSTimeout     = 800 * time.Millisecond
+	smartDNSProbeTimeout      = 250 * time.Millisecond
+	defaultRecentRouteCap     = 80
 )
 
 // RecentRouteEntry records a recent routing decision for the Connection Inspector UI.
@@ -94,6 +96,7 @@ type smartRouteEntry struct {
 	directIP string
 	wireResp []byte
 	wireAt   time.Time
+	netGen   uint64
 	expires  time.Time
 }
 
@@ -103,29 +106,46 @@ type smartInFlightCall struct {
 }
 
 type smartRouteCache struct {
-	mu      sync.Mutex
-	cap     int
-	lru     *list.List
-	entries map[string]*list.Element
+	mu       sync.Mutex
+	cap      int
+	lru      *list.List
+	entries  map[string]*list.Element
 	inflight map[string]*smartInFlightCall
-	nowFn   func() time.Time
+	nowFn    func() time.Time
+	netGen   atomic.Uint64
 }
 
 func newSmartRouteCache(capacity int) *smartRouteCache {
 	if capacity <= 0 {
 		capacity = smartRouteCacheCap
 	}
-	return &smartRouteCache{
+	c := &smartRouteCache{
 		cap:      capacity,
 		lru:      list.New(),
 		entries:  make(map[string]*list.Element, 256),
 		inflight: make(map[string]*smartInFlightCall),
 		nowFn:    time.Now,
 	}
+	c.netGen.Store(1)
+	return c
+}
+
+func (c *smartRouteCache) NetGen() uint64 {
+	return c.netGen.Load()
+}
+
+func (c *smartRouteCache) BumpNetGen() uint64 {
+	next := c.netGen.Add(1)
+	c.mu.Lock()
+	c.lru.Init()
+	clear(c.entries)
+	c.mu.Unlock()
+	return next
 }
 
 func (c *smartRouteCache) Get(host string) (smartRouteEntry, bool) {
 	now := c.nowFn()
+	curGen := c.netGen.Load()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	el, ok := c.entries[host]
@@ -133,7 +153,7 @@ func (c *smartRouteCache) Get(host string) (smartRouteEntry, bool) {
 		return smartRouteEntry{}, false
 	}
 	ent := el.Value.(*smartRouteEntry)
-	if now.After(ent.expires) {
+	if now.After(ent.expires) || (ent.netGen != 0 && ent.netGen != curGen) {
 		c.lru.Remove(el)
 		delete(c.entries, host)
 		return smartRouteEntry{}, false
@@ -150,8 +170,17 @@ func (c *smartRouteCache) Put(ent smartRouteEntry) {
 	if ent.host == "" {
 		return
 	}
+	curGen := c.netGen.Load()
+	if ent.netGen == 0 {
+		ent.netGen = curGen
+	} else if ent.netGen != curGen {
+		// Reject stale async probe results from an earlier network/node generation.
+		return
+	}
 	ttl := smartRouteProxyCacheTTL
-	if ent.act == ActionDirect {
+	if ent.reason == "proxy:tunnel-dns-timeout" || ent.reason == "proxy:tunnel-offline" {
+		ttl = smartRouteTimeoutBackoff
+	} else if ent.act == ActionDirect {
 		ttl = smartRouteDirectCacheTTL
 	}
 	ent.expires = c.nowFn().Add(ttl)
@@ -395,6 +424,7 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 		close(call.done)
 	}()
 
+	startGen := e.smartCache.NetGen()
 	e.mu.RLock()
 	state := e.state
 	sched := e.sched
@@ -408,6 +438,7 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 				host:   hostLower,
 				act:    ActionProxy,
 				reason: "proxy:tunnel-offline",
+				netGen: startGen,
 			}
 			call.res = ent
 			return ent
@@ -428,6 +459,7 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 		host:   hostLower,
 		act:    ActionProxy,
 		reason: "proxy:tunnel-dns-timeout",
+		netGen: startGen,
 	}
 	var confirmedCNIP net.IP
 	if err == nil && len(ips) > 0 {

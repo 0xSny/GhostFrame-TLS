@@ -26,7 +26,9 @@ enum class KestrelTunnelPhase(val label: String) {
     IDLE("隧道待机"),
     SYSTEM_CAPTURED("系统已接管"),
     LINK_CONNECTING("链路连接中"),
+    CORE_READY("本地代理已就绪"),
     PROTECTED("已保护"),
+    RECOVERING("恢复中"),
     FAILED("连接失败")
 }
 
@@ -61,8 +63,13 @@ data class KestrelUiState(
         get() = when {
             !serviceActive && !isTransitioning && errorBanner.isNotBlank() -> KestrelTunnelPhase.FAILED
             !serviceActive && !isTransitioning -> KestrelTunnelPhase.IDLE
+            routeMode == KestrelRouteMode.CORE -> when {
+                status.state.equals("connected", ignoreCase = true) -> KestrelTunnelPhase.CORE_READY
+                status.lastErr.isNotBlank() -> KestrelTunnelPhase.RECOVERING
+                else -> KestrelTunnelPhase.LINK_CONNECTING
+            }
             status.state.equals("connected", ignoreCase = true) -> KestrelTunnelPhase.PROTECTED
-            status.lastErr.isNotBlank() -> KestrelTunnelPhase.FAILED
+            status.lastErr.isNotBlank() -> KestrelTunnelPhase.RECOVERING
             status.tunActive -> KestrelTunnelPhase.LINK_CONNECTING
             else -> KestrelTunnelPhase.SYSTEM_CAPTURED
         }

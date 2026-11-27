@@ -493,14 +493,21 @@ func TestSetProxyPortsHotSwapAndAtomicRollback(t *testing.T) {
 		t.Fatalf("ClashYAML did not reflect new port %d:\n%s", s2, eng.ClashYAML())
 	}
 
-	// Check mock sysproxy pointed to h2 and backup untouched
+	// Check mock sysproxy pointed to h2 and backup preserved original fields while updating applied addr
 	en, srv, err := GetSystemProxy()
 	if err != nil || !en || srv != fmt.Sprintf("127.0.0.1:%d", h2) {
 		t.Fatalf("expected sysproxy updated to %d, got enabled=%v server=%q err=%v", h2, en, srv, err)
 	}
 	gotBackup, err := os.ReadFile(backupPath)
-	if err != nil || string(gotBackup) != origBackup {
-		t.Fatalf("sysproxy_backup.json was modified! got=%q", string(gotBackup))
+	if err != nil {
+		t.Fatalf("read sysproxy_backup.json failed: %v", err)
+	}
+	var gotSnap ProxySnapshot
+	if jerr := json.Unmarshal(gotBackup, &gotSnap); jerr != nil {
+		t.Fatalf("unmarshal sysproxy_backup.json failed: %v", jerr)
+	}
+	if gotSnap.Enabled != false || gotSnap.Server != "127.0.0.1:9999" || gotSnap.Override != "orig" || gotSnap.Applied != fmt.Sprintf("127.0.0.1:%d", h2) {
+		t.Fatalf("unexpected backup snapshot after port swap: %+v", gotSnap)
 	}
 
 	// Check persisted client.json
@@ -1389,5 +1396,154 @@ func TestTopUploadTargetsJSONSerialization(t *testing.T) {
 		uint64(light["window_10s_up"].(float64)) != 1024 ||
 		light["high_upload"] != false {
 		t.Fatalf("unexpected light TargetTrafficStat JSON fields: %v", light)
+	}
+}
+
+func TestSelectNodeGracefulDrainPreservesExistingStream(t *testing.T) {
+	SetNoSysProxy(true)
+	prevAllowPrivate := server.AllowPrivateTargets
+	server.AllowPrivateTargets = true
+	t.Cleanup(func() { server.AllowPrivateTargets = prevAllowPrivate })
+
+	// Start upstream TCP echo server on 127.0.0.2 (distinct from 127.0.0.1 node host).
+	upLn, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, aerr := upLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	upRealTarget := upLn.Addr().String()
+	prevRewrite := server.TestDialRewrite
+	server.TestDialRewrite = func(tgt string) string {
+		if tgt == "198.51.100.42:443" {
+			return upRealTarget
+		}
+		return tgt
+	}
+	t.Cleanup(func() { server.TestDialRewrite = prevRewrite })
+	upTarget := "198.51.100.42:443"
+
+	// Start two distinct local Kestrel servers A and B.
+	uriA, stopA := startLocalTestServerForClient(t, "NodeA")
+	defer stopA()
+	uriB, stopB := startLocalTestServerForClient(t, "NodeB")
+	defer stopB()
+
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "drain.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.ImportLink(uriA, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ImportLink(uriB, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetRouteMode(RouteGlobal); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Connect(); err != nil {
+		t.Fatalf("Connect(A) failed: %v", err)
+	}
+
+	// Open long-lived stream through A (simulating SSH/WebSocket) BEFORE switching to B.
+	stA, actA, err := eng.OpenTargetStream(upTarget, nil)
+	if err != nil {
+		t.Fatalf("OpenTargetStream(A) failed: %v", err)
+	}
+	defer stA.Close()
+	if actA != ActionProxy {
+		t.Fatalf("expected ActionProxy for stA, got %v", actA)
+	}
+
+	sendCheck := func(st io.ReadWriter, msg string) error {
+		if _, werr := st.Write([]byte(msg)); werr != nil {
+			return werr
+		}
+		buf := make([]byte, len(msg))
+		if _, rerr := io.ReadFull(st, buf); rerr != nil {
+			return rerr
+		}
+		if string(buf) != msg {
+			return fmt.Errorf("echo mismatch got %q want %q", string(buf), msg)
+		}
+		return nil
+	}
+
+	if err := sendCheck(stA, "seq-000-before-switch|"); err != nil {
+		t.Fatalf("pre-switch echo on A failed: %v", err)
+	}
+
+	// Switch A -> B while stA is actively exchanging sequenced data.
+	if err := eng.SelectNode(1); err != nil {
+		t.Fatalf("SelectNode(B) failed: %v", err)
+	}
+	if st := eng.Status(); st["node_name"] != "NodeB" {
+		t.Fatalf("expected active node_name=NodeB, got %v", st["node_name"])
+	}
+
+	// Acceptance 1: Continue streaming on stA for >1.2s (well past the old 400ms hard close).
+	for i := 1; i <= 12; i++ {
+		time.Sleep(110 * time.Millisecond)
+		if err := sendCheck(stA, fmt.Sprintf("seq-%03d-after-switch|", i)); err != nil {
+			t.Fatalf("existing stream on A broke at step %d: %v", i, err)
+		}
+	}
+
+	// Acceptance 2: New stream opens on B while stA is still alive on A.
+	stB, _, err := eng.OpenTargetStream(upTarget, nil)
+	if err != nil {
+		t.Fatalf("OpenTargetStream(B) failed: %v", err)
+	}
+	defer stB.Close()
+	if err := sendCheck(stB, "new-stream-on-B|"); err != nil {
+		t.Fatalf("new stream on B failed: %v", err)
+	}
+	if draining := eng.DrainingNodes(); len(draining) != 1 || draining[0].NodeName != "NodeA" {
+		t.Fatalf("expected 1 draining node NodeA, got %+v", draining)
+	}
+
+	// Closing stA must auto-reclaim draining scheduler A while keeping B alive.
+	_ = stA.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(eng.DrainingNodes()) == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if draining := eng.DrainingNodes(); len(draining) != 0 {
+		t.Fatalf("expected draining scheduler A reclaimed after stream close, got %+v", draining)
+	}
+	if err := sendCheck(stB, "B-still-alive|"); err != nil {
+		t.Fatalf("stream on B broke after A reclaimed: %v", err)
+	}
+
+	// Acceptance 3: Immediate disconnect of a draining node + failed switch preserves B.
+	if err := eng.SelectNode(0); err != nil {
+		t.Fatalf("SelectNode(A) failed: %v", err)
+	}
+	draining2 := eng.DrainingNodes()
+	if len(draining2) != 1 {
+		t.Fatalf("expected NodeB draining while stB open, got %+v", draining2)
+	}
+	if !eng.DisconnectDrainingNode(draining2[0].ID) {
+		t.Fatal("expected DisconnectDrainingNode to close draining NodeB")
+	}
+	if len(eng.DrainingNodes()) != 0 {
+		t.Fatalf("expected draining list empty after DisconnectDrainingNode")
 	}
 }

@@ -10,10 +10,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"testing"
 	"time"
 
 	"ghostframe/internal/gft"
 )
+
+// TestDialRewrite optionally rewrites outbound TCP targets during Go tests so proxy tunnels can reach local mock servers.
+var TestDialRewrite func(target string) string
 
 const (
 	dnsCacheMax     = 4096
@@ -205,6 +209,9 @@ func dialCheckedIP(ctx context.Context, ip net.IP, port string) (net.Conn, error
 
 // DialTCP dials target using cached DNS + Happy Eyeballs IPv4/IPv6 racing + SSRF protection.
 func (f *FastOutbound) DialTCP(ctx context.Context, target string) (net.Conn, error) {
+	if testing.Testing() && TestDialRewrite != nil {
+		target = TestDialRewrite(target)
+	}
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err

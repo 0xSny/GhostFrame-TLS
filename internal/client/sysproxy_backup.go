@@ -323,8 +323,14 @@ func DisableAndRestoreSystemProxyFor(backupPath, currentAppliedAddr string) erro
 			return fmt.Errorf("read system proxy backup: %w", err)
 		}
 	}
-	if err := SetSystemProxy("", false); err != nil {
-		return err
+	// Without a backup file, only clear the OS proxy when currentAppliedAddr proves ownership.
+	if currentAppliedAddr != "" {
+		if cur, qerr := QueryFullSystemProxy(); qerr == nil && cur.Enabled &&
+			strings.EqualFold(strings.TrimSpace(cur.Server), strings.TrimSpace(currentAppliedAddr)) {
+			if err := SetSystemProxy("", false); err != nil {
+				return err
+			}
+		}
 	}
 	clearSysProxyBootRecovery()
 	return nil

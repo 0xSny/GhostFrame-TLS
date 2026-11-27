@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func buildMockAResponse(qid uint16, host string, ips ...net.IP) []byte {
@@ -394,5 +395,81 @@ func BenchmarkCompactRuleSetMemory(b *testing.B) {
 		if avgDelta >= 2<<20 {
 			b.Fatalf("HeapInuse delta %.2f MiB exceeds 2 MiB budget", float64(avgDelta)/(1024*1024))
 		}
+	}
+}
+
+func TestSmartRouteTimeoutBackoffAndNetGenInvalidation(t *testing.T) {
+	SetNoSysProxy(true)
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	nowVal := time.Now()
+	eng.smartCache.nowFn = func() time.Time { return nowVal }
+
+	var cnCalls atomic.Int32
+	var tunnelCalls atomic.Int32
+	var shouldSucceed atomic.Bool
+
+	eng.SetDirectCNResolverForTest(func(ctx context.Context, host string) ([]net.IP, []byte, error) {
+		cnCalls.Add(1)
+		ip := net.ParseIP("43.132.88.9")
+		return []net.IP{ip}, buildMockAResponse(0x1122, host, ip), nil
+	})
+	eng.SetTunnelDNSResolverForTest(func(ctx context.Context, host string) ([]net.IP, error) {
+		tunnelCalls.Add(1)
+		if !shouldSucceed.Load() {
+			return nil, context.DeadlineExceeded
+		}
+		return []net.IP{net.ParseIP("81.68.10.20")}, nil
+	})
+
+	// 1. Initial tunnel DNS timeout returns ActionProxy with 0 CN DNS calls.
+	act, _, reason := eng.DecideSmartRoute("flaky.cn-unknown.example:443", "flaky.cn-unknown.example:443")
+	if act != ActionProxy || reason != "proxy:tunnel-dns-timeout" {
+		t.Fatalf("expected proxy:tunnel-dns-timeout, got (%v, %q)", act, reason)
+	}
+	if cnCalls.Load() != 0 {
+		t.Fatalf("expected 0 CN DNS calls on timeout, got %d", cnCalls.Load())
+	}
+
+	// 2. Network change (OnSystemWake) immediately invalidates timeout cache even before 5s backoff expires.
+	shouldSucceed.Store(true)
+	eng.OnSystemWake()
+	act2, _, reason2 := eng.DecideSmartRoute("flaky.cn-unknown.example:443", "flaky.cn-unknown.example:443")
+	if act2 != ActionDirect || reason2 != "direct:cn-dns" {
+		t.Fatalf("expected OnSystemWake to re-probe and resolve ActionDirect, got (%v, %q)", act2, reason2)
+	}
+	if tunnelCalls.Load() != 2 {
+		t.Fatalf("expected 2 tunnel DNS calls across OnSystemWake, got %d", tunnelCalls.Load())
+	}
+
+	// 3. Without OnSystemWake, a timeout only backs off for smartRouteTimeoutBackoff (5s), not 15m.
+	shouldSucceed.Store(false)
+	eng.OnSystemWake() // clear cache
+	act3, _, reason3 := eng.DecideSmartRoute("backoff.cn-unknown.example:443", "backoff.cn-unknown.example:443")
+	if act3 != ActionProxy || reason3 != "proxy:tunnel-dns-timeout" {
+		t.Fatalf("expected timeout entry, got (%v, %q)", act3, reason3)
+	}
+	shouldSucceed.Store(true)
+	nowVal = nowVal.Add(smartRouteTimeoutBackoff + time.Second)
+	act4, _, reason4 := eng.DecideSmartRoute("backoff.cn-unknown.example:443", "backoff.cn-unknown.example:443")
+	if act4 != ActionDirect || reason4 != "direct:cn-dns" {
+		t.Fatalf("expected timeout backoff to expire after 5s, got (%v, %q)", act4, reason4)
+	}
+
+	// 4. Stale async probe result from an older netGen must not poison cache after OnSystemWake.
+	staleGen := eng.smartCache.NetGen()
+	eng.OnSystemWake()
+	eng.smartCache.Put(smartRouteEntry{
+		host:   "stale-race.example",
+		act:    ActionProxy,
+		reason: "proxy:geoip-overseas",
+		netGen: staleGen,
+	})
+	if _, ok := eng.smartCache.Get("stale-race.example"); ok {
+		t.Fatal("stale-generation entry was unexpectedly cached")
 	}
 }

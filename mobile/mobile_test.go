@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -361,5 +362,38 @@ func TestHTTPReloadPreservesTUNAndDirectDNSBypass(t *testing.T) {
 	t.Cleanup(func() { startTUNFn = origStartTUN })
 	if err := startEngineWithOptions(string(reloadBytes), true); err == nil {
 		t.Fatal("expected startEngineWithOptions to propagate TUN restore failure")
+	}
+	startTUNFn = origStartTUN
+
+	// Verify port-conflict failure during ReloadEngineJSON restores previous working engine & TUN.
+	if err := StartEngine(string(cfgBytes)); err != nil {
+		t.Fatalf("StartEngine failed: %v", err)
+	}
+	if err := StartTUN(noopTunWriter{}, 1400); err != nil {
+		t.Fatalf("StartTUN failed: %v", err)
+	}
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyLn.Close()
+	busyPort := busyLn.Addr().(*net.TCPAddr).Port
+	conflictCfg, _ := json.Marshal(mobileStartConfig{
+		LinkURI:      link.Encode(),
+		SocksPort:    29183,
+		HTTPPort:     busyPort,
+		RouteMode:    "rule",
+		AsyncConnect: true,
+	})
+	relEnv := ReloadEngineJSON(string(conflictCfg))
+	if !strings.Contains(relEnv, `"ok":false`) || !strings.Contains(relEnv, "previous tunnel restored") {
+		t.Fatalf("expected rollback success envelope on port conflict, got: %s", relEnv)
+	}
+	if stats := currentTUNStats(); stats == nil || !stats.Active {
+		t.Fatalf("expected previous TUN restored after failed reload, got %+v", stats)
+	}
+	st := GetStatusJSON()
+	if !strings.Contains(st, `"http_addr":"127.0.0.1:29182"`) {
+		t.Fatalf("expected previous HTTP port 29182 restored in status, got: %s", st)
 	}
 }
