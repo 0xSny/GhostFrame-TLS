@@ -133,6 +133,26 @@ struct GhostNode: Identifiable, Codable, Equatable {
     }
 }
 
+struct GhostChainProxyConfig: Codable, Equatable {
+    var enabled: Bool = false
+    var protocolType: String = "socks5"
+    var host: String = ""
+    var port: Int = 0
+    var username: String = ""
+    var password: String = ""
+    var remark: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case protocolType = "protocol"
+        case host
+        case port
+        case username
+        case password
+        case remark
+    }
+}
+
 struct GhostEngineConfig: Codable, Equatable {
     var linkURI: String
     var socksPort: Int
@@ -144,6 +164,7 @@ struct GhostEngineConfig: Codable, Equatable {
     var asyncConnect: Bool = true
     var enableIPv6: Bool = false
     var customRules: [String] = []
+    var chainProxy: GhostChainProxyConfig? = nil
     var mgmtToken: String? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -157,6 +178,7 @@ struct GhostEngineConfig: Codable, Equatable {
         case asyncConnect = "async_connect"
         case enableIPv6 = "enable_ipv6"
         case customRules = "custom_rules"
+        case chainProxy = "chain_proxy"
         case mgmtToken = "mgmt_token"
     }
 

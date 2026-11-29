@@ -283,6 +283,51 @@ textarea{min-height:74px;resize:vertical;font-family:ui-monospace,SFMono-Regular
         </div>
       </div>
 
+      <div class="card">
+        <h3>
+          <span>链式代理（住宅 IP 出口）</span>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input id="chainEnabled" type="checkbox" style="width:auto;" /> 启用链式代理
+          </label>
+        </h3>
+        <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <input id="chainQuickUri" placeholder="快速粘贴 socks5://user:pass@ip:port 或 ip:port:user:pass" style="flex:1;min-width:200px;" />
+          <button class="btn sm" onclick="parseChainQuickUri()">解析填充</button>
+        </div>
+        <div class="transport-grid">
+          <div>
+            <label>协议</label>
+            <select id="chainProto">
+              <option value="socks5">SOCKS5</option>
+              <option value="http">HTTP CONNECT</option>
+            </select>
+          </div>
+          <div>
+            <label>住宅代理地址</label>
+            <input id="chainHost" placeholder="1.2.3.4" />
+          </div>
+          <div>
+            <label>端口</label>
+            <input id="chainPort" type="number" min="1" max="65535" placeholder="1080" />
+          </div>
+          <div>
+            <label>用户名 (可选)</label>
+            <input id="chainUser" />
+          </div>
+          <div>
+            <label>密码 (可选)</label>
+            <input id="chainPass" type="password" />
+          </div>
+          <div>
+            <label>备注 (可选)</label>
+            <input id="chainRemark" placeholder="静态住宅 IP" />
+          </div>
+        </div>
+        <div class="actions-end">
+          <button class="btn primary" onclick="saveChainProxy()">保存链式代理</button>
+        </div>
+      </div>
+
       <div class="card" id="cardRoutes">
         <h3>
           <span>最近分流明细 (Connection Inspector)</span>
@@ -499,6 +544,54 @@ function saveTransportSettings(){
   }).then(refresh);
 }
 
+function parseChainQuickUri(){
+  const raw = document.getElementById('chainQuickUri').value.trim();
+  if(!raw) return;
+  let proto = 'socks5', host = '', port = '', user = '', pass = '', remark = '';
+  if(!raw.includes('://')){
+    const parts = raw.split(':');
+    if(parts.length === 2 || parts.length === 4){
+      host = parts[0].trim(); port = parts[1].trim();
+      if(parts.length === 4){ user = parts[2].trim(); pass = parts[3]; }
+    }
+  } else {
+    try{
+      const u = new URL(raw);
+      proto = (u.protocol === 'http:' || u.protocol === 'https:') ? 'http' : 'socks5';
+      host = u.hostname || ''; port = u.port || '';
+      user = decodeURIComponent(u.username || '');
+      pass = decodeURIComponent(u.password || '');
+      remark = decodeURIComponent((u.hash || '').replace(/^#/, ''));
+    }catch(_){}
+  }
+  if(!host || !port){ alert('无法识别代理格式'); return; }
+  formDirty = true;
+  document.getElementById('chainEnabled').checked = true;
+  document.getElementById('chainProto').value = proto;
+  document.getElementById('chainHost').value = host;
+  document.getElementById('chainPort').value = port;
+  document.getElementById('chainUser').value = user;
+  document.getElementById('chainPass').value = pass;
+  if(remark) document.getElementById('chainRemark').value = remark;
+}
+
+function saveChainProxy(){
+  formDirty = false;
+  api('/api/chain-proxy', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({
+      enabled: document.getElementById('chainEnabled').checked,
+      protocol: document.getElementById('chainProto').value,
+      host: document.getElementById('chainHost').value.trim(),
+      port: parseInt(document.getElementById('chainPort').value || '0', 10),
+      username: document.getElementById('chainUser').value.trim(),
+      password: document.getElementById('chainPass').value,
+      remark: document.getElementById('chainRemark').value.trim()
+    })
+  }).then(refresh);
+}
+
 function resolveConflicts(){
   api('/api/conflicts/resolve',{method:'POST'}).then(refresh);
 }
@@ -623,6 +716,14 @@ function refresh(){
       document.getElementById('hopRange').value = s.hop_range || '';
       document.getElementById('upMbps').value = s.up_mbps || 0;
       document.getElementById('downMbps').value = s.down_mbps || 0;
+      const cp = s.chain_proxy || {};
+      document.getElementById('chainEnabled').checked = !!cp.enabled;
+      document.getElementById('chainProto').value = cp.protocol || 'socks5';
+      document.getElementById('chainHost').value = cp.host || '';
+      document.getElementById('chainPort').value = cp.port ? String(cp.port) : '';
+      document.getElementById('chainUser').value = cp.username || '';
+      document.getElementById('chainPass').value = cp.password || '';
+      document.getElementById('chainRemark').value = cp.remark || '';
     }
 
     const nodes = s.nodes || [];

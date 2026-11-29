@@ -37,6 +37,13 @@ final class GhostAppViewModel: ObservableObject {
     @Published var httpPortText: String = "10809"
     @Published var enableIPv6: Bool = false
     @Published var customRulesText: String = ""
+    @Published var chainEnabled: Bool = false
+    @Published var chainProtocol: String = "socks5"
+    @Published var chainHost: String = ""
+    @Published var chainPortText: String = ""
+    @Published var chainUsername: String = ""
+    @Published var chainPassword: String = ""
+    @Published var chainRemark: String = ""
 
     @Published var status: GhostStatusSnapshot = .empty
     @Published var isConnected: Bool = false
@@ -64,6 +71,7 @@ final class GhostAppViewModel: ObservableObject {
     private let storageKeyHttpPort: String
     private let storageKeyEnableIPv6: String
     private let storageKeyCustomRules: String
+    private let storageKeyChainProxy: String
 
     private var toastClearTask: DispatchWorkItem?
     private var isProgrammaticSync: Bool = false
@@ -83,6 +91,7 @@ final class GhostAppViewModel: ObservableObject {
         storageKeyHttpPort = prefix + "httpPort"
         storageKeyEnableIPv6 = prefix + "enableIPv6"
         storageKeyCustomRules = prefix + "customRules"
+        storageKeyChainProxy = prefix + "chainProxy"
 
         loadPreferences()
         bindBackend()
@@ -213,26 +222,26 @@ final class GhostAppViewModel: ObservableObject {
             return false
         }
 
-        selectedNodeID = targetID
-        beginProgrammaticSync {
-            transportMode = GhostTransportMode(fromRaw: activeImported.transport)
-            if activeImported.upMbps == 0 && activeImported.downMbps == 0 {
-                upMbpsText = "0"
-                downMbpsText = "0"
-            } else {
-                upMbpsText = "\(activeImported.upMbps)"
-                downMbpsText = "\(activeImported.downMbps)"
+        let hadActiveNode = !selectedNodeID.isEmpty && nodes.contains(where: { $0.id == selectedNodeID })
+        if !hadActiveNode {
+            selectedNodeID = targetID
+            beginProgrammaticSync {
+                transportMode = GhostTransportMode(fromRaw: activeImported.transport)
+                if activeImported.upMbps == 0 && activeImported.downMbps == 0 {
+                    upMbpsText = "0"
+                    downMbpsText = "0"
+                } else {
+                    upMbpsText = "\(activeImported.upMbps)"
+                    downMbpsText = "\(activeImported.downMbps)"
+                }
             }
         }
         savePreferences()
         errorBanner = ""
         if importedNodes.count > 1 {
-            showToast("已批量导入 \(importedNodes.count) 个节点并激活 \(activeImported.remark)")
+            showToast("已添加 \(importedNodes.count) 个节点到列表")
         } else {
-            showToast("已导入节点：\(activeImported.remark)")
-        }
-        if isConnected {
-            applySettings()
+            showToast("已添加节点：\(activeImported.remark)")
         }
         return true
     }
@@ -408,7 +417,18 @@ final class GhostAppViewModel: ObservableObject {
     }
 
     private func buildEngineConfig(for node: GhostNode) -> GhostEngineConfig {
-        GhostEngineConfig(
+        let portNum = Int(chainPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let cleanHost = chainHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cp = GhostChainProxyConfig(
+            enabled: chainEnabled && !cleanHost.isEmpty && (1...65535).contains(portNum),
+            protocolType: chainProtocol == "http" ? "http" : "socks5",
+            host: cleanHost,
+            port: portNum,
+            username: chainUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: chainPassword,
+            remark: chainRemark.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        return GhostEngineConfig(
             linkURI: node.uri,
             socksPort: effectiveSocksPort,
             httpPort: effectiveHttpPort,
@@ -418,8 +438,49 @@ final class GhostAppViewModel: ObservableObject {
             downMbps: effectiveDownMbps,
             asyncConnect: true,
             enableIPv6: enableIPv6,
-            customRules: parsedCustomRules
+            customRules: parsedCustomRules,
+            chainProxy: cp
         )
+    }
+
+    @discardableResult
+    func parseChainProxyQuickURI(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        if !s.contains("://") {
+            let parts = s.components(separatedBy: ":")
+            if (parts.count == 2 || parts.count == 4),
+               let port = Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)),
+               (1...65535).contains(port),
+               !parts[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                chainEnabled = true
+                chainProtocol = "socks5"
+                chainHost = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                chainPortText = "\(port)"
+                if parts.count == 4 {
+                    chainUsername = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                    chainPassword = parts[3]
+                }
+                showToast("已解析住宅代理，请点击保存并应用")
+                return true
+            }
+            return false
+        }
+        guard let u = URLComponents(string: s),
+              let host = u.host, !host.isEmpty,
+              let port = u.port, (1...65535).contains(port) else {
+            return false
+        }
+        let scheme = (u.scheme ?? "socks5").lowercased()
+        chainEnabled = true
+        chainProtocol = (scheme == "http" || scheme == "https") ? "http" : "socks5"
+        chainHost = host
+        chainPortText = "\(port)"
+        chainUsername = u.user ?? ""
+        chainPassword = u.password ?? ""
+        chainRemark = u.fragment ?? ""
+        showToast("已解析住宅代理，请点击保存并应用")
+        return true
     }
 
     private func bindBackend() {
@@ -503,6 +564,16 @@ final class GhostAppViewModel: ObservableObject {
         }
         enableIPv6 = defaults.bool(forKey: storageKeyEnableIPv6)
         customRulesText = defaults.string(forKey: storageKeyCustomRules) ?? ""
+        if let cpData = defaults.data(forKey: storageKeyChainProxy),
+           let cp = try? JSONDecoder().decode(GhostChainProxyConfig.self, from: cpData) {
+            chainEnabled = cp.enabled
+            chainProtocol = cp.protocolType == "http" ? "http" : "socks5"
+            chainHost = cp.host
+            chainPortText = cp.port > 0 ? "\(cp.port)" : ""
+            chainUsername = cp.username
+            chainPassword = cp.password
+            chainRemark = cp.remark
+        }
     }
 
     private func savePreferences() {
@@ -518,5 +589,17 @@ final class GhostAppViewModel: ObservableObject {
         defaults.set(effectiveHttpPort, forKey: storageKeyHttpPort)
         defaults.set(enableIPv6, forKey: storageKeyEnableIPv6)
         defaults.set(customRulesText, forKey: storageKeyCustomRules)
+        let cp = GhostChainProxyConfig(
+            enabled: chainEnabled,
+            protocolType: chainProtocol == "http" ? "http" : "socks5",
+            host: chainHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: Int(chainPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0,
+            username: chainUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: chainPassword,
+            remark: chainRemark.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if let cpEncoded = try? JSONEncoder().encode(cp) {
+            defaults.set(cpEncoded, forKey: storageKeyChainProxy)
+        }
     }
 }

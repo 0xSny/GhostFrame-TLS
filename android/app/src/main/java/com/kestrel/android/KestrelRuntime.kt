@@ -43,6 +43,13 @@ data class KestrelUiState(
     val httpPortText: String = "10809",
     val enableIPv6: Boolean = false,
     val customRulesText: String = "",
+    val chainEnabled: Boolean = false,
+    val chainProtocol: String = "socks5",
+    val chainHost: String = "",
+    val chainPort: String = "",
+    val chainUsername: String = "",
+    val chainPassword: String = "",
+    val chainRemark: String = "",
     val status: KestrelStatusSnapshot = KestrelStatusSnapshot(),
     val serviceActive: Boolean = false,
     val isTransitioning: Boolean = false,
@@ -99,6 +106,13 @@ object KestrelRuntime {
     private const val KEY_HTTP_PORT = "http_port"
     private const val KEY_ENABLE_IPV6 = "enable_ipv6"
     private const val KEY_CUSTOM_RULES = "custom_rules"
+    private const val KEY_CHAIN_ENABLED = "chain_enabled"
+    private const val KEY_CHAIN_PROTOCOL = "chain_protocol"
+    private const val KEY_CHAIN_HOST = "chain_host"
+    private const val KEY_CHAIN_PORT = "chain_port"
+    private const val KEY_CHAIN_USER = "chain_username"
+    private const val KEY_CHAIN_PASS = "chain_password"
+    private const val KEY_CHAIN_REMARK = "chain_remark"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -137,6 +151,13 @@ object KestrelRuntime {
         val httpPort = prefs.getString(KEY_HTTP_PORT, "10809") ?: "10809"
         val enableIPv6 = prefs.getBoolean(KEY_ENABLE_IPV6, false)
         val customRules = prefs.getString(KEY_CUSTOM_RULES, "") ?: ""
+        val chainEnabled = prefs.getBoolean(KEY_CHAIN_ENABLED, false)
+        val chainProtocol = prefs.getString(KEY_CHAIN_PROTOCOL, "socks5") ?: "socks5"
+        val chainHost = prefs.getString(KEY_CHAIN_HOST, "") ?: ""
+        val chainPort = prefs.getString(KEY_CHAIN_PORT, "") ?: ""
+        val chainUser = prefs.getString(KEY_CHAIN_USER, "") ?: ""
+        val chainPass = prefs.getString(KEY_CHAIN_PASS, "") ?: ""
+        val chainRemark = prefs.getString(KEY_CHAIN_REMARK, "") ?: ""
 
         _uiState.value = KestrelUiState(
             nodes = nodes,
@@ -149,6 +170,13 @@ object KestrelRuntime {
             httpPortText = httpPort,
             enableIPv6 = enableIPv6,
             customRulesText = customRules,
+            chainEnabled = chainEnabled,
+            chainProtocol = chainProtocol,
+            chainHost = chainHost,
+            chainPort = chainPort,
+            chainUsername = chainUser,
+            chainPassword = chainPass,
+            chainRemark = chainRemark,
             ruleStats = fetchRuleStats(),
             localLogs = listOf(
                 KestrelLogEntry(nowTime(), "Kestrel Android ${KestrelStatusSnapshot.defaultVersionLabel()} 已就绪")
@@ -218,6 +246,16 @@ object KestrelRuntime {
             put("async_connect", true)
             put("enable_ipv6", state.enableIPv6)
             put("custom_rules", JSONArray(customLines))
+            val cPort = state.chainPort.trim().toIntOrNull() ?: 0
+            put("chain_proxy", JSONObject().apply {
+                put("enabled", state.chainEnabled && state.chainHost.isNotBlank() && cPort in 1..65535)
+                put("protocol", state.chainProtocol.ifBlank { "socks5" })
+                put("host", state.chainHost.trim())
+                put("port", cPort)
+                put("username", state.chainUsername.trim())
+                put("password", state.chainPassword)
+                put("remark", state.chainRemark.trim())
+            })
         }.toString()
     }
 
@@ -333,17 +371,22 @@ object KestrelRuntime {
             current.add(0, parsed)
             targetId = parsed.id
         }
-        saveNodes(current, targetId)
-        val importedTrans = KestrelTransportMode.fromRaw(parsed.transport)
-        prefs.edit().putString(KEY_TRANSPORT_MODE, importedTrans.rawValue).apply()
+        val curSelected = _uiState.value.selectedNodeId
+        val hadActiveNode = curSelected.isNotBlank() && current.any { it.id == curSelected }
+        val nextSelectedId = if (hadActiveNode) curSelected else targetId
+        saveNodes(current, nextSelectedId)
+        val nextTrans = if (hadActiveNode) {
+            _uiState.value.transportMode
+        } else {
+            KestrelTransportMode.fromRaw(parsed.transport).also {
+                prefs.edit().putString(KEY_TRANSPORT_MODE, it.rawValue).apply()
+            }
+        }
         _uiState.update {
-            it.copy(nodes = current, selectedNodeId = targetId, transportMode = importedTrans, errorBanner = "")
+            it.copy(nodes = current, selectedNodeId = nextSelectedId, transportMode = nextTrans, errorBanner = "")
         }
-        appendLocalLog("已导入节点：${parsed.remark}")
-        showToast("已导入 ${parsed.remark}")
-        if (_uiState.value.serviceActive) {
-            reloadIfActive()
-        }
+        appendLocalLog("已添加节点：${parsed.remark}")
+        showToast("已添加 ${parsed.remark}")
         return true
     }
 
@@ -447,6 +490,49 @@ object KestrelRuntime {
             )
         }
         showToast("设置已保存")
+        if (_uiState.value.serviceActive) {
+            reloadIfActive()
+        }
+    }
+
+    fun saveChainProxy(
+        enabled: Boolean,
+        protocol: String,
+        host: String,
+        portText: String,
+        username: String,
+        password: String,
+        remark: String
+    ) {
+        val cleanProto = if (protocol.equals("http", ignoreCase = true)) "http" else "socks5"
+        val cleanHost = host.trim().trim('[', ']')
+        val portNum = portText.trim().toIntOrNull() ?: 0
+        if (enabled && (cleanHost.isEmpty() || portNum !in 1..65535)) {
+            showToast("请填写有效的链式代理地址与端口 (1-65535)")
+            return
+        }
+        prefs.edit()
+            .putBoolean(KEY_CHAIN_ENABLED, enabled)
+            .putString(KEY_CHAIN_PROTOCOL, cleanProto)
+            .putString(KEY_CHAIN_HOST, cleanHost)
+            .putString(KEY_CHAIN_PORT, if (portNum > 0) portNum.toString() else "")
+            .putString(KEY_CHAIN_USER, username.trim())
+            .putString(KEY_CHAIN_PASS, password)
+            .putString(KEY_CHAIN_REMARK, remark.trim())
+            .apply()
+        _uiState.update {
+            it.copy(
+                chainEnabled = enabled,
+                chainProtocol = cleanProto,
+                chainHost = cleanHost,
+                chainPort = if (portNum > 0) portNum.toString() else "",
+                chainUsername = username.trim(),
+                chainPassword = password,
+                chainRemark = remark.trim()
+            )
+        }
+        appendLocalLog(if (enabled) "已启用链式代理：$cleanProto://$cleanHost:$portNum" else "已关闭链式代理")
+        showToast(if (enabled) "链式代理已保存" else "已关闭链式代理")
         if (_uiState.value.serviceActive) {
             reloadIfActive()
         }

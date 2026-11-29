@@ -38,6 +38,7 @@ struct ConsoleView: View {
     @State private var showImportSheet = false
     @State private var showQRScanner = false
     @State private var showDiagnosticSheet = false
+    @State private var chainQuickURIText: String = ""
     @State private var importURIText = ""
     @State private var renamingNodeID: String?
     @State private var renameDraftText = ""
@@ -939,6 +940,89 @@ struct ConsoleView: View {
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 13)
+                            .background(KestrelPalette.brand)
+                            .cornerRadius(10)
+                    }
+                }
+                .kestrelCard()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle(isOn: $viewModel.chainEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("链式代理 (住宅 IP)")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(KestrelPalette.textPrimary)
+                            Text("Client → Kestrel VPS → 住宅代理 → 目标站点")
+                                .font(.system(size: 11))
+                                .foregroundColor(KestrelPalette.textSecondary)
+                        }
+                    }
+                    .tint(KestrelPalette.brand)
+
+                    HStack(spacing: 8) {
+                        TextField("socks5://user:pass@ip:port", text: $chainQuickURIText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(8)
+                            .background(KestrelPalette.cardAlt)
+                            .cornerRadius(8)
+                        Button("解析") {
+                            if !viewModel.parseChainProxyQuickURI(chainQuickURIText) {
+                                viewModel.showToast("无法识别代理格式")
+                            }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(KestrelPalette.brand)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(KestrelPalette.brand.opacity(0.12))
+                        .cornerRadius(8)
+                    }
+
+                    Picker("协议", selection: $viewModel.chainProtocol) {
+                        Text("SOCKS5").tag("socks5")
+                        Text("HTTP").tag("http")
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 8) {
+                        TextField("住宅代理地址", text: $viewModel.chainHost)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13, design: .monospaced))
+                            .padding(8)
+                            .background(KestrelPalette.cardAlt)
+                            .cornerRadius(8)
+                        TextField("端口", text: $viewModel.chainPortText)
+                            .textFieldStyle(.plain)
+                            .keyboardType(.numberPad)
+                            .font(.system(size: 13, design: .monospaced))
+                            .frame(width: 82)
+                            .padding(8)
+                            .background(KestrelPalette.cardAlt)
+                            .cornerRadius(8)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("用户名 (可选)", text: $viewModel.chainUsername)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(8)
+                            .background(KestrelPalette.cardAlt)
+                            .cornerRadius(8)
+                        SecureField("密码 (可选)", text: $viewModel.chainPassword)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(8)
+                            .background(KestrelPalette.cardAlt)
+                            .cornerRadius(8)
+                    }
+
+                    Button(action: { viewModel.applySettings() }) {
+                        Text("保存链式代理")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
                             .background(KestrelPalette.brand)
                             .cornerRadius(10)
                     }

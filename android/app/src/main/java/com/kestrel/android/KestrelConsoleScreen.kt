@@ -22,8 +22,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -139,7 +141,8 @@ fun KestrelConsoleScreen(
         bottomBar = {
             NavigationBar(
                 containerColor = KestrelPalette.Card,
-                tonalElevation = 0.dp
+                tonalElevation = 0.dp,
+                modifier = Modifier.navigationBarsPadding()
             ) {
                 val tabs = listOf(
                     Triple(MainTab.CONSOLE, Icons.Filled.Bolt, "控制台"),
@@ -278,7 +281,7 @@ fun KestrelConsoleScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = KestrelPalette.Brand)
                 ) {
-                    Text("导入并选中")
+                    Text("添加节点")
                 }
             },
             dismissButton = {
@@ -383,7 +386,7 @@ private fun KestrelTopBar(
     )
 
     Surface(color = KestrelPalette.Card) {
-        Column {
+        Column(modifier = Modifier.statusBarsPadding()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -719,6 +722,37 @@ private fun NodesTabContent(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onScanQr,
+                    colors = ButtonDefaults.buttonColors(containerColor = KestrelPalette.Brand),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                ) {
+                    Icon(Icons.Filled.QrCodeScanner, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("扫码添加", fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = onImport,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, KestrelPalette.Brand.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                ) {
+                    Icon(Icons.Filled.AddLink, null, tint = KestrelPalette.Brand, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("粘贴链接添加", fontSize = 13.sp, color = KestrelPalette.Brand, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
         items(state.nodes, key = { it.id }) { node ->
             val isActive = node.id == state.activeNode?.id
             Surface(
@@ -932,6 +966,13 @@ private fun SettingsTabContent(
     var upDraft by remember(state.upMbpsText) { mutableStateOf(state.upMbpsText) }
     var downDraft by remember(state.downMbpsText) { mutableStateOf(state.downMbpsText) }
     var rulesDraft by remember(state.customRulesText) { mutableStateOf(state.customRulesText) }
+    var chainEnabledDraft by remember(state.chainEnabled) { mutableStateOf(state.chainEnabled) }
+    var chainProtoDraft by remember(state.chainProtocol) { mutableStateOf(state.chainProtocol) }
+    var chainHostDraft by remember(state.chainHost) { mutableStateOf(state.chainHost) }
+    var chainPortDraft by remember(state.chainPort) { mutableStateOf(state.chainPort) }
+    var chainUserDraft by remember(state.chainUsername) { mutableStateOf(state.chainUsername) }
+    var chainPassDraft by remember(state.chainPassword) { mutableStateOf(state.chainPassword) }
+    var chainQuickUri by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -1014,6 +1055,125 @@ private fun SettingsTabContent(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("保存并热应用", color = Color.White)
+            }
+        }
+
+        PorcelainCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("链式代理 (住宅 IP)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = KestrelPalette.TextPrimary)
+                    Text("Client → Kestrel VPS → 住宅代理 → 目标站点", fontSize = 11.sp, color = KestrelPalette.TextSecondary)
+                }
+                Switch(
+                    checked = chainEnabledDraft,
+                    onCheckedChange = { chainEnabledDraft = it },
+                    colors = SwitchDefaults.colors(checkedTrackColor = KestrelPalette.Brand)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = chainQuickUri,
+                    onValueChange = { chainQuickUri = it },
+                    label = { Text("快速粘贴 (socks5://user:pass@ip:port 或 ip:port:user:pass)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = {
+                        val parsed = parseQuickChainUri(chainQuickUri)
+                        if (parsed != null) {
+                            chainEnabledDraft = true
+                            chainProtoDraft = parsed.protocol
+                            chainHostDraft = parsed.host
+                            chainPortDraft = parsed.port
+                            chainUserDraft = parsed.user
+                            chainPassDraft = parsed.pass
+                            KestrelRuntime.showToast("已解析住宅代理参数，请点击保存")
+                        } else {
+                            KestrelRuntime.showToast("无法识别代理格式")
+                        }
+                    },
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("解析", fontSize = 12.sp, color = KestrelPalette.Brand)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PillChoice(
+                    label = "SOCKS5",
+                    selected = chainProtoDraft != "http",
+                    onClick = { chainProtoDraft = "socks5" },
+                    modifier = Modifier.weight(1f)
+                )
+                PillChoice(
+                    label = "HTTP",
+                    selected = chainProtoDraft == "http",
+                    onClick = { chainProtoDraft = "http" },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = chainHostDraft,
+                    onValueChange = { chainHostDraft = it },
+                    label = { Text("住宅代理地址") },
+                    singleLine = true,
+                    modifier = Modifier.weight(2f)
+                )
+                OutlinedTextField(
+                    value = chainPortDraft,
+                    onValueChange = { chainPortDraft = it },
+                    label = { Text("端口") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = chainUserDraft,
+                    onValueChange = { chainUserDraft = it },
+                    label = { Text("用户名 (可选)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = chainPassDraft,
+                    onValueChange = { chainPassDraft = it },
+                    label = { Text("密码 (可选)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = {
+                    KestrelRuntime.saveChainProxy(
+                        enabled = chainEnabledDraft,
+                        protocol = chainProtoDraft,
+                        host = chainHostDraft,
+                        portText = chainPortDraft,
+                        username = chainUserDraft,
+                        password = chainPassDraft,
+                        remark = ""
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = KestrelPalette.Brand),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("保存链式代理", color = Color.White)
             }
         }
 
@@ -1127,4 +1287,47 @@ private fun copyText(context: Context, text: String, toast: String) {
     val cm = context.getSystemService(ClipboardManager::class.java) ?: return
     cm.setPrimaryClip(ClipData.newPlainText("Kestrel", text))
     KestrelRuntime.showToast(toast)
+}
+
+private data class QuickChainFields(
+    val protocol: String,
+    val host: String,
+    val port: String,
+    val user: String,
+    val pass: String
+)
+
+private fun parseQuickChainUri(raw: String): QuickChainFields? {
+    val s = raw.trim()
+    if (s.isEmpty()) return null
+    if (!s.contains("://")) {
+        val parts = s.split(":")
+        if (parts.size == 2 || parts.size == 4) {
+            val port = parts[1].trim().toIntOrNull() ?: return null
+            if (port !in 1..65535 || parts[0].isBlank()) return null
+            return QuickChainFields(
+                protocol = "socks5",
+                host = parts[0].trim(),
+                port = port.toString(),
+                user = if (parts.size == 4) parts[2].trim() else "",
+                pass = if (parts.size == 4) parts[3] else ""
+            )
+        }
+        return null
+    }
+    return runCatching {
+        val u = java.net.URI(s)
+        val proto = when (u.scheme?.lowercase(Locale.US)) {
+            "http", "https" -> "http"
+            "socks", "socks5", "socks5h" -> "socks5"
+            else -> return null
+        }
+        val host = u.host?.trim().orEmpty()
+        val port = u.port
+        if (host.isEmpty() || port !in 1..65535) return null
+        val ui = u.userInfo.orEmpty()
+        val user = if (ui.contains(":")) ui.substringBefore(":") else ui
+        val pass = if (ui.contains(":")) ui.substringAfter(":") else ""
+        QuickChainFields(proto, host, port.toString(), user, pass)
+    }.getOrNull()
 }

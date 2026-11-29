@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"ghostframe/internal/client"
 	"ghostframe/internal/gft"
 	"ghostframe/internal/tproxy"
 )
@@ -121,9 +122,7 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 		firstIdx := -1
 		var lastErr error
 		for _, u := range uris {
-			// When already connected, avoid mutating ActiveNode before make-before-break SelectNode completes.
-			switchNow := !wasConnected && imported == 0
-			idx, err := s.engine.ImportLink(u, switchNow)
+			idx, err := s.engine.ImportLink(u, false)
 			if err != nil {
 				lastErr = err
 			} else {
@@ -142,19 +141,17 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": msg})
 			return
 		}
-		go func(idx int, hadConn bool) {
-			if hadConn && idx >= 0 {
-				if err := s.engine.SelectNode(idx); err != nil {
-					s.engine.Logf("[KestrelBox] 新节点自动切换失败（已保留原连接，可稍后手动点击切换）: %v", err)
-				}
-			} else if !s.engine.IsConnected() {
+		_ = firstIdx
+		if !wasConnected && !s.engine.IsConnected() {
+			go func() {
 				if err := s.engine.Connect(); err != nil {
-					s.engine.Logf("[KestrelBox] 新节点自动连接失败: %v", err)
+					s.engine.Logf("[KestrelBox] 首次节点自动连接失败: %v", err)
 				}
-			}
-			s.SyncFirewall()
-		}(firstIdx, wasConnected)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "imported": imported, "active_index": firstIdx})
+				s.SyncFirewall()
+			}()
+		}
+		activeIdx := s.engine.Status()["active_node"]
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "imported": imported, "active_index": activeIdx})
 	}))
 
 	mux.HandleFunc("/api/node/select", postOnly(func(w http.ResponseWriter, r *http.Request) {
@@ -208,6 +205,48 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/chain-proxy", postOnly(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			URI      string `json:"uri"`
+			Enabled  bool   `json:"enabled"`
+			Protocol string `json:"protocol"`
+			Host     string `json:"host"`
+			Port     int    `json:"port"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Remark   string `json:"remark"`
+		}
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		var cfg client.ChainProxyConfig
+		if rawURI := strings.TrimSpace(req.URI); rawURI != "" && strings.TrimSpace(req.Host) == "" {
+			parsed, err := client.ParseChainProxyURI(rawURI)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			parsed.Enabled = req.Enabled
+			cfg = parsed
+		} else {
+			cfg = client.ChainProxyConfig{
+				Enabled:  req.Enabled,
+				Protocol: req.Protocol,
+				Host:     req.Host,
+				Port:     req.Port,
+				Username: req.Username,
+				Password: req.Password,
+				Remark:   req.Remark,
+			}
+		}
+		if err := s.engine.SetChainProxy(cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chain_proxy": s.engine.ChainProxy()})
 	}))
 
 	mux.HandleFunc("/api/node/export", postOnly(func(w http.ResponseWriter, r *http.Request) {

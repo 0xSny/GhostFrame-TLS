@@ -278,6 +278,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleSetPorts)
 	case "/api/settings/params":
 		s.requirePost(w, r, s.handleSetParams)
+	case "/api/settings/chain-proxy":
+		s.requirePost(w, r, s.handleSetChainProxy)
 	case "/api/settings/close-behavior":
 		s.requirePost(w, r, s.handleSetCloseBehavior)
 	case "/api/rules/append":
@@ -529,7 +531,7 @@ func (s *uiServer) handleNodesImport(w http.ResponseWriter, r *http.Request) {
 		if ln == "" || (!strings.HasPrefix(ln, "ksl4://") && !strings.HasPrefix(ln, "gft3://") && !strings.HasPrefix(ln, "gft2://") && !strings.HasPrefix(ln, "gft://")) {
 			continue
 		}
-		idx, err := s.eng.ImportLink(ln, imported == 0)
+		idx, err := s.eng.ImportLink(ln, false)
 		if err != nil {
 			lastErr = err
 			continue
@@ -540,7 +542,7 @@ func (s *uiServer) handleNodesImport(w http.ResponseWriter, r *http.Request) {
 		imported++
 	}
 	if imported == 0 {
-		idx, err := s.eng.ImportLink(raw, true)
+		idx, err := s.eng.ImportLink(raw, false)
 		if err != nil {
 			if lastErr != nil {
 				err = lastErr
@@ -552,15 +554,8 @@ func (s *uiServer) handleNodesImport(w http.ResponseWriter, r *http.Request) {
 		imported = 1
 	}
 
-	st := s.eng.Status()
-	curState := client.ConnState(strVal(st["state"]))
-	if firstIdx >= 0 && (curState == client.StateConnected || curState == client.StateConnecting) {
-		s.setToast(fmt.Sprintf("已导入 %d 个节点，正在无损切换...", imported), false)
-		s.switchNodeAsync(firstIdx, imported)
-	} else {
-		s.setToastSuccess(fmt.Sprintf("已成功导入 %d 个节点并激活", imported))
-		s.notifyTray()
-	}
+	s.setToastSuccess(fmt.Sprintf("已添加 %d 个节点到列表（未切换当前节点）", imported))
+	s.notifyTray()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"imported":    imported,
@@ -743,6 +738,57 @@ func (s *uiServer) handleSetPorts(w http.ResponseWriter, r *http.Request) {
 		s.notifyTray()
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
+}
+
+func (s *uiServer) handleSetChainProxy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URI      string `json:"uri"`
+		Enabled  bool   `json:"enabled"`
+		Protocol string `json:"protocol"`
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Remark   string `json:"remark"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	var cfg client.ChainProxyConfig
+	if rawURI := strings.TrimSpace(req.URI); rawURI != "" && strings.TrimSpace(req.Host) == "" {
+		parsed, err := client.ParseChainProxyURI(rawURI)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		parsed.Enabled = req.Enabled
+		cfg = parsed
+	} else {
+		cfg = client.ChainProxyConfig{
+			Enabled:  req.Enabled,
+			Protocol: req.Protocol,
+			Host:     req.Host,
+			Port:     req.Port,
+			Username: req.Username,
+			Password: req.Password,
+			Remark:   req.Remark,
+		}
+	}
+	if err := s.eng.SetChainProxy(cfg); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved := s.eng.ChainProxy()
+	if saved.Enabled {
+		s.setToastSuccess(fmt.Sprintf("链式代理已生效: %s://%s", saved.Protocol, saved.Address()))
+	} else {
+		s.setToastSuccess("已关闭链式代理（恢复 VPS 直出）")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"chain_proxy": saved,
+	})
 }
 
 func (s *uiServer) handleSetParams(w http.ResponseWriter, r *http.Request) {

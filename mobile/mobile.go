@@ -26,7 +26,7 @@ import (
 )
 
 // Version is the mobile runtime identifier (overridable via -ldflags -X).
-var Version = "v4.2.8"
+var Version = "v4.2.9"
 
 const (
 	defaultSocksPort = 10808
@@ -44,8 +44,9 @@ type mobileStartConfig struct {
 	DownMbps     *int     `json:"down_mbps,omitempty"`
 	AsyncConnect bool     `json:"async_connect,omitempty"`
 	EnableIPv6   bool     `json:"enable_ipv6,omitempty"`
-	CustomRules  []string `json:"custom_rules,omitempty"`
-	MgmtToken    string   `json:"mgmt_token,omitempty"`
+	CustomRules  []string                 `json:"custom_rules,omitempty"`
+	ChainProxy   *client.ChainProxyConfig `json:"chain_proxy,omitempty"`
+	MgmtToken    string                   `json:"mgmt_token,omitempty"`
 }
 
 type parsedLinkInfo struct {
@@ -316,6 +317,11 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 	if cfg.CustomRules != nil {
 		if err := eng.SetCustomRules(cfg.CustomRules); err != nil {
 			eng.Logf("[Mobile] apply custom rules warning: %v", err)
+		}
+	}
+	if cfg.ChainProxy != nil {
+		if err := eng.SetChainProxy(*cfg.ChainProxy); err != nil {
+			eng.Logf("[Mobile] apply chain proxy warning: %v", err)
 		}
 	}
 	if err := eng.SetLink(link); err != nil {

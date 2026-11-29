@@ -3,7 +3,6 @@
 package winui
 
 import (
-	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -469,7 +468,7 @@ func (a *appUI) importFromClipboardAsync() {
 			if ln == "" || (!strings.HasPrefix(ln, "ksl4://") && !strings.HasPrefix(ln, "gft3://") && !strings.HasPrefix(ln, "gft2://") && !strings.HasPrefix(ln, "gft://")) {
 				continue
 			}
-			idx, err := a.eng.ImportLink(ln, imported == 0)
+			idx, err := a.eng.ImportLink(ln, false)
 			if err != nil {
 				lastErr = err
 				continue
@@ -480,7 +479,7 @@ func (a *appUI) importFromClipboardAsync() {
 			imported++
 		}
 		if imported == 0 {
-			idx, err := a.eng.ImportLink(raw, true)
+			idx, err := a.eng.ImportLink(raw, false)
 			if err != nil {
 				if lastErr != nil {
 					err = lastErr
@@ -493,21 +492,9 @@ func (a *appUI) importFromClipboardAsync() {
 			firstIdx = idx
 			imported = 1
 		}
-		st := a.eng.Status()
-		curState := client.ConnState(strVal(st["state"]))
-		if firstIdx >= 0 && (curState == client.StateConnected || curState == client.StateConnecting) {
-			if a.uiSrv != nil {
-				a.uiSrv.setToast(fmt.Sprintf("已导入 %d 个节点，正在无损切换...", imported), false)
-			}
-			if err := a.eng.SelectNode(firstIdx); err != nil && !errors.Is(err, client.ErrSwitchCancelled) {
-				if a.uiSrv != nil {
-					a.uiSrv.setToast("热切换失败: "+err.Error(), true)
-				}
-			} else if a.uiSrv != nil {
-				a.uiSrv.setToastSuccess(fmt.Sprintf("已导入 %d 个节点并热切换生效", imported))
-			}
-		} else if a.uiSrv != nil {
-			a.uiSrv.setToastSuccess(fmt.Sprintf("已导入 %d 个节点并激活", imported))
+		_ = firstIdx
+		if a.uiSrv != nil {
+			a.uiSrv.setToastSuccess(fmt.Sprintf("已添加 %d 个节点到列表（未切换当前节点）", imported))
 		}
 		a.postRefresh()
 	}()

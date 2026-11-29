@@ -1120,6 +1120,52 @@ tr.alert-row { background: #FFFBEB; }
 
       <div class="card" style="margin-top:12px;">
         <div class="card-title">
+          <span>链式代理（住宅 IP 出口：Client → Kestrel VPS → 住宅代理 → 目标）</span>
+          <div class="switch-wrap" id="wrapChainProxyToggle" style="cursor:pointer;">
+            <div id="swChainProxy" class="switch"></div>
+            <span style="font-size:12px;color:var(--text-sub);font-weight:500;">启用链式代理</span>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <input id="inChainQuickUri" class="input mono" type="text" style="flex:1;min-width:240px;" placeholder="快速粘贴 socks5://user:pass@ip:port 或 ip:port:user:pass" />
+          <button id="btnParseChainUri" class="btn" type="button">解析填充</button>
+        </div>
+        <div class="form-grid">
+          <div>
+            <label class="field-label">协议</label>
+            <select id="inChainProto" class="select" style="width:100%;">
+              <option value="socks5">SOCKS5</option>
+              <option value="http">HTTP CONNECT</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label">住宅代理地址</label>
+            <input id="inChainHost" class="input mono" type="text" placeholder="1.2.3.4 或 proxy.example.com" style="width:100%;" />
+          </div>
+          <div>
+            <label class="field-label">端口</label>
+            <input id="inChainPort" class="input num mono" type="number" min="1" max="65535" placeholder="1080" style="width:100%;" />
+          </div>
+          <div>
+            <label class="field-label">用户名（可选）</label>
+            <input id="inChainUser" class="input mono" type="text" style="width:100%;" />
+          </div>
+          <div>
+            <label class="field-label">密码（可选）</label>
+            <input id="inChainPass" class="input mono" type="password" style="width:100%;" />
+          </div>
+          <div>
+            <label class="field-label">备注（可选）</label>
+            <input id="inChainRemark" class="input" type="text" placeholder="如 美国静态住宅" style="width:100%;" />
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px;">
+          <button id="btnSaveChainProxy" class="btn btn-primary" type="button">保存并应用链式代理</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">
           <span>KSLR 离线分流规则库状态</span>
           <button id="btnUpdateKSLR" class="btn btn-primary btn-sm">在线更新规则库</button>
         </div>
@@ -1733,6 +1779,16 @@ function renderSettingsTab(st) {
   const rs = st.rule_stats || {};
   $("kslrDomains").textContent = String(rs.builtin_domains || 0);
   $("kslrCidr").textContent = String(rs.builtin_cidrs || 0);
+  const cp = st.chain_proxy || {};
+  if (!window.__chainDirty) {
+    $("swChainProxy").classList.toggle("on", !!cp.enabled);
+    $("inChainProto").value = cp.protocol || "socks5";
+    $("inChainHost").value = cp.host || "";
+    $("inChainPort").value = cp.port ? String(cp.port) : "";
+    $("inChainUser").value = cp.username || "";
+    $("inChainPass").value = cp.password || "";
+    $("inChainRemark").value = cp.remark || "";
+  }
   $("kslrCustom").textContent = String(rs.custom_rules || 0);
   $("btnUpdateKSLR").disabled = !!st.rules_updating;
   $("btnUpdateKSLR").textContent = st.rules_updating ? "更新中..." : "在线更新规则库";
@@ -2113,6 +2169,63 @@ $("btnSaveParams").addEventListener("click", async () => {
   try {
     await apiFetch("/api/settings/params", { method: "POST", body: JSON.stringify({ up_mbps: up, down_mbps: dn, hop_range: hr }) });
     paramsDirty = false;
+    setTimeout(pollStatus, 120);
+  } catch (e) { showToast(e.message, "err"); }
+});
+
+["inChainProto","inChainHost","inChainPort","inChainUser","inChainPass","inChainRemark"].forEach(id => {
+  $(id).addEventListener("input", () => { window.__chainDirty = true; });
+  $(id).addEventListener("change", () => { window.__chainDirty = true; });
+});
+$("wrapChainProxyToggle").addEventListener("click", () => {
+  window.__chainDirty = true;
+  $("swChainProxy").classList.toggle("on");
+});
+$("btnParseChainUri").addEventListener("click", () => {
+  const raw = $("inChainQuickUri").value.trim();
+  if (!raw) { showToast("请先粘贴代理链接", "err"); return; }
+  let proto = "socks5", host = "", port = "", user = "", pass = "", remark = "";
+  if (!raw.includes("://")) {
+    const parts = raw.split(":");
+    if (parts.length === 2 || parts.length === 4) {
+      host = parts[0].trim(); port = parts[1].trim();
+      if (parts.length === 4) { user = parts[2].trim(); pass = parts[3]; }
+    }
+  } else {
+    try {
+      const u = new URL(raw);
+      proto = (u.protocol === "http:" || u.protocol === "https:") ? "http" : "socks5";
+      host = u.hostname || "";
+      port = u.port || "";
+      user = decodeURIComponent(u.username || "");
+      pass = decodeURIComponent(u.password || "");
+      remark = decodeURIComponent((u.hash || "").replace(/^#/, ""));
+    } catch (_) {}
+  }
+  if (!host || !port) { showToast("无法识别格式，请检查后重试", "err"); return; }
+  window.__chainDirty = true;
+  $("swChainProxy").classList.add("on");
+  $("inChainProto").value = proto;
+  $("inChainHost").value = host;
+  $("inChainPort").value = port;
+  $("inChainUser").value = user;
+  $("inChainPass").value = pass;
+  if (remark) $("inChainRemark").value = remark;
+  showToast("已解析填充，请点击保存并应用");
+});
+$("btnSaveChainProxy").addEventListener("click", async () => {
+  const payload = {
+    enabled: $("swChainProxy").classList.contains("on"),
+    protocol: $("inChainProto").value,
+    host: $("inChainHost").value.trim(),
+    port: parseInt($("inChainPort").value, 10) || 0,
+    username: $("inChainUser").value.trim(),
+    password: $("inChainPass").value,
+    remark: $("inChainRemark").value.trim()
+  };
+  try {
+    await apiFetch("/api/settings/chain-proxy", { method: "POST", body: JSON.stringify(payload) });
+    window.__chainDirty = false;
     setTimeout(pollStatus, 120);
   } catch (e) { showToast(e.message, "err"); }
 });

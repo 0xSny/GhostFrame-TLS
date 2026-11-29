@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.8"
+var Version = "v4.2.9"
 
 type ConnState string
 
@@ -44,8 +44,9 @@ type ClientConfig struct {
 	EnableIPv6    bool            `json:"enable_ipv6,omitempty"`
 	CloseToTray   *bool           `json:"close_to_tray,omitempty"`
 	CustomRules   []string        `json:"custom_rules,omitempty"`
-	RuleBundleURL string          `json:"rule_bundle_url,omitempty"`
-	Gateway       json.RawMessage `json:"gateway,omitempty"`
+	RuleBundleURL string            `json:"rule_bundle_url,omitempty"`
+	ChainProxy    *ChainProxyConfig `json:"chain_proxy,omitempty"`
+	Gateway       json.RawMessage   `json:"gateway,omitempty"`
 }
 
 // LogEntry is a single line in the client rolling log.
@@ -1628,9 +1629,28 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 		return e.dialDirectTrackedStream(resolvedDial, metricTarget, first)
 	}
 	proxyDial := selectProxyDialTarget(dialTarget, routeTarget)
-	st, err := sched.OpenStream(proxyDial, first)
-	if err != nil {
-		return nil, ActionProxy, err
+	var st gft.DataStream
+	var err error
+	if chainCfg := e.activeChainProxy(); chainCfg.Enabled {
+		st, err = sched.OpenStream(chainCfg.Address(), nil)
+		if err != nil {
+			return nil, ActionProxy, err
+		}
+		if herr := chainProxyHandshake(st, chainCfg, proxyDial); herr != nil {
+			_ = st.Close()
+			return nil, ActionProxy, herr
+		}
+		if len(first) > 0 {
+			if _, werr := st.Write(first); werr != nil {
+				_ = st.Close()
+				return nil, ActionProxy, werr
+			}
+		}
+	} else {
+		st, err = sched.OpenStream(proxyDial, first)
+		if err != nil {
+			return nil, ActionProxy, err
+		}
 	}
 	if len(first) > 0 {
 		e.RecordTargetTraffic(metricTarget, uint64(len(first)), 0)
@@ -1695,6 +1715,48 @@ func (e *Engine) OpenUDPAssociation() (gft.UDPAssociation, error) {
 		return nil, errNoActiveSession
 	}
 	return sched.OpenUDP()
+}
+
+// ChainProxy returns the configured residential/upstream chain proxy settings.
+func (e *Engine) ChainProxy() ChainProxyConfig {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.config.ChainProxy == nil {
+		return ChainProxyConfig{Protocol: "socks5"}
+	}
+	cp := *e.config.ChainProxy
+	if cp.Protocol == "" {
+		cp.Protocol = "socks5"
+	}
+	return cp
+}
+
+func (e *Engine) activeChainProxy() ChainProxyConfig {
+	cfg := e.ChainProxy()
+	if !cfg.Enabled || cfg.Host == "" || cfg.Port <= 0 {
+		return ChainProxyConfig{}
+	}
+	return cfg
+}
+
+// SetChainProxy validates, persists, and hot-applies residential/upstream proxy chaining.
+func (e *Engine) SetChainProxy(cfg ChainProxyConfig) error {
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		return err
+	}
+	cp := cfg
+	e.mu.Lock()
+	e.config.ChainProxy = &cp
+	e.mu.Unlock()
+	if err := e.SaveConfig(); err != nil {
+		return err
+	}
+	if cp.Enabled {
+		e.Logf("[ChainProxy] 已启用链式代理: %s://%s", cp.Protocol, cp.Address())
+	} else {
+		e.Logf("[ChainProxy] 已关闭链式代理（恢复 VPS 直出）")
+	}
+	return nil
 }
 
 // TunnelStream opens a single encrypted proxy stream directly to target (used for health probes / gateway services).
@@ -2779,6 +2841,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"nodes":            nodes,
 		"draining_nodes":   e.DrainingNodes(),
 		"config_load_err":  e.ConfigLoadError(),
+		"chain_proxy":      e.ChainProxy(),
 	}
 	if includeHistory {
 		out["history"] = histCopy
