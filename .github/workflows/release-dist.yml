@@ -205,31 +205,6 @@ jobs:
           (cd "$STAGE_VPN" && zip -qry "$GITHUB_WORKSPACE/dist/Kestrel-Duo-Unsigned.ipa" Payload)
           rm -rf "$STAGE_VPN"
 
-          (cd ios && xcodegen generate --spec project-companion.yml)
-          xcodebuild \
-            -project ios/KestrelAir.xcodeproj \
-            -scheme KestrelAir \
-            -configuration Release \
-            -sdk iphoneos \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            BUILD_DIR="$PWD/ios/build-companion" \
-            build
-
-          COMP_APP="$(find ios/build-companion -maxdepth 4 -type d -name 'KestrelAir.app' | head -n 1)"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${IOS_APP_VER}" "$COMP_APP/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${DIST_BUILD_NUM}" "$COMP_APP/Info.plist"
-          codesign --force --deep --sign - --timestamp=none "$COMP_APP"
-          STAGE_COMP="$(mktemp -d)"
-          mkdir -p "$STAGE_COMP/Payload"
-          cp -R "$COMP_APP" "$STAGE_COMP/Payload/KestrelAir.app"
-          (cd "$STAGE_COMP" && zip -qry "$GITHUB_WORKSPACE/dist/Kestrel-Air-Unsigned.ipa" Payload)
-          rm -rf "$STAGE_COMP"
-
           ls -lh dist/*.ipa
 
       - name: Upload iOS Dual IPAs
@@ -392,7 +367,6 @@ jobs:
             kbox-linux-arm64 \
             kbox-istoreos-arm64.tar.gz \
             Kestrel-Duo-Unsigned.ipa \
-            Kestrel-Air-Unsigned.ipa \
             Kestrel-Android.apk \
             install.sh \
             install-kbox.sh \
@@ -416,7 +390,6 @@ jobs:
           echo "has_dist_token=${HAS_DIST}" >> "$GITHUB_OUTPUT"
 
           DUO_SIZE="$(stat -c%s release-out/Kestrel-Duo-Unsigned.ipa)"
-          AIR_SIZE="$(stat -c%s release-out/Kestrel-Air-Unsigned.ipa)"
           KBOX_SIZE="$(stat -c%s release-out/kbox-istoreos-arm64.tar.gz)"
           KBOX_SHA="$(sha256sum release-out/kbox-istoreos-arm64.tar.gz | awk '{print $1}')"
           NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -458,27 +431,6 @@ jobs:
                           "localizedDescription": "Release ${TAG}",
                           "downloadURL": f"${BASE_DL}/Kestrel-Duo-Unsigned.ipa",
                           "size": int("${DUO_SIZE}"),
-                      }],
-                  },
-                  {
-                      "name": "Kestrel Air",
-                      "bundleIdentifier": "com.kestrel.air",
-                      "developerName": "Kestrel Project",
-                      "subtitle": "Portable Single-Process Proxy Edition",
-                      "localizedDescription": "Kestrel Air portable proxy edition built from ${TAG}.",
-                      "iconURL": f"${BASE_DL}/icon-kestrel.png",
-                      "tintColor": "10B981",
-                      "version": "${APP_VER}",
-                      "versionDate": "${NOW_ISO}",
-                      "versionDescription": "Release ${TAG}",
-                      "downloadURL": f"${BASE_DL}/Kestrel-Air-Unsigned.ipa",
-                      "size": int("${AIR_SIZE}"),
-                      "versions": [{
-                          "version": "${APP_VER}",
-                          "date": "${NOW_ISO}",
-                          "localizedDescription": "Release ${TAG}",
-                          "downloadURL": f"${BASE_DL}/Kestrel-Air-Unsigned.ipa",
-                          "size": int("${AIR_SIZE}"),
                       }],
                   },
               ],

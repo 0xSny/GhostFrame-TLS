@@ -146,71 +146,10 @@ jobs:
           rm -rf "$STAGE_VPN"
           ls -lh dist/Kestrel-Duo-Unsigned.ipa
 
-      - name: Build & Package Edition B (Kestrel-Air-Unsigned.ipa)
-        run: |
-          (cd ios && xcodegen generate --spec project-companion.yml)
-          git diff --exit-code ios/companion
-          xcodebuild \
-            -project ios/KestrelAir.xcodeproj \
-            -scheme KestrelAir \
-            -configuration Release \
-            -sdk iphoneos \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            BUILD_DIR="$PWD/ios/build-companion" \
-            build
-
-          COMP_APP="$(find ios/build-companion -maxdepth 4 -type d -name 'KestrelAir.app' | head -n 1)"
-          test -n "$COMP_APP" && test -d "$COMP_APP"
-          test ! -d "$COMP_APP/PlugIns"
-
-          plutil -p "$COMP_APP/Info.plist" | grep -q "audio"
-          plutil -p "$COMP_APP/Info.plist" | grep -q "shadowrocket"
-
-          RAW_VER="$(tr -d ' \t\r\n' < VERSION)"
-          IOS_APP_VER="${RAW_VER#v}"
-          IOS_APP_VER="${IOS_APP_VER%-LTS}"
-          if [[ "${IOS_APP_VER}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            BUILD_NUM="$((BASH_REMATCH[1] * 100 + BASH_REMATCH[2] * 10 + BASH_REMATCH[3]))"
-          else
-            BUILD_NUM=$((410 + GITHUB_RUN_NUMBER))
-          fi
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${IOS_APP_VER}" "$COMP_APP/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "$COMP_APP/Info.plist"
-
-          # Single-process pure ad-hoc signature with ZERO restricted entitlements
-          codesign --force --deep --sign - --timestamp=none "$COMP_APP"
-          test -f "$COMP_APP/Assets.car"
-
-          COMP_ENT="$(codesign -d --entitlements - --xml "$COMP_APP" 2>&1 || true)"
-          echo "=== KestrelAir entitlements check ==="
-          echo "$COMP_ENT"
-          ! echo "$COMP_ENT" | grep -q "networkextension"
-          ! echo "$COMP_ENT" | grep -q "application-groups"
-
-          STAGE_COMP="$(mktemp -d)"
-          mkdir -p "$STAGE_COMP/Payload"
-          cp -R "$COMP_APP" "$STAGE_COMP/Payload/KestrelAir.app"
-          (cd "$STAGE_COMP" && zip -qry "$GITHUB_WORKSPACE/dist/Kestrel-Air-Unsigned.ipa" Payload)
-          rm -rf "$STAGE_COMP"
-          ls -lh dist/Kestrel-Air-Unsigned.ipa
-
       - name: Upload Kestrel-Duo-Unsigned.ipa
         uses: actions/upload-artifact@v4
         with:
           name: Kestrel-Duo-Unsigned-IPA
           path: dist/Kestrel-Duo-Unsigned.ipa
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload Kestrel-Air-Unsigned.ipa
-        uses: actions/upload-artifact@v4
-        with:
-          name: Kestrel-Air-Unsigned-IPA
-          path: dist/Kestrel-Air-Unsigned.ipa
           if-no-files-found: error
           retention-days: 30
