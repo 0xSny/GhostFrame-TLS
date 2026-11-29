@@ -2,36 +2,6 @@ name: Build Windows Client (Kestrel-Pro)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "cmd/gft-client-gui/**"
-      - "cmd/kestrel-setup/**"
-      - "internal/winui/**"
-      - "internal/wininstall/**"
-      - "internal/gft/**"
-      - "internal/gftrtc/**"
-      - "internal/netbind/**"
-      - "internal/client/**"
-      - "configs/client.example.json"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/build-client.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "cmd/gft-client-gui/**"
-      - "cmd/kestrel-setup/**"
-      - "internal/winui/**"
-      - "internal/wininstall/**"
-      - "internal/gft/**"
-      - "internal/gftrtc/**"
-      - "internal/netbind/**"
-      - "internal/client/**"
-      - "configs/client.example.json"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/build-client.yml"
 
 jobs:
   test-and-build:

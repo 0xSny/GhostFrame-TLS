@@ -2,20 +2,6 @@ name: Build Android APK (Kestrel)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "mobile/**"
-      - "android/**"
-      - "internal/netbind/**"
-      - "internal/gftrtc/**"
-      - "internal/gft/**"
-      - "internal/client/**"
-      - "internal/tunstack/**"
-      - "VERSION"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/build-android.yml"
 
 jobs:
   build-android:
@@ -83,7 +69,7 @@ jobs:
           APP_VER="${APP_VER%-LTS}"
           REL_VER="v${APP_VER}"
           gomobile bind \
-            -target=android/arm64,android/arm,android/amd64 \
+            -target=android/arm64,android/arm \
             -androidapi=24 \
             -trimpath \
             -ldflags="-s -w -X ghostframe/internal/client.Version=${REL_VER} -X ghostframe/mobile.Version=${REL_VER}" \

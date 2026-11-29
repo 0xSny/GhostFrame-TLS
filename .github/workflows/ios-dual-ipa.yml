@@ -2,20 +2,6 @@ name: Build iOS Dual Unsigned IPAs
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "mobile/**"
-      - "ios/**"
-      - "internal/netbind/**"
-      - "internal/gftrtc/**"
-      - "internal/gft/**"
-      - "internal/client/**"
-      - "internal/tunstack/**"
-      - "tools/gen-ios-icon/**"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/ios-dual-ipa.yml"
 
 jobs:
   build-ios-dual:

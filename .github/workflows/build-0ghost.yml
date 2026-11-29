@@ -2,38 +2,6 @@ name: Build KestrelBox Side-Router (N1 iStoreOS)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "cmd/0ghost/**"
-      - "internal/tproxy/**"
-      - "internal/gft/**"
-      - "internal/gftrtc/**"
-      - "internal/netbind/**"
-      - "internal/client/**"
-      - "openwrt/**"
-      - "scripts/build_0ghost.ps1"
-      - "scripts/install-kbox.sh"
-      - "scripts/install-0ghost.sh"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/build-0ghost.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "cmd/0ghost/**"
-      - "internal/tproxy/**"
-      - "internal/gft/**"
-      - "internal/gftrtc/**"
-      - "internal/netbind/**"
-      - "internal/client/**"
-      - "openwrt/**"
-      - "scripts/build_0ghost.ps1"
-      - "scripts/install-kbox.sh"
-      - "scripts/install-0ghost.sh"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/build-0ghost.yml"
 
 jobs:
   test-and-build:
