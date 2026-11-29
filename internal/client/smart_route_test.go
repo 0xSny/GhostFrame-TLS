@@ -473,3 +473,79 @@ func TestSmartRouteTimeoutBackoffAndNetGenInvalidation(t *testing.T) {
 		t.Fatal("stale-generation entry was unexpectedly cached")
 	}
 }
+
+func TestBuiltinCNDirectRulesExpanded(t *testing.T) {
+	r := NewRouter()
+
+	directTargets := []string{
+		// Kuaishou full domain family
+		"www.kuaishou.com:443",
+		"m.kuaishou.cn:443",
+		"api.gifshow.com:443",
+		"tx2.a.yximgs.com:443",
+		"p1.kwimgs.com:443",
+		"open.ksapisrv.com:443",
+		"cdn.kspkg.com:443",
+		"live.kuaishouzt.com:443",
+		"pay.kuaishoupay.com:443",
+		"pull.kwaicdn.com:443",
+		"www.kwai.com:443",
+		"static.etoote.com:443",
+		"api.inkuai.com:443",
+		"log.chenzhongtech.com:443",
+		"cdn.eckwai.com:443",
+
+		// ByteDance / Douyin / Feishu
+		"v3-dy-o.zjcdn.com:443",
+		"p3-sign.douyinpic.com:443",
+		"v26-web.douyinvod.com:443",
+		"lf1-cdn-tos.douyinstatic.com:443",
+		"aweme.snssdk.com:443",
+		"is.snssdk.com:443",
+		"api.amemv.com:443",
+		"www.iesdouyin.com:443",
+		"sf1-ttcdn-tos.pstatp.com:443",
+		"mon.zijieapi.com:443",
+		"sf16-scmcdn-sg.feishucdn.com:443",
+		"internal-api.feishu.net:443",
+
+		// Domestic apps / CDN / Netdisk / Banks / Logistics / Hardware
+		"pay.wechatpay.cn:443",
+		"img.xhscdn.net:443",
+		"api.biliapi.com:443",
+		"static.biligame.com:443",
+		"cdn.pddpic.com:443",
+		"api.sankuai.com:443",
+		"www.123pan.com:443",
+		"www.115.com:443",
+		"dl.todesk.com:443",
+		"client.sunlogin.net:443",
+		"www.chaoxing.com:443",
+		"www.cnki.net:443",
+		"mybank.icbc.com.cn:443",
+		"www.cmbchina.com:443",
+		"www.10086.cn:443",
+		"www.zto.com:443",
+		"www.qunar.com:443",
+		"update.miui.com:443",
+		"cloud.hicloud.com:443",
+		"cdn.wangsu.com:443",
+	}
+	for _, hp := range directTargets {
+		if act, reason := r.DecideWithReason(RouteRule, hp); act != ActionDirect {
+			t.Fatalf("expected ActionDirect for %s, got (%v, %q)", hp, act, reason)
+		}
+	}
+
+	proxyTargets := []string{
+		"www.google.com:443",
+		"api.openai.com:443",
+		"github.com:443",
+		"t.me:443",
+	}
+	for _, hp := range proxyTargets {
+		if act, reason := r.DecideWithReason(RouteRule, hp); act != ActionProxy {
+			t.Fatalf("expected ActionProxy for %s, got (%v, %q)", hp, act, reason)
+		}
+	}
+}
