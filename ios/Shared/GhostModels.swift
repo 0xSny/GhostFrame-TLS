@@ -193,6 +193,7 @@ struct GhostEngineConfig: Codable, Equatable {
         asyncConnect: Bool = true,
         enableIPv6: Bool = false,
         customRules: [String] = [],
+        chainProxy: GhostChainProxyConfig? = nil,
         mgmtToken: String? = nil
     ) {
         self.linkURI = linkURI
@@ -205,6 +206,7 @@ struct GhostEngineConfig: Codable, Equatable {
         self.asyncConnect = asyncConnect
         self.enableIPv6 = enableIPv6
         self.customRules = customRules
+        self.chainProxy = chainProxy
         self.mgmtToken = mgmtToken
     }
 
@@ -220,6 +222,7 @@ struct GhostEngineConfig: Codable, Equatable {
         asyncConnect = (try? c.decode(Bool.self, forKey: .asyncConnect)) ?? true
         enableIPv6 = (try? c.decode(Bool.self, forKey: .enableIPv6)) ?? false
         customRules = (try? c.decode([String].self, forKey: .customRules)) ?? []
+        chainProxy = try? c.decodeIfPresent(GhostChainProxyConfig.self, forKey: .chainProxy)
         mgmtToken = try? c.decodeIfPresent(String.self, forKey: .mgmtToken)
     }
 
