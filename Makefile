@@ -3,7 +3,7 @@ LDFLAGS     := -s -w
 WIN_LDFLAGS := -s -w -H=windowsgui
 DIST_DIR    := dist
 
-.PHONY: all vet test test-race build build-server build-core build-windows build-kbox clean
+.PHONY: all vet test test-race build build-server build-core build-windows build-kbox update-rules clean
 
 all: build
 
@@ -35,6 +35,9 @@ build-windows:
 build-kbox:
 	mkdir -p $(DIST_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/kbox-linux-arm64 ./cmd/0ghost
+
+update-rules:
+	go run ./tools/gen-rules -update-cidr
 
 clean:
 	rm -rf $(DIST_DIR)

@@ -1,0 +1,53 @@
+name: Update Embedded Rules & CN CIDRs
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  KSL_NO_SYSPROXY: "1"
+
+jobs:
+  update-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Regenerate rules_bundle.zlib and CN IPv4/IPv6 CIDRs
+        run: go run ./tools/gen-rules -update-cidr
+
+      - name: Verify client and generator tests
+        run: go test -count=1 ./internal/client ./tools/gen-rules
+
+      - name: Upload regenerated rules_bundle.zlib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rules-bundle
+          path: internal/client/rules_bundle.zlib
+          if-no-files-found: error
+
+      - name: Commit and push updated bundles if changed
+        run: |
+          set -euo pipefail
+          if git diff --quiet internal/client/rules_bundle.zlib internal/client/cn_ipv4.zlib internal/client/cn_ipv6.zlib; then
+            echo "No rule or CIDR changes detected."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add internal/client/rules_bundle.zlib internal/client/cn_ipv4.zlib internal/client/cn_ipv6.zlib
+          git commit -m "chore(rules): refresh multi-source rules_bundle and CN CIDRs"
+          git push origin HEAD:main

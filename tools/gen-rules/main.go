@@ -1,43 +1,126 @@
-// Command gen-rules fetches Loyalsoldier/clash-rules (and optional MetaCubeX sources),
-// merges Kestrel curated direct/proxy/leak-check/DoH guard sets, guarantees strict
-// zero-collision 64-bit domain suffix hash tables, and writes rules_bundle.zlib.
+// Command gen-rules aggregates multi-source domain rules (Loyalsoldier/clash-rules,
+// MetaCubeX/meta-rules-dat, felixonmars/dnsmasq-china-list) and domestic IPv4/IPv6
+// CIDRs (MetaCubeX geoip/cn + gaoyifan/china-operator-ip), merges Kestrel curated
+// direct/proxy/leak-check/DoH guard sets, prunes redundant subdomains within RAM
+// budget, and writes compressed rules_bundle.zlib, cn_ipv4.zlib, and cn_ipv6.zlib.
 package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/zlib"
+	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/bits"
+	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
 	"ghostframe/internal/client"
 )
 
+const (
+	defaultDirectURLs = "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple-cn.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google-cn.list," +
+		"https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf"
+
+	defaultProxyURLs = "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt," +
+		"https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.list"
+
+	defaultCIDRURLs = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list," +
+		"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt," +
+		"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
+
+	maxPrunedBundleEntries = 205000
+	minPrunedBundleEntries = 105000
+	targetPrunedMaxEntries = 200000
+)
+
+var extraCNIPv4CIDRs = []string{
+	"81.68.0.0/14",
+	"82.156.0.0/15",
+	"43.128.0.0/10",
+	"159.75.0.0/16",
+	"175.24.0.0/14",
+	"129.204.0.0/16",
+	"8.128.0.0/10",
+	"47.96.0.0/11",
+}
+
+var excludedIPv4CIDRs = []string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"224.0.0.0/4",
+	"240.0.0.0/4",
+}
+
+var excludedIPv6CIDRs = []string{
+	"::/128",
+	"::1/128",
+	"fc00::/7",
+	"fe80::/10",
+	"ff00::/8",
+}
+
 func fetchLines(cli *http.Client, url string) ([]string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+		lines, retryable, err := fetchLinesOnce(cli, url)
+		if err == nil {
+			return lines, nil
+		}
+		lastErr = err
+		if !retryable {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func fetchLinesOnce(cli *http.Client, url string) ([]string, bool, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	req.Header.Set("User-Agent", "Kestrel-GenRules/1.0")
+	req.Header.Set("User-Agent", "Kestrel-GenRules/2.0")
 	resp, err := cli.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		return nil, retryable, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 	}
 	var out []string
-	sc := bufio.NewScanner(io.LimitReader(resp.Body, 32<<20))
+	sc := bufio.NewScanner(io.LimitReader(resp.Body, 64<<20))
 	buf := make([]byte, 0, 64*1024)
 	sc.Buffer(buf, 1024*1024)
 	for sc.Scan() {
 		out = append(out, sc.Text())
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, true, err
+	}
+	return out, false, nil
 }
 
 func parseRuleLine(raw string) (string, bool) {
@@ -45,22 +128,30 @@ func parseRuleLine(raw string) (string, bool) {
 	if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "payload:") {
 		return "", false
 	}
-	ln = strings.TrimPrefix(ln, "- ")
-	ln = strings.TrimSpace(ln)
-	ln = strings.Trim(ln, "'\"")
-	if strings.HasPrefix(ln, "regexp:") || strings.HasPrefix(ln, "keyword:") || strings.HasPrefix(ln, "ip-cidr") {
-		return "", false
-	}
-	if idx := strings.Index(ln, ":"); idx >= 0 {
-		prefix := strings.ToLower(strings.TrimSpace(ln[:idx]))
-		if prefix == "domain" || prefix == "domain-suffix" || prefix == "full" {
-			ln = ln[idx+1:]
+	if strings.HasPrefix(ln, "server=/") || strings.HasPrefix(ln, "address=/") {
+		parts := strings.Split(ln, "/")
+		if len(parts) < 3 {
+			return "", false
 		}
-	}
-	if strings.Contains(ln, ",") {
-		parts := strings.Split(ln, ",")
-		if len(parts) >= 2 {
-			ln = parts[1]
+		ln = parts[1]
+	} else {
+		ln = strings.TrimPrefix(ln, "- ")
+		ln = strings.TrimSpace(ln)
+		ln = strings.Trim(ln, "'\"")
+		if strings.HasPrefix(ln, "regexp:") || strings.HasPrefix(ln, "keyword:") || strings.HasPrefix(ln, "ip-cidr") {
+			return "", false
+		}
+		if idx := strings.Index(ln, ":"); idx >= 0 {
+			prefix := strings.ToLower(strings.TrimSpace(ln[:idx]))
+			if prefix == "domain" || prefix == "domain-suffix" || prefix == "full" {
+				ln = ln[idx+1:]
+			}
+		}
+		if strings.Contains(ln, ",") {
+			parts := strings.Split(ln, ",")
+			if len(parts) >= 2 {
+				ln = parts[1]
+			}
 		}
 	}
 	ln = strings.TrimSpace(strings.ToLower(ln))
@@ -73,18 +164,395 @@ func parseRuleLine(raw string) (string, bool) {
 	return ln, true
 }
 
+// pruneRedundantSubdomains removes domains from set when a strict parent suffix is already
+// in set and no intermediate suffix between the domain and that parent exists in opposite.
+func pruneRedundantSubdomains(set, opposite map[string]struct{}) int {
+	removed := 0
+	for d := range set {
+		redundant := false
+		for i := 0; i < len(d); i++ {
+			if d[i] != '.' || i+1 >= len(d) {
+				continue
+			}
+			par := d[i+1:]
+			if _, blocked := opposite[par]; blocked {
+				break
+			}
+			if _, exists := set[par]; exists {
+				redundant = true
+				break
+			}
+		}
+		if redundant {
+			delete(set, d)
+			removed++
+		}
+	}
+	return removed
+}
+
+func pruneCNBudget(directSet, proxySet, curatedDirect map[string]struct{}) int {
+	total := len(directSet) + len(proxySet)
+	if total <= maxPrunedBundleEntries {
+		return 0
+	}
+	cnDomains := make([]string, 0, len(directSet)/4)
+	for d := range directSet {
+		if strings.HasSuffix(d, ".cn") {
+			if _, keep := curatedDirect[d]; !keep {
+				cnDomains = append(cnDomains, d)
+			}
+		}
+	}
+	sort.Strings(cnDomains)
+	needDrop := total - targetPrunedMaxEntries
+	maxDrop := total - minPrunedBundleEntries
+	if maxDrop < 0 {
+		maxDrop = 0
+	}
+	if needDrop > maxDrop {
+		needDrop = maxDrop
+	}
+	if needDrop > len(cnDomains) {
+		needDrop = len(cnDomains)
+	}
+	for i := 0; i < needDrop; i++ {
+		delete(directSet, cnDomains[i])
+	}
+	return needDrop
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+type ipRange struct {
+	lo uint32
+	hi uint32
+}
+
+func parseIPv4CIDRRange(raw string) (ipRange, bool) {
+	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(raw))
+	if err != nil {
+		return ipRange{}, false
+	}
+	ip4 := ipNet.IP.To4()
+	if ip4 == nil {
+		return ipRange{}, false
+	}
+	lo := binary.BigEndian.Uint32(ip4)
+	mask := binary.BigEndian.Uint32(ipNet.Mask)
+	hi := lo | ^mask
+	return ipRange{lo: lo, hi: hi}, true
+}
+
+func mergeIPv4Ranges(ranges []ipRange) []ipRange {
+	if len(ranges) == 0 {
+		return nil
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].lo == ranges[j].lo {
+			return ranges[i].hi < ranges[j].hi
+		}
+		return ranges[i].lo < ranges[j].lo
+	})
+	merged := make([]ipRange, 0, len(ranges))
+	for _, r := range ranges {
+		n := len(merged)
+		if n > 0 && uint64(merged[n-1].hi)+1 >= uint64(r.lo) {
+			if r.hi > merged[n-1].hi {
+				merged[n-1].hi = r.hi
+			}
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
+}
+
+func subtractIPv4Ranges(ranges, excludes []ipRange) []ipRange {
+	cur := mergeIPv4Ranges(ranges)
+	ex := mergeIPv4Ranges(excludes)
+	if len(cur) == 0 || len(ex) == 0 {
+		return cur
+	}
+	out := make([]ipRange, 0, len(cur))
+	j := 0
+	for _, r := range cur {
+		lo, hi := r.lo, r.hi
+		for j < len(ex) && ex[j].hi < lo {
+			j++
+		}
+		k := j
+		for k < len(ex) && ex[k].lo <= hi {
+			if ex[k].lo > lo {
+				out = append(out, ipRange{lo: lo, hi: ex[k].lo - 1})
+			}
+			if ex[k].hi >= hi {
+				lo = hi
+				hi = 0
+				break
+			}
+			lo = ex[k].hi + 1
+			k++
+		}
+		if lo <= hi && !(lo == 0 && hi == 0 && r.hi != 0) {
+			out = append(out, ipRange{lo: lo, hi: hi})
+		}
+	}
+	return out
+}
+
+func rangeToCanonicalCIDRs(r ipRange, out *[]ipRangeEntry) {
+	cur := uint64(r.lo)
+	end := uint64(r.hi)
+	for cur <= end {
+		var tz int
+		if cur == 0 {
+			tz = 32
+		} else {
+			tz = bits.TrailingZeros64(cur)
+		}
+		rem := end - cur + 1
+		maxPow := bits.Len64(rem) - 1
+		shift := tz
+		if maxPow < shift {
+			shift = maxPow
+		}
+		pref := 32 - shift
+		*out = append(*out, ipRangeEntry{ip: uint32(cur), prefix: uint8(pref)})
+		cur += uint64(1) << shift
+	}
+}
+
+type ipRangeEntry struct {
+	ip     uint32
+	prefix uint8
+}
+
+func encodeCNIPv4Zlib(cidrLines []string) ([]byte, int, []ipRange, error) {
+	var rawRanges []ipRange
+	for _, ln := range cidrLines {
+		s := strings.TrimSpace(ln)
+		if s == "" || strings.HasPrefix(s, "#") || strings.Contains(s, ":") {
+			continue
+		}
+		if r, ok := parseIPv4CIDRRange(s); ok {
+			rawRanges = append(rawRanges, r)
+		}
+	}
+	for _, s := range extraCNIPv4CIDRs {
+		if r, ok := parseIPv4CIDRRange(s); ok {
+			rawRanges = append(rawRanges, r)
+		}
+	}
+	var excludes []ipRange
+	for _, s := range excludedIPv4CIDRs {
+		if r, ok := parseIPv4CIDRRange(s); ok {
+			excludes = append(excludes, r)
+		}
+	}
+
+	merged := subtractIPv4Ranges(rawRanges, excludes)
+	entries := make([]ipRangeEntry, 0, len(merged))
+	for _, r := range merged {
+		rangeToCanonicalCIDRs(r, &entries)
+	}
+	if len(entries) == 0 {
+		return nil, 0, nil, errors.New("no valid IPv4 CIDRs")
+	}
+
+	var buf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&buf, zlib.BestCompression)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var rec [5]byte
+	for _, e := range entries {
+		binary.BigEndian.PutUint32(rec[0:4], e.ip)
+		rec[4] = e.prefix
+		if _, err := zw.Write(rec[:]); err != nil {
+			_ = zw.Close()
+			return nil, 0, nil, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, 0, nil, err
+	}
+	return buf.Bytes(), len(entries), merged, nil
+}
+
+type ipv6Entry struct {
+	ip     [16]byte
+	prefix uint8
+}
+
+func parseIPv6CIDR(raw string) (ipv6Entry, bool) {
+	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(raw))
+	if err != nil {
+		return ipv6Entry{}, false
+	}
+	if ipNet.IP.To4() != nil {
+		return ipv6Entry{}, false
+	}
+	ip16 := ipNet.IP.Mask(ipNet.Mask).To16()
+	if ip16 == nil {
+		return ipv6Entry{}, false
+	}
+	ones, totalBits := ipNet.Mask.Size()
+	if totalBits != 128 || ones < 0 || ones > 128 {
+		return ipv6Entry{}, false
+	}
+	var e ipv6Entry
+	copy(e.ip[:], ip16)
+	e.prefix = uint8(ones)
+	return e, true
+}
+
+func ipv6Contains(parent, child ipv6Entry) bool {
+	if parent.prefix > child.prefix {
+		return false
+	}
+	fullBytes := int(parent.prefix) / 8
+	if !bytes.Equal(parent.ip[:fullBytes], child.ip[:fullBytes]) {
+		return false
+	}
+	remBits := int(parent.prefix) % 8
+	if remBits == 0 {
+		return true
+	}
+	mask := byte(0xFF << (8 - remBits))
+	return (parent.ip[fullBytes] & mask) == (child.ip[fullBytes] & mask)
+}
+
+func encodeCNIPv6Zlib(cidrLines []string) ([]byte, int, []ipv6Entry, error) {
+	var excludes []ipv6Entry
+	for _, s := range excludedIPv6CIDRs {
+		if e, ok := parseIPv6CIDR(s); ok {
+			excludes = append(excludes, e)
+		}
+	}
+
+	seen := make(map[ipv6Entry]struct{}, len(cidrLines))
+	entries := make([]ipv6Entry, 0, len(cidrLines))
+	for _, ln := range cidrLines {
+		s := strings.TrimSpace(ln)
+		if s == "" || strings.HasPrefix(s, "#") || !strings.Contains(s, ":") {
+			continue
+		}
+		e, ok := parseIPv6CIDR(s)
+		if !ok {
+			continue
+		}
+		excluded := false
+		for _, ex := range excludes {
+			if ipv6Contains(ex, e) || ipv6Contains(e, ex) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		if _, dup := seen[e]; dup {
+			continue
+		}
+		seen[e] = struct{}{}
+		entries = append(entries, e)
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if c := bytes.Compare(entries[i].ip[:], entries[j].ip[:]); c != 0 {
+			return c < 0
+		}
+		return entries[i].prefix < entries[j].prefix
+	})
+
+	// Drop child prefixes already covered by a shorter parent prefix.
+	kept := make([]ipv6Entry, 0, len(entries))
+	for _, e := range entries {
+		covered := false
+		for k := len(kept) - 1; k >= 0; k-- {
+			if ipv6Contains(kept[k], e) {
+				covered = true
+				break
+			}
+			if kept[k].ip[0] != e.ip[0] {
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, 0, nil, errors.New("no valid IPv6 CIDRs")
+	}
+
+	var buf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&buf, zlib.BestCompression)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var rec [17]byte
+	for _, e := range kept {
+		copy(rec[0:16], e.ip[:])
+		rec[16] = e.prefix
+		if _, err := zw.Write(rec[:]); err != nil {
+			_ = zw.Close()
+			return nil, 0, nil, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, 0, nil, err
+	}
+	return buf.Bytes(), len(kept), kept, nil
+}
+
+func validateCanaryIPs(v4Ranges []ipRange, v6Entries []ipv6Entry) error {
+	for _, ipStr := range []string{"1.1.1.1", "8.8.8.8"} {
+		ip4 := net.ParseIP(ipStr).To4()
+		v := binary.BigEndian.Uint32(ip4)
+		for _, r := range v4Ranges {
+			if r.lo <= v && v <= r.hi {
+				return fmt.Errorf("overseas canary IPv4 %s matched CN range", ipStr)
+			}
+		}
+	}
+	ip6 := net.ParseIP("2606:4700:4700::1111").To16()
+	var probe ipv6Entry
+	copy(probe.ip[:], ip6)
+	probe.prefix = 128
+	for _, e := range v6Entries {
+		if ipv6Contains(e, probe) {
+			return fmt.Errorf("overseas canary IPv6 2606:4700:4700::1111 matched CN range")
+		}
+	}
+	return nil
+}
+
 func main() {
 	outPath := flag.String("out", "internal/client/rules_bundle.zlib", "output path for compressed KSLR rule bundle")
-	directURL := flag.String("direct-url", "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt", "direct domain list URL")
-	proxyURL := flag.String("proxy-url", "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt", "proxy domain list URL")
-	gfwURL := flag.String("gfw-url", "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt", "GFW domain list URL")
+	directURLs := flag.String("direct-urls", defaultDirectURLs, "comma-separated direct domain list URLs")
+	proxyURLs := flag.String("proxy-urls", defaultProxyURLs, "comma-separated proxy domain list URLs")
+	updateCIDR := flag.Bool("update-cidr", false, "also fetch and regenerate cn_ipv4.zlib and cn_ipv6.zlib")
+	cidrURLs := flag.String("cidr-urls", defaultCIDRURLs, "comma-separated CN IPv4/IPv6 CIDR list URLs")
+	cnIPv4Out := flag.String("cn-ipv4-out", "internal/client/cn_ipv4.zlib", "output path for compressed CN IPv4 CIDRs")
+	cnIPv6Out := flag.String("cn-ipv6-out", "internal/client/cn_ipv6.zlib", "output path for compressed CN IPv6 CIDRs")
 	flag.Parse()
 
 	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	cli := &http.Client{Transport: tr, Timeout: 45 * time.Second}
+	cli := &http.Client{Transport: tr, Timeout: 90 * time.Second}
 
-	proxySet := make(map[string]struct{}, 32000)
-	directSet := make(map[string]struct{}, 120000)
+	proxySet := make(map[string]struct{}, 64000)
+	directSet := make(map[string]struct{}, 180000)
 
 	addDomains := func(dst map[string]struct{}, url string) int {
 		lines, err := fetchLines(cli, url)
@@ -101,12 +569,18 @@ func main() {
 				}
 			}
 		}
+		fmt.Printf("  fetched %-65s -> +%d domains\n", url, n)
 		return n
 	}
 
-	nProxy := addDomains(proxySet, *proxyURL)
-	nGFW := addDomains(proxySet, *gfwURL)
-	nDirect := addDomains(directSet, *directURL)
+	rawProxyTotal := 0
+	for _, u := range splitCSV(*proxyURLs) {
+		rawProxyTotal += addDomains(proxySet, u)
+	}
+	rawDirectTotal := 0
+	for _, u := range splitCSV(*directURLs) {
+		rawDirectTotal += addDomains(directSet, u)
+	}
 
 	// Merge curated Kestrel sets and mini-game SDKs.
 	for _, d := range client.BuiltinProxyDomains() {
@@ -127,7 +601,7 @@ func main() {
 		directSet[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
 	}
 
-	// Curated BuiltinDirectDomains win over community proxy lists so CN CDNs (steamcontent, cdn-apple, windowsupdate, kimi.ai) stay direct.
+	// 1. Curated BuiltinDirectDomains win over community proxy lists.
 	curatedDirect := make(map[string]struct{})
 	for _, d := range client.BuiltinDirectDomains() {
 		d = strings.ToLower(strings.TrimSpace(d))
@@ -135,17 +609,28 @@ func main() {
 		delete(proxySet, d)
 	}
 
-	// Leak-check & DoH guard domains and all Proxy domains MUST NEVER remain in Direct.
+	// 2. Leak-check & DoH guard domains and BuiltinProxyDomains strictly win over Direct.
 	for _, d := range client.LeakAndDoHGuardDomains() {
 		d = strings.ToLower(strings.TrimSpace(d))
 		delete(directSet, d)
 		proxySet[d] = struct{}{}
 	}
+	for _, d := range client.BuiltinProxyDomains() {
+		d = strings.ToLower(strings.TrimSpace(d))
+		delete(directSet, d)
+		proxySet[d] = struct{}{}
+	}
+
+	// 3. Remaining proxySet entries win over non-curated Direct entries.
 	for d := range proxySet {
 		if _, keepCurated := curatedDirect[d]; !keepCurated {
 			delete(directSet, d)
 		}
 	}
+
+	prunedDirect := pruneRedundantSubdomains(directSet, proxySet)
+	prunedProxy := pruneRedundantSubdomains(proxySet, directSet)
+	prunedCN := pruneCNBudget(directSet, proxySet, curatedDirect)
 
 	proxySlice := make([]string, 0, len(proxySet))
 	for d := range proxySet {
@@ -165,6 +650,51 @@ func main() {
 		fmt.Fprintf(os.Stderr, "write %s failed: %v\n", *outPath, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Generated %s: fetched(proxy=%d gfw=%d direct=%d) -> packed(proxy=%d direct=%d total=%d) salt=%d size=%d bytes (~%.2f MiB RAM index)\n",
-		*outPath, nProxy, nGFW, nDirect, pn, dn, pn+dn, salt, len(blob), float64((pn+dn)*8)/(1024*1024))
+	fmt.Printf("Generated %s: raw(proxy=%d direct=%d) pruned(subDirect=%d subProxy=%d cnBudget=%d) -> packed(proxy=%d direct=%d total=%d) salt=%d size=%d bytes (~%.2f MiB RAM index)\n",
+		*outPath, rawProxyTotal, rawDirectTotal, prunedDirect, prunedProxy, prunedCN, pn, dn, pn+dn, salt, len(blob), float64((pn+dn)*8)/(1024*1024))
+
+	if *updateCIDR {
+		var cidrLines []string
+		for _, u := range splitCSV(*cidrURLs) {
+			lines, err := fetchLines(cli, u)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "fetch cidr %s failed: %v\n", u, err)
+				os.Exit(1)
+			}
+			fmt.Printf("  fetched CIDR %-60s -> %d lines\n", u, len(lines))
+			cidrLines = append(cidrLines, lines...)
+		}
+		v4Blob, v4Count, v4Ranges, err := encodeCNIPv4Zlib(cidrLines)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "encode cn_ipv4 failed: %v\n", err)
+			os.Exit(1)
+		}
+		v6Blob, v6Count, v6Entries, err := encodeCNIPv6Zlib(cidrLines)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "encode cn_ipv6 failed: %v\n", err)
+			os.Exit(1)
+		}
+		if v4Count < 4000 {
+			fmt.Fprintf(os.Stderr, "sanity check failed: IPv4 CIDR count %d < 4000\n", v4Count)
+			os.Exit(1)
+		}
+		if v6Count < 1500 {
+			fmt.Fprintf(os.Stderr, "sanity check failed: IPv6 CIDR count %d < 1500\n", v6Count)
+			os.Exit(1)
+		}
+		if err := validateCanaryIPs(v4Ranges, v6Entries); err != nil {
+			fmt.Fprintf(os.Stderr, "sanity check failed: %v\n", err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(*cnIPv4Out, v4Blob, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "write %s failed: %v\n", *cnIPv4Out, err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(*cnIPv6Out, v6Blob, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "write %s failed: %v\n", *cnIPv6Out, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Generated %s (%d CIDRs, %d bytes) and %s (%d CIDRs, %d bytes)\n",
+			*cnIPv4Out, v4Count, len(v4Blob), *cnIPv6Out, v6Count, len(v6Blob))
+	}
 }
