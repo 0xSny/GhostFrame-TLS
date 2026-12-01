@@ -104,6 +104,8 @@ func (s *HTTPProxyServer) Start() error {
 			}
 			if tc, ok := c.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
+				_ = tc.SetKeepAlive(true)
+				_ = tc.SetKeepAlivePeriod(30 * time.Second)
 			}
 			go s.handleConn(c)
 		}
@@ -185,10 +187,12 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 			_, werr := c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 			return werr
 		}
+		tStart := time.Now()
 		st, act, rc, ackSent, err := s.engine.OpenStreamWithOptionalSNISniff(sniffConn, target, sendOK)
+		openDur := time.Since(tStart)
 		if err != nil {
 			if act == ActionProxy {
-				s.engine.Logf("[HTTP Proxy] CONNECT %s failed: %v", target, err)
+				s.engine.Logf("[HTTP Proxy] CONNECT %s failed (%dms): %v", target, openDur.Milliseconds(), err)
 			}
 			if !ackSent {
 				if act == ActionReject {
@@ -207,7 +211,14 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 			}
 		}
 		_ = c.SetDeadline(time.Time{})
-		gft.Relay(st, rc, relayIdleTimeout())
+		obs := &observedConn{Conn: rc, estAt: time.Now()}
+		gft.Relay(st, obs, relayIdleTimeout())
+		totalDur := time.Since(tStart)
+		ttfbMs := obs.ttfbMs()
+		if openDur >= time.Second || ttfbMs >= 3000 {
+			s.engine.Logf("[HTTP Proxy] CONNECT %s slow: open=%dms ttfb=%dms total=%dms up=%dB down=%dB",
+				target, openDur.Milliseconds(), ttfbMs, totalDur.Milliseconds(), obs.up.Load(), obs.down.Load())
+		}
 		return
 	}
 
@@ -355,4 +366,50 @@ func (b *bufferedConn) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return nil
+}
+
+type observedConn struct {
+	net.Conn
+	estAt     time.Time
+	firstDown atomic.Int64
+	up        atomic.Uint64
+	down      atomic.Uint64
+}
+
+func (o *observedConn) Read(p []byte) (int, error) {
+	n, err := o.Conn.Read(p)
+	if n > 0 {
+		o.up.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (o *observedConn) Write(p []byte) (int, error) {
+	n, err := o.Conn.Write(p)
+	if n > 0 {
+		if o.firstDown.Load() == 0 {
+			o.firstDown.CompareAndSwap(0, time.Now().UnixNano())
+		}
+		o.down.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (o *observedConn) CloseWrite() error {
+	if cw, ok := o.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (o *observedConn) ttfbMs() int64 {
+	ns := o.firstDown.Load()
+	if ns == 0 {
+		return -1
+	}
+	ms := (ns - o.estAt.UnixNano()) / int64(time.Millisecond)
+	if ms < 0 {
+		return 0
+	}
+	return ms
 }

@@ -269,3 +269,113 @@ func TestHTTPProxyNonConnectStreamingUploads(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPProxy24ConcurrentConnectAndDownloadThroughput(t *testing.T) {
+	SetNoSysProxy(true)
+	prevAllowPrivate := server.AllowPrivateTargets
+	server.AllowPrivateTargets = true
+	t.Cleanup(func() {
+		server.AllowPrivateTargets = prevAllowPrivate
+	})
+
+	payload := make([]byte, 1024*1024) // 1 MB body (~Gemini /app size)
+	_, _ = rand.Read(payload)
+	wantHash := sha256.Sum256(payload)
+
+	upLn, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	upstream.Listener = upLn
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	linkURI, stopSrv := startLocalServerWithTransport(t, "tcp")
+	defer stopSrv()
+
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	eng.OverrideListenAddrs("127.0.0.1:0", "127.0.0.1:0")
+	link, err := gft.ParseLink(linkURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetRouteMode(RouteGlobal); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetLink(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Disconnect()
+	if err := eng.StartServers(); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !eng.IsConnected() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !eng.IsConnected() {
+		t.Fatal("engine did not reach StateConnected")
+	}
+
+	proxyURL, err := url.Parse("http://" + eng.httpSrv.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg := upstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tlsCfg.InsecureSkipVerify = true
+	hc := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: tlsCfg,
+			MaxIdleConns:    32,
+		},
+	}
+	defer hc.CloseIdleConnections()
+
+	const conc = 24
+	errCh := make(chan error, conc)
+	t0 := time.Now()
+	for i := 0; i < conc; i++ {
+		go func() {
+			resp, derr := hc.Get(upstream.URL)
+			if derr != nil {
+				errCh <- derr
+				return
+			}
+			body, rerr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+			if sha256.Sum256(body) != wantHash {
+				errCh <- fmt.Errorf("hash mismatch len=%d", len(body))
+				return
+			}
+			errCh <- nil
+		}()
+	}
+	for i := 0; i < conc; i++ {
+		if e := <-errCh; e != nil {
+			t.Fatalf("concurrent CONNECT #%d failed: %v", i, e)
+		}
+	}
+	elapsed := time.Since(t0)
+	t.Logf("24 concurrent 1MB HTTPS CONNECT downloads completed in %v", elapsed)
+	if elapsed > 8*time.Second {
+		t.Fatalf("24 concurrent 1MB HTTPS CONNECT downloads too slow: %v", elapsed)
+	}
+}

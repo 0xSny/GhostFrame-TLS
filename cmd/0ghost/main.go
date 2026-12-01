@@ -29,7 +29,7 @@ import (
 	"ghostframe/internal/tproxy"
 )
 
-var gatewayVersion = "v4.2.12"
+var gatewayVersion = "v4.2.13"
 
 type GatewayService struct {
 	cfgPath        string

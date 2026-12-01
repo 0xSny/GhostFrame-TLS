@@ -16,9 +16,9 @@ const (
 	bondMaxWindow          = 16 * 1024 * 1024 // 16 MB max dynamic bonded window
 	bondMaxNackCount       = 32               // max contiguous missing chunks requested per CmdBondNack
 	bondRetransmitMaxCap   = 512              // hard per-stream unacked chunk cache cap (16 MB max)
-	bondGapTimerInit       = 140 * time.Millisecond
-	bondGapTimerBackoff    = 220 * time.Millisecond
-	bondNackMinCooldownNs  = int64(160 * time.Millisecond)
+	bondGapTimerInit       = 35 * time.Millisecond
+	bondGapTimerBackoff    = 60 * time.Millisecond
+	bondNackMinCooldownNs  = int64(40 * time.Millisecond)
 	bondPenaltyDur         = 1500 * time.Millisecond
 )
 
@@ -1078,7 +1078,7 @@ func (bs *BondedStream) Write(p []byte) (int, error) {
 		bs.mu.Unlock()
 
 		var s *Session
-		if seq == 0 && bs.openSess != nil && !bs.openSess.draining.Load() {
+		if seq == 0 && bs.openSess != nil && !bs.openSess.draining.Load() && !bs.openSess.BondPenaltyActive(time.Now().UnixNano()) {
 			select {
 			case <-bs.openSess.Done():
 			default:

@@ -35,11 +35,19 @@ type dnsEntry struct {
 
 var errIPv6Disabled = errors.New("outbound ipv6 disabled")
 
+type dnsInflight struct {
+	done chan struct{}
+	ent  *dnsEntry
+	err  error
+}
+
 // FastOutbound provides an in-memory async DNS cache (4096 entries, 300s TTL),
 // Happy Eyeballs (RFC 8305) IPv4/IPv6 racing dialer, and strict SSRF filtering.
 type FastOutbound struct {
 	mu           sync.RWMutex
 	cache        map[string]*dnsEntry
+	inflightMu   sync.Mutex
+	inflight     map[string]*dnsInflight
 	resolver     *net.Resolver
 	listenPacket func(network, addr string) (net.PacketConn, error)
 	disableIPv6  atomic.Bool
@@ -137,7 +145,52 @@ func (f *FastOutbound) ResolveHost(ctx context.Context, host string) (v4 []net.I
 		return ent.v4, ent.v6, nil
 	}
 
-	fresh, err := f.lookupAndFilter(ctx, host)
+	var fresh *dnsEntry
+	f.inflightMu.Lock()
+	if f.inflight == nil {
+		f.inflight = make(map[string]*dnsInflight)
+	}
+	if call, busy := f.inflight[host]; busy {
+		f.inflightMu.Unlock()
+		select {
+		case <-call.done:
+			fresh, err = call.ent, call.err
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	} else {
+		call := &dnsInflight{done: make(chan struct{})}
+		f.inflight[host] = call
+		f.inflightMu.Unlock()
+
+		// Use a decoupled 4.5s lookup context so one caller cancelling does not abort peers.
+		lctx, lcancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+		fresh, err = f.lookupAndFilter(lctx, host)
+		lcancel()
+
+		call.ent, call.err = fresh, err
+		close(call.done)
+		var fresh *dnsEntry
+	f.inflightMu.Lock()
+		delete(f.inflight, host)
+		f.inflightMu.Unlock()
+
+		if err == nil && fresh != nil {
+			f.mu.Lock()
+			if len(f.cache) >= dnsCacheMax {
+				for k, v := range f.cache {
+					if now.After(v.expires) || len(f.cache) >= dnsCacheMax {
+						delete(f.cache, k)
+						if len(f.cache) < dnsCacheMax-64 {
+							break
+						}
+					}
+				}
+			}
+			f.cache[host] = fresh
+			f.mu.Unlock()
+		}
+	}
 	if err != nil {
 		// Serve slightly stale entry if DNS temporarily blipped
 		if ent != nil {
@@ -151,20 +204,12 @@ func (f *FastOutbound) ResolveHost(ctx context.Context, host string) (v4 []net.I
 		}
 		return nil, nil, err
 	}
-
-	f.mu.Lock()
-	if len(f.cache) >= dnsCacheMax {
-		for k, v := range f.cache {
-			if now.After(v.expires) || len(f.cache) >= dnsCacheMax {
-				delete(f.cache, k)
-				if len(f.cache) < dnsCacheMax-64 {
-					break
-				}
-			}
+	if disableV6 {
+		if len(fresh.v4) == 0 {
+			return nil, nil, errIPv6Disabled
 		}
+		return fresh.v4, nil, nil
 	}
-	f.cache[host] = fresh
-	f.mu.Unlock()
 	return fresh.v4, fresh.v6, nil
 }
 
@@ -287,7 +332,21 @@ func dialSequential(ctx context.Context, ips []net.IP, port string) (net.Conn, e
 		limit = 3
 	}
 	for i := 0; i < limit; i++ {
-		c, err := dialCheckedIP(ctx, ips[i], port)
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if i < limit-1 {
+			perTry := 3500 * time.Millisecond
+			if dl, has := ctx.Deadline(); has {
+				if rem := time.Until(dl); rem > 0 && rem < perTry {
+					perTry = rem
+				}
+			}
+			attemptCtx, cancel = context.WithTimeout(ctx, perTry)
+		}
+		c, err := dialCheckedIP(attemptCtx, ips[i], port)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			return c, nil
 		}

@@ -432,6 +432,7 @@ func (s *Session) writeLoop() {
 		}
 
 		s.writeStartNs.Store(time.Now().UnixNano())
+		_ = s.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		_, err := s.conn.Write(out)
 		s.writeStartNs.Store(0)
 		if needPutSingle {

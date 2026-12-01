@@ -181,6 +181,8 @@ var builtinProxyRules = []ruleSeed{
 	{"claude.ai", "proxy:ai"},
 	{"claudeusercontent.com", "proxy:ai"},
 	{"gemini.google.com", "proxy:ai"},
+	{"clients6.google.com", "proxy:ai"},
+	{"gemini.gstatic.com", "proxy:ai"},
 	{"aistudio.google.com", "proxy:ai"},
 	{"generativelanguage.googleapis.com", "proxy:ai"},
 	{"ai.google.dev", "proxy:ai"},
