@@ -9,7 +9,7 @@ import (
 const (
 	ccInitialAutoBps       = 12_000_000.0 / 8.0  // 12 Mbps initial client Auto-Probe floor
 	ccServerInitialAutoBps = 24_000_000.0 / 8.0  // 24 Mbps initial server downlink Auto-Probe floor (faster high-BDP warmup)
-	ccMinRateBps           = 256_000.0 / 8.0     // 256 Kbps absolute floor
+	ccMinRateBps           = 2_000_000.0 / 8.0   // 2 Mbps absolute floor (prevents ~160 KB/s interactive collapse)
 	ccClientMaxAutoBps     = 60_000_000.0 / 8.0  // 60 Mbps client Auto-Probe uplink cap (prevents broadband policing amplification)
 	ccMaxAutoBps           = 600_000_000.0 / 8.0 // 600 Mbps server downlink Auto-Probe sanity cap
 	ccPolicingLossWall     = 0.10                // >10% loss under client Auto-Probe signals physical uplink policing ceiling

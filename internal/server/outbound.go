@@ -170,8 +170,7 @@ func (f *FastOutbound) ResolveHost(ctx context.Context, host string) (v4 []net.I
 
 		call.ent, call.err = fresh, err
 		close(call.done)
-		var fresh *dnsEntry
-	f.inflightMu.Lock()
+		f.inflightMu.Lock()
 		delete(f.inflight, host)
 		f.inflightMu.Unlock()
 

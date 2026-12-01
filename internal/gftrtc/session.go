@@ -25,8 +25,8 @@ const (
 	numSSRCShards      = 256
 	inboundQueueDepth  = 4096
 	sessionIdleTimeout = 180 * time.Second
-	keepaliveMinGap    = 18 * time.Second
-	keepaliveMaxGap    = 28 * time.Second
+	keepaliveMinGap    = 12 * time.Second
+	keepaliveMaxGap    = 20 * time.Second
 	closedIDRingSize   = 2048
 	hopOldCloseDelay   = 3 * time.Second
 	hopProbeTimeout    = 600 * time.Millisecond
@@ -280,12 +280,13 @@ type RTCSession struct {
 
 	listener *RTCListener // non-nil on server sessions
 
-	connMu       sync.RWMutex
-	curConn      net.PacketConn
-	curOwn       bool
-	curRemote    net.Addr
-	curRemoteStr string
-	remotePort   atomic.Int32
+	connMu          sync.RWMutex
+	curConn         net.PacketConn
+	curOwn          bool
+	curRemote       net.Addr
+	curRemoteStr    string
+	curRemotePktNum atomic.Uint64
+	remotePort      atomic.Int32
 	oldConns     []net.PacketConn
 	hopCount     atomic.Uint64
 
@@ -1633,15 +1634,29 @@ func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 	}
 
 	// 0ms Seamless Client Migration on server: authenticated AEAD proved sender owns session keys.
+	// Fast path avoids connMu.Lock on steady-state packets; migration path uses monotonic pktNum
+	// so out-of-order / in-flight old-socket packets never snap curRemote back.
 	if !s.isClient && pkt.addr != nil {
 		addrStr := pkt.addr.String()
 		s.connMu.RLock()
 		curStr := s.curRemoteStr
 		s.connMu.RUnlock()
-		if addrStr != curStr {
+		if curStr == addrStr {
+			for {
+				curPkt := s.curRemotePktNum.Load()
+				if pktNum <= curPkt || s.curRemotePktNum.CompareAndSwap(curPkt, pktNum) {
+					break
+				}
+			}
+		} else if curStr == "" || pktNum > s.curRemotePktNum.Load() {
 			s.connMu.Lock()
-			s.curRemote = pkt.addr
-			s.curRemoteStr = addrStr
+			if s.curRemoteStr == "" || pktNum > s.curRemotePktNum.Load() {
+				s.curRemotePktNum.Store(pktNum)
+				if addrStr != s.curRemoteStr {
+					s.curRemote = pkt.addr
+					s.curRemoteStr = addrStr
+				}
+			}
 			s.connMu.Unlock()
 		}
 	}
@@ -1656,14 +1671,14 @@ func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 		// Parity packet
 		ackEliciting = true
 		if recovered, ok := s.fecDec.Process(fecGID, fecIdx, fecCount, body); ok {
-			_ = s.dispatchFrames(recovered, pkt.at)
+			_ = s.dispatchFramesFrom(recovered, pkt.at, pkt.addr)
 		}
 	} else {
 		// Source packet: deliver immediately at 0ms
-		ackEliciting = s.dispatchFrames(body, pkt.at)
+		ackEliciting = s.dispatchFramesFrom(body, pkt.at, pkt.addr)
 		if fecCount > 0 {
 			if recovered, ok := s.fecDec.Process(fecGID, fecIdx, fecCount, body); ok {
-				_ = s.dispatchFrames(recovered, pkt.at)
+				_ = s.dispatchFramesFrom(recovered, pkt.at, pkt.addr)
 			}
 		}
 	}
@@ -1820,6 +1835,10 @@ func (s *RTCSession) handleInboundRekey(role byte, epoch uint32, pubBytes []byte
 }
 
 func (s *RTCSession) dispatchFrames(b []byte, now time.Time) (ackEliciting bool) {
+	return s.dispatchFramesFrom(b, now, nil)
+}
+
+func (s *RTCSession) dispatchFramesFrom(b []byte, now time.Time, fromAddr net.Addr) (ackEliciting bool) {
 	off := 0
 	for off < len(b) {
 		typ := b[off]
@@ -1998,7 +2017,19 @@ func (s *RTCSession) dispatchFrames(b []byte, now time.Time) (ackEliciting bool)
 			}
 			ts := int64(binary.BigEndian.Uint64(b[off : off+8]))
 			off += 8
-			s.enqueueCtrlFrame(encodeFramePingPong(FramePong, ts))
+			pongFrame := encodeFramePingPong(FramePong, ts)
+			if !s.isClient && fromAddr != nil {
+				s.connMu.RLock()
+				curConn, curStr := s.curConn, s.curRemoteStr
+				s.connMu.RUnlock()
+				if curConn != nil && fromAddr.String() != curStr {
+					var plain [FECHeaderLen + 9]byte
+					copy(plain[FECHeaderLen:], pongFrame)
+					_, _, _ = s.sealAndWriteTo(curConn, fromAddr, plain[:], PTAudioCtrl, true)
+					continue
+				}
+			}
+			s.enqueueCtrlFrame(pongFrame)
 
 		case FramePong:
 			if off+8 > len(b) {
@@ -2677,6 +2708,22 @@ func (s *RTCSession) HopWithProbePC(newPC net.PacketConn, ownPC bool, newRemoteA
 		select {
 		case <-hitCh:
 			s.promoteMigratedSocket(newPC, ownPC, newRemoteAddr, newRemotePort)
+			// Confirm new return path immediately and again after in-flight old-socket packets drain,
+			// preventing silent-pause snapback on older servers or asymmetric paths.
+			s.enqueueCtrlFrame(encodeFramePingPong(FramePing, time.Now().UnixNano()))
+			time.AfterFunc(300*time.Millisecond, func() {
+				select {
+				case <-s.done:
+					return
+				default:
+				}
+				s.connMu.RLock()
+				stillCurrent := s.curConn == newPC
+				s.connMu.RUnlock()
+				if stillCurrent {
+					s.enqueueCtrlFrame(encodeFramePingPong(FramePing, time.Now().UnixNano()))
+				}
+			})
 			return nil
 		case <-retryTimer.C:
 			_ = sendProbePing()
@@ -2684,6 +2731,9 @@ func (s *RTCSession) HopWithProbePC(newPC net.PacketConn, ownPC bool, newRemoteA
 			if ownPC {
 				_ = newPC.Close()
 			}
+			// Re-pin server return path onto the surviving old socket in case our probe ping
+			// reached the server while its pong was lost.
+			s.enqueueCtrlFrame(encodeFramePingPong(FramePing, time.Now().UnixNano()))
 			return errors.New("gftrtc: hop probe timeout")
 		case <-s.done:
 			if ownPC {

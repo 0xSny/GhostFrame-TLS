@@ -1,0 +1,141 @@
+package gft
+
+import (
+	"bytes"
+	"errors"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+type mockDataStream struct {
+	mu          sync.Mutex
+	readChunks  [][]byte
+	readNotify  chan struct{}
+	writeBuf    bytes.Buffer
+	writeClosed bool
+	closed      bool
+}
+
+func newMockDataStream(chunks ...[]byte) *mockDataStream {
+	return &mockDataStream{
+		readChunks: chunks,
+		readNotify: make(chan struct{}, 16),
+	}
+}
+
+func (m *mockDataStream) Read(p []byte) (int, error) {
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return 0, errors.New("stream closed")
+		}
+		if len(m.readChunks) > 0 {
+			chunk := m.readChunks[0]
+			n := copy(p, chunk)
+			if n < len(chunk) {
+				m.readChunks[0] = chunk[n:]
+			} else {
+				m.readChunks = m.readChunks[1:]
+			}
+			m.mu.Unlock()
+			return n, nil
+		}
+		m.mu.Unlock()
+		<-m.readNotify
+	}
+}
+
+func (m *mockDataStream) Write(p []byte) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return 0, errors.New("stream closed")
+	}
+	return m.writeBuf.Write(p)
+}
+
+func (m *mockDataStream) CloseWrite() error {
+	m.mu.Lock()
+	m.writeClosed = true
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockDataStream) Close() error {
+	m.mu.Lock()
+	already := m.closed
+	m.closed = true
+	m.mu.Unlock()
+	if !already {
+		close(m.readNotify)
+	}
+	return nil
+}
+
+func (m *mockDataStream) RemoteTarget() string { return "example.com:443" }
+
+func TestRelayHalfCloseStalledStreamTerminatesWithinGrace(t *testing.T) {
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	defer srv.Close()
+
+	st := newMockDataStream()
+	done := make(chan struct{})
+	go func() {
+		relayWithGrace(st, srv, 10*time.Second, 150*time.Millisecond)
+		close(done)
+	}()
+
+	// Client sends request then half-closes (EOF) while server stream stays silent forever.
+	_, _ = cli.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
+	_ = cli.Close()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Relay hung on half-closed silent stream instead of terminating within grace")
+	}
+}
+
+func TestRelayHalfCloseActiveStreamDeliversAllBytes(t *testing.T) {
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	defer srv.Close()
+
+	st := newMockDataStream([]byte("hello "), []byte("world"))
+	done := make(chan struct{})
+	go func() {
+		relayWithGrace(st, srv, 10*time.Second, 200*time.Millisecond)
+		close(done)
+	}()
+
+	// Close client write side if supported, or read all bytes while stream finishes and closes.
+	if cw, ok := cli.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+
+	// Simulate stream finishing cleanly after delivering its chunks.
+	time.AfterFunc(80*time.Millisecond, func() {
+		_ = st.Close()
+	})
+
+	buf := make([]byte, 64)
+	var got bytes.Buffer
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		n, err := cli.Read(buf)
+		if n > 0 {
+			got.Write(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+	if got.String() != "hello world" {
+		t.Fatalf("expected 'hello world', got %q", got.String())
+	}
+	<-done
+}

@@ -1079,7 +1079,36 @@ func (a *ApexScheduler) handleEmergencyProbeAndHop(probeTimeout time.Duration, f
 			chIdx := slot.channelIdx
 			a.mu.Unlock()
 			if !forceOnFail && fails < 2 {
-				return
+				if slot.sess.NumStreams() == 0 {
+					return
+				}
+				// Active streams present: confirm fast after 1.5s instead of waiting a full 10s tick.
+				waitTimer := time.NewTimer(1500 * time.Millisecond)
+				select {
+				case <-a.ctx.Done():
+					waitTimer.Stop()
+					return
+				case <-slot.sess.Done():
+					waitTimer.Stop()
+					return
+				case <-waitTimer.C:
+				}
+				if rtt, err := slot.sess.ProbeRTT(probeTimeout); err == nil {
+					ms := rtt.Milliseconds()
+					if ms <= 0 {
+						ms = 1
+					}
+					a.rtcRTTMs.Store(ms)
+					a.mu.Lock()
+					slot.pingFails = 0
+					slot.degradedAt = time.Time{}
+					a.mu.Unlock()
+					slot.streamFails.Store(0)
+					return
+				}
+				a.mu.Lock()
+				slot.pingFails++
+				a.mu.Unlock()
 			}
 			oldPort := slot.sess.RemotePort()
 			if hopFn != nil {

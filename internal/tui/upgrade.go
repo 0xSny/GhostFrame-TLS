@@ -21,7 +21,7 @@ import (
 )
 
 // CurrentVersion is the canonical release identifier compiled into server & TUI binaries (overridable via -ldflags -X).
-var CurrentVersion = "v4.2.13"
+var CurrentVersion = "v4.2.14"
 
 const (
 	defaultGitHubAPIBase   = "https://api.github.com"

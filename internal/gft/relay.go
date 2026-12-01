@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -59,17 +60,33 @@ func (w writeDeadliner) Write(p []byte) (int, error) {
 	return w.c.Write(p)
 }
 
+const halfCloseReadGrace = 15 * time.Second
+
 // Relay pipes a DataStream and a TCP-like connection in both directions until both finish.
 // idle is the per-I/O idle timeout applied on the TCP connection (defaults to 120s if <= 0).
 func Relay(st DataStream, c net.Conn, idle time.Duration) {
+	relayWithGrace(st, c, idle, halfCloseReadGrace)
+}
+
+func relayWithGrace(st DataStream, c net.Conn, idle, halfCloseGrace time.Duration) {
 	if idle <= 0 {
 		idle = 120 * time.Second
 	}
+	if halfCloseGrace <= 0 || halfCloseGrace > idle {
+		halfCloseGrace = idle
+	}
+	var lastStreamReadNs atomic.Int64
+	lastStreamReadNs.Store(time.Now().UnixNano())
+	streamDone := make(chan struct{})
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { // stream -> conn
 		defer wg.Done()
-		err := CopyBuf(writeDeadliner{c, idle}, st, nil)
+		defer close(streamDone)
+		err := CopyBuf(writeDeadliner{c, idle}, st, func(_ int) {
+			lastStreamReadNs.Store(time.Now().UnixNano())
+		})
 		if cw, ok := c.(interface{ CloseWrite() error }); ok && err == nil {
 			_ = cw.CloseWrite()
 		} else {
@@ -81,6 +98,28 @@ func Relay(st DataStream, c net.Conn, idle time.Duration) {
 		err := CopyBuf(st, deadliner{c, idle}, nil)
 		if err == nil {
 			_ = st.CloseWrite()
+			tickDur := halfCloseGrace / 4
+			if tickDur < 25*time.Millisecond {
+				tickDur = 25 * time.Millisecond
+			}
+			if tickDur > 2*time.Second {
+				tickDur = 2 * time.Second
+			}
+			t := time.NewTicker(tickDur)
+			defer t.Stop()
+			for {
+				select {
+				case <-streamDone:
+					return
+				case <-t.C:
+					last := time.Unix(0, lastStreamReadNs.Load())
+					if time.Since(last) >= halfCloseGrace {
+						_ = st.Close()
+						_ = c.Close()
+						return
+					}
+				}
+			}
 		} else {
 			_ = st.Close()
 		}
