@@ -44,6 +44,7 @@ final class GhostAppViewModel: ObservableObject {
     @Published var chainUsername: String = ""
     @Published var chainPassword: String = ""
     @Published var chainRemark: String = ""
+    @Published var portBindings: [GhostPortBindingConfig] = []
 
     @Published var status: GhostStatusSnapshot = .empty
     @Published var isConnected: Bool = false
@@ -72,6 +73,7 @@ final class GhostAppViewModel: ObservableObject {
     private let storageKeyEnableIPv6: String
     private let storageKeyCustomRules: String
     private let storageKeyChainProxy: String
+    private let storageKeyPortBindings: String
 
     private var toastClearTask: DispatchWorkItem?
     private var isProgrammaticSync: Bool = false
@@ -92,6 +94,7 @@ final class GhostAppViewModel: ObservableObject {
         storageKeyEnableIPv6 = prefix + "enableIPv6"
         storageKeyCustomRules = prefix + "customRules"
         storageKeyChainProxy = prefix + "chainProxy"
+        storageKeyPortBindings = prefix + "portBindings"
 
         loadPreferences()
         bindBackend()
@@ -265,6 +268,7 @@ final class GhostAppViewModel: ObservableObject {
 
     func deleteNode(_ node: GhostNode) {
         nodes.removeAll { $0.id == node.id }
+        portBindings.removeAll { $0.nodeID == node.id }
         if selectedNodeID == node.id {
             selectedNodeID = nodes.first?.id ?? ""
             if let next = activeNode {
@@ -276,6 +280,9 @@ final class GhostAppViewModel: ObservableObject {
             }
         }
         savePreferences()
+        if isConnected || isTransitioning, let active = activeNode {
+            backend.applyLiveConfig(config: buildEngineConfig(for: active), node: active)
+        }
         showToast("已删除节点")
     }
 
@@ -292,9 +299,62 @@ final class GhostAppViewModel: ObservableObject {
         let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? clean
         updated.uri = "\(baseURI)#\(encoded)"
         nodes[idx] = updated
+        for i in portBindings.indices where portBindings[i].nodeID == node.id {
+            portBindings[i].linkURI = updated.uri
+        }
         savePreferences()
         appendLocalLog("Renamed node -> \(clean)")
         showToast("节点备注已更新：\(clean)")
+    }
+
+    @discardableResult
+    func addOrUpdatePortBinding(portText: String, nodeID: String, remark: String) -> Bool {
+        guard let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (1024...65535).contains(port) else {
+            showToast("端口需在 1024-65535 之间")
+            return false
+        }
+        if port == effectiveSocksPort || port == effectiveHttpPort {
+            showToast("不能与主端口 (\(effectiveSocksPort)/\(effectiveHttpPort)) 冲突")
+            return false
+        }
+        guard let node = nodes.first(where: { $0.id == nodeID }) else {
+            showToast("请先选择绑定节点")
+            return false
+        }
+        let item = GhostPortBindingConfig(
+            port: port,
+            nodeID: node.id,
+            linkURI: node.uri,
+            enabled: true,
+            remark: remark.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if let idx = portBindings.firstIndex(where: { $0.port == port }) {
+            portBindings[idx] = item
+        } else {
+            portBindings.append(item)
+        }
+        applySettings()
+        showToast("已添加独立端口 127.0.0.1:\(port) → \(node.remark)")
+        return true
+    }
+
+    func togglePortBinding(port: Int) {
+        guard let idx = portBindings.firstIndex(where: { $0.port == port }) else { return }
+        portBindings[idx].enabled.toggle()
+        applySettings()
+    }
+
+    func removePortBinding(port: Int) {
+        portBindings.removeAll { $0.port == port }
+        applySettings()
+    }
+
+    func nodeRemarkForPortBinding(_ b: GhostPortBindingConfig) -> String {
+        if let n = nodes.first(where: { $0.id == b.nodeID }) {
+            return n.remark
+        }
+        return b.remark.isEmpty ? "节点" : b.remark
     }
 
     func applySettings() {
@@ -428,6 +488,12 @@ final class GhostAppViewModel: ObservableObject {
             password: chainPassword,
             remark: chainRemark.trimmingCharacters(in: .whitespacesAndNewlines)
         )
+        let pbWires: [GhostPortBindingWire] = portBindings.compactMap { b in
+            guard b.enabled, (1024...65535).contains(b.port) else { return nil }
+            let uri = nodes.first(where: { $0.id == b.nodeID })?.uri ?? b.linkURI
+            guard !uri.isEmpty else { return nil }
+            return GhostPortBindingWire(port: b.port, linkURI: uri, enabled: true, remark: b.remark)
+        }
         return GhostEngineConfig(
             linkURI: node.uri,
             socksPort: effectiveSocksPort,
@@ -439,7 +505,8 @@ final class GhostAppViewModel: ObservableObject {
             asyncConnect: true,
             enableIPv6: enableIPv6,
             customRules: parsedCustomRules,
-            chainProxy: cp
+            chainProxy: cp,
+            portBindings: pbWires
         )
     }
 
@@ -574,6 +641,10 @@ final class GhostAppViewModel: ObservableObject {
             chainPassword = cp.password
             chainRemark = cp.remark
         }
+        if let pbData = defaults.data(forKey: storageKeyPortBindings),
+           let decodedPB = try? JSONDecoder().decode([GhostPortBindingConfig].self, from: pbData) {
+            portBindings = decodedPB
+        }
     }
 
     private func savePreferences() {
@@ -600,6 +671,9 @@ final class GhostAppViewModel: ObservableObject {
         )
         if let cpEncoded = try? JSONEncoder().encode(cp) {
             defaults.set(cpEncoded, forKey: storageKeyChainProxy)
+        }
+        if let pbEncoded = try? JSONEncoder().encode(portBindings) {
+            defaults.set(pbEncoded, forKey: storageKeyPortBindings)
         }
     }
 }

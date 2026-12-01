@@ -26,7 +26,7 @@ import (
 )
 
 // Version is the mobile runtime identifier (overridable via -ldflags -X).
-var Version = "v4.2.10"
+var Version = "v4.2.11"
 
 const (
 	defaultSocksPort = 10808
@@ -34,18 +34,26 @@ const (
 	maxMobileLogs    = 80
 )
 
+type mobilePortBinding struct {
+	Port    int    `json:"port"`
+	LinkURI string `json:"link_uri"`
+	Enabled bool   `json:"enabled"`
+	Remark  string `json:"remark,omitempty"`
+}
+
 type mobileStartConfig struct {
-	LinkURI      string   `json:"link_uri"`
-	SocksPort    int      `json:"socks_port"`
-	HTTPPort     int      `json:"http_port"`
-	RouteMode    string   `json:"route_mode"`
-	Transport    string   `json:"transport,omitempty"`
-	UpMbps       *int     `json:"up_mbps,omitempty"`
-	DownMbps     *int     `json:"down_mbps,omitempty"`
-	AsyncConnect bool     `json:"async_connect,omitempty"`
-	EnableIPv6   bool     `json:"enable_ipv6,omitempty"`
+	LinkURI      string                   `json:"link_uri"`
+	SocksPort    int                      `json:"socks_port"`
+	HTTPPort     int                      `json:"http_port"`
+	RouteMode    string                   `json:"route_mode"`
+	Transport    string                   `json:"transport,omitempty"`
+	UpMbps       *int                     `json:"up_mbps,omitempty"`
+	DownMbps     *int                     `json:"down_mbps,omitempty"`
+	AsyncConnect bool                     `json:"async_connect,omitempty"`
+	EnableIPv6   bool                     `json:"enable_ipv6,omitempty"`
 	CustomRules  []string                 `json:"custom_rules,omitempty"`
 	ChainProxy   *client.ChainProxyConfig `json:"chain_proxy,omitempty"`
+	PortBindings []mobilePortBinding      `json:"port_bindings,omitempty"`
 	MgmtToken    string                   `json:"mgmt_token,omitempty"`
 }
 
@@ -328,6 +336,26 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 		eng.Close()
 		return rollbackPrevious(fmt.Errorf("mobile: apply link failed: %w", err))
 	}
+	var bindings []client.PortBindingConfig
+	for _, b := range cfg.PortBindings {
+		if !b.Enabled || b.Port < 1024 || b.Port > 65535 || strings.TrimSpace(b.LinkURI) == "" {
+			continue
+		}
+		idx, ierr := eng.ImportLink(b.LinkURI, false)
+		if ierr != nil || idx < 0 {
+			eng.Logf("[Mobile] port :%d import bound link warning: %v", b.Port, ierr)
+			continue
+		}
+		bindings = append(bindings, client.PortBindingConfig{
+			Port:      b.Port,
+			NodeIndex: idx,
+			Enabled:   true,
+			Remark:    strings.TrimSpace(b.Remark),
+		})
+	}
+	if berr := eng.SetPortBindings(bindings); berr != nil {
+		eng.Logf("[Mobile] apply port bindings warning: %v", berr)
+	}
 	if isTunnel && routeMode != client.RouteCore {
 		eng.SetDirectDNSBypass(true)
 	}
@@ -506,7 +534,7 @@ func filterMobileStatus(raw map[string]any) map[string]any {
 		"down_mbps", "active_conns", "active_streams", "ping_ms", "up_bps",
 		"down_bps", "total_up", "total_down", "enable_ipv6", "socks_addr",
 		"http_addr", "node_name", "node_host", "node_port", "sni", "sni_rtt_ms",
-		"active_node", "nodes", "recent_routes",
+		"active_node", "nodes", "recent_routes", "port_bindings",
 	} {
 		if v, ok := raw[key]; ok {
 			out[key] = v

@@ -39,6 +39,9 @@ struct ConsoleView: View {
     @State private var showQRScanner = false
     @State private var showDiagnosticSheet = false
     @State private var chainQuickURIText: String = ""
+    @State private var newPortBindPortText: String = ""
+    @State private var newPortBindNodeID: String = ""
+    @State private var newPortBindRemark: String = ""
     @State private var importURIText = ""
     @State private var renamingNodeID: String?
     @State private var renameDraftText = ""
@@ -1029,6 +1032,114 @@ struct ConsoleView: View {
                 }
                 .kestrelCard()
 
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("多端口节点映射（独立端口 · 全局直通）")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(KestrelPalette.textPrimary)
+                    Text("同一端口同时支持 HTTP 与 SOCKS5，接入该端口的流量全部全局走对应节点。")
+                        .font(.system(size: 11))
+                        .foregroundColor(KestrelPalette.textSecondary)
+
+                    if viewModel.nodes.isEmpty {
+                        Text("请先导入至少一个节点")
+                            .font(.system(size: 12))
+                            .foregroundColor(KestrelPalette.textSecondary)
+                    } else {
+                        let effectiveNodeID = viewModel.nodes.contains(where: { $0.id == newPortBindNodeID })
+                            ? newPortBindNodeID
+                            : (viewModel.nodes.first?.id ?? "")
+
+                        HStack(spacing: 8) {
+                            TextField("端口 如 7894", text: $newPortBindPortText)
+                                .textFieldStyle(.plain)
+                                .keyboardType(.numberPad)
+                                .font(.system(size: 13, design: .monospaced))
+                                .frame(width: 96)
+                                .padding(8)
+                                .background(KestrelPalette.cardAlt)
+                                .cornerRadius(8)
+
+                            Picker("节点", selection: Binding(
+                                get: { effectiveNodeID },
+                                set: { newPortBindNodeID = $0 }
+                            )) {
+                                ForEach(viewModel.nodes) { node in
+                                    Text(node.remark).tag(node.id)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(KestrelPalette.cardAlt)
+                            .cornerRadius(8)
+
+                            Button("添加") {
+                                if viewModel.addOrUpdatePortBinding(
+                                    portText: newPortBindPortText,
+                                    nodeID: effectiveNodeID,
+                                    remark: newPortBindRemark
+                                ) {
+                                    newPortBindPortText = ""
+                                    newPortBindRemark = ""
+                                }
+                            }
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(KestrelPalette.brand)
+                            .cornerRadius(8)
+                        }
+
+                        if viewModel.portBindings.isEmpty {
+                            Text("暂无独立端口映射")
+                                .font(.system(size: 12))
+                                .foregroundColor(KestrelPalette.textSecondary)
+                                .padding(.vertical, 4)
+                        } else {
+                            ForEach(viewModel.portBindings) { b in
+                                let live = viewModel.status.portBindings.first(where: { $0.port == b.port })
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("127.0.0.1:\(b.port) → \(viewModel.nodeRemarkForPortBinding(b))")
+                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(KestrelPalette.textPrimary)
+                                            .lineLimit(1)
+                                        Text(portBindingStateLabel(config: b, live: live))
+                                            .font(.system(size: 11))
+                                            .foregroundColor(portBindingStateColor(config: b, live: live))
+                                    }
+                                    Spacer()
+                                    Button(b.enabled ? "停用" : "启用") {
+                                        viewModel.togglePortBinding(port: b.port)
+                                    }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(KestrelPalette.brand)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(KestrelPalette.brand.opacity(0.10))
+                                    .cornerRadius(6)
+
+                                    Button("删除") {
+                                        viewModel.removePortBinding(port: b.port)
+                                    }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(KestrelPalette.crimson)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(KestrelPalette.crimson.opacity(0.10))
+                                    .cornerRadius(6)
+                                }
+                                .padding(8)
+                                .background(KestrelPalette.cardAlt)
+                                .cornerRadius(8)
+                            }
+                        }
+                    }
+                }
+                .kestrelCard()
+
                 VStack(alignment: .leading, spacing: 5) {
                     Text("\(viewModel.edition.title) · \(dynamicVersionText)")
                         .font(.system(size: 12, weight: .bold))
@@ -1321,6 +1432,38 @@ struct ConsoleView: View {
             return KestrelPalette.emerald
         }
         return KestrelPalette.textPrimary
+    }
+
+    private func portBindingStateLabel(config: GhostPortBindingConfig, live: GhostPortBindingStatus?) -> String {
+        if !config.enabled {
+            return "已停用 · 全局直通"
+        }
+        guard let live = live else {
+            return "待机 · 全局直通 (HTTP/SOCKS5)"
+        }
+        switch live.state {
+        case "connected":
+            let rtt = live.rttMs > 0 ? " · \(live.rttMs)ms" : ""
+            let tr = live.activeTransport.isEmpty ? "" : " · \(live.activeTransport.uppercased())"
+            return "已连通\(tr)\(rtt) · 全局"
+        case "connecting":
+            return "连接中..."
+        case "error":
+            return live.lastErr.isEmpty ? "连接失败" : "失败: \(live.lastErr)"
+        default:
+            return "待机 · 全局直通 (HTTP/SOCKS5)"
+        }
+    }
+
+    private func portBindingStateColor(config: GhostPortBindingConfig, live: GhostPortBindingStatus?) -> Color {
+        if !config.enabled { return KestrelPalette.textSecondary }
+        guard let live = live else { return KestrelPalette.textSecondary }
+        switch live.state {
+        case "connected": return KestrelPalette.emerald
+        case "connecting": return KestrelPalette.amber
+        case "error": return KestrelPalette.crimson
+        default: return KestrelPalette.textSecondary
+        }
     }
 
     private func openInShadowrocket() {

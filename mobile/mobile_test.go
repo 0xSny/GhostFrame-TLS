@@ -397,3 +397,74 @@ func TestHTTPReloadPreservesTUNAndDirectDNSBypass(t *testing.T) {
 		t.Fatalf("expected previous HTTP port 29182 restored in status, got: %s", st)
 	}
 }
+
+func TestMobilePortBindingsConfigAndStatus(t *testing.T) {
+	tmp := t.TempDir()
+	InitCore(tmp, false)
+	t.Cleanup(func() { _ = StopEngine() })
+
+	lMain := &gft.Link{
+		V:         4,
+		Host:      "198.51.100.10",
+		Port:      443,
+		SNI:       "cdn0.example.net",
+		PSK:       strings.Repeat("11", 16),
+		Transport: "tcp",
+		Remark:    "MainNode",
+	}
+	lExtra := &gft.Link{
+		V:         4,
+		Host:      "198.51.100.20",
+		Port:      443,
+		SNI:       "cdn1.example.net",
+		PSK:       strings.Repeat("22", 16),
+		Transport: "tcp",
+		Remark:    "ExtraNode",
+	}
+
+	extraLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraPort := extraLn.Addr().(*net.TCPAddr).Port
+	_ = extraLn.Close()
+
+	cfgBytes, err := json.Marshal(mobileStartConfig{
+		LinkURI:      lMain.Encode(),
+		SocksPort:    29191,
+		HTTPPort:     29192,
+		RouteMode:    "rule",
+		AsyncConnect: true,
+		PortBindings: []mobilePortBinding{
+			{Port: extraPort, LinkURI: lExtra.Encode(), Enabled: true, Remark: "DuoExtra"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StartEngine(string(cfgBytes)); err != nil {
+		t.Fatalf("StartEngine with port_bindings failed: %v", err)
+	}
+	st := GetStatusJSON()
+	if !strings.Contains(st, `"port_bindings"`) || !strings.Contains(st, `"ExtraNode"`) {
+		t.Fatalf("expected port_bindings with ExtraNode in GetStatusJSON, got: %s", st)
+	}
+
+	// Reload without port_bindings clears persisted extra bindings.
+	clearBytes, _ := json.Marshal(mobileStartConfig{
+		LinkURI:      lMain.Encode(),
+		SocksPort:    29191,
+		HTTPPort:     29192,
+		RouteMode:    "rule",
+		AsyncConnect: true,
+	})
+	if err := StartEngine(string(clearBytes)); err != nil {
+		t.Fatalf("StartEngine reload clear failed: %v", err)
+	}
+	mu.Lock()
+	eng := engineInst
+	mu.Unlock()
+	if got := eng.PortBindingsStatus(); len(got) != 0 {
+		t.Fatalf("expected 0 port bindings after clearing reload, got %+v", got)
+	}
+}

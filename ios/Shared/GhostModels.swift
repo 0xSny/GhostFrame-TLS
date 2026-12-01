@@ -153,6 +153,67 @@ struct GhostChainProxyConfig: Codable, Equatable {
     }
 }
 
+struct GhostPortBindingConfig: Codable, Identifiable, Equatable {
+    var id: Int { port }
+    var port: Int
+    var nodeID: String
+    var linkURI: String
+    var enabled: Bool = true
+    var remark: String = ""
+}
+
+struct GhostPortBindingWire: Codable, Equatable {
+    var port: Int
+    var linkURI: String
+    var enabled: Bool = true
+    var remark: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case linkURI = "link_uri"
+        case enabled
+        case remark
+    }
+}
+
+struct GhostPortBindingStatus: Codable, Identifiable, Equatable {
+    var id: Int { port }
+    var port: Int
+    var nodeIndex: Int
+    var nodeName: String
+    var enabled: Bool
+    var state: String
+    var lastErr: String
+    var rttMs: Int64
+    var activeTransport: String
+    var remark: String
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case nodeIndex = "node_index"
+        case nodeName = "node_name"
+        case enabled
+        case state
+        case lastErr = "last_err"
+        case rttMs = "rtt_ms"
+        case activeTransport = "active_transport"
+        case remark
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        port = (try? c.decode(Int.self, forKey: .port)) ?? 0
+        nodeIndex = (try? c.decode(Int.self, forKey: .nodeIndex)) ?? 0
+        nodeName = (try? c.decode(String.self, forKey: .nodeName)) ?? ""
+        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? false
+        state = (try? c.decode(String.self, forKey: .state)) ?? "disconnected"
+        lastErr = (try? c.decode(String.self, forKey: .lastErr)) ?? ""
+        rttMs = (try? c.decode(Int64.self, forKey: .rttMs)) ?? 0
+        activeTransport = (try? c.decode(String.self, forKey: .activeTransport)) ?? ""
+        remark = (try? c.decode(String.self, forKey: .remark)) ?? ""
+    }
+}
+
 struct GhostEngineConfig: Codable, Equatable {
     var linkURI: String
     var socksPort: Int
@@ -165,6 +226,7 @@ struct GhostEngineConfig: Codable, Equatable {
     var enableIPv6: Bool = false
     var customRules: [String] = []
     var chainProxy: GhostChainProxyConfig? = nil
+    var portBindings: [GhostPortBindingWire]? = nil
     var mgmtToken: String? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -179,6 +241,7 @@ struct GhostEngineConfig: Codable, Equatable {
         case enableIPv6 = "enable_ipv6"
         case customRules = "custom_rules"
         case chainProxy = "chain_proxy"
+        case portBindings = "port_bindings"
         case mgmtToken = "mgmt_token"
     }
 
@@ -194,6 +257,7 @@ struct GhostEngineConfig: Codable, Equatable {
         enableIPv6: Bool = false,
         customRules: [String] = [],
         chainProxy: GhostChainProxyConfig? = nil,
+        portBindings: [GhostPortBindingWire]? = nil,
         mgmtToken: String? = nil
     ) {
         self.linkURI = linkURI
@@ -207,6 +271,7 @@ struct GhostEngineConfig: Codable, Equatable {
         self.enableIPv6 = enableIPv6
         self.customRules = customRules
         self.chainProxy = chainProxy
+        self.portBindings = portBindings
         self.mgmtToken = mgmtToken
     }
 
@@ -223,6 +288,7 @@ struct GhostEngineConfig: Codable, Equatable {
         enableIPv6 = (try? c.decode(Bool.self, forKey: .enableIPv6)) ?? false
         customRules = (try? c.decode([String].self, forKey: .customRules)) ?? []
         chainProxy = try? c.decodeIfPresent(GhostChainProxyConfig.self, forKey: .chainProxy)
+        portBindings = try? c.decodeIfPresent([GhostPortBindingWire].self, forKey: .portBindings)
         mgmtToken = try? c.decodeIfPresent(String.self, forKey: .mgmtToken)
     }
 
@@ -345,6 +411,7 @@ struct GhostStatusSnapshot: Codable, Equatable {
     var customRules: [String]
     var recentRoutes: [GhostRecentRoute]
     var ruleStats: GhostRuleStats
+    var portBindings: [GhostPortBindingStatus]
 
     static let empty = GhostStatusSnapshot()
 
@@ -403,6 +470,7 @@ struct GhostStatusSnapshot: Codable, Equatable {
         customRules = []
         recentRoutes = []
         ruleStats = GhostRuleStats()
+        portBindings = []
     }
 
     enum CodingKeys: String, CodingKey {
@@ -451,6 +519,7 @@ struct GhostStatusSnapshot: Codable, Equatable {
         case customRules = "custom_rules"
         case recentRoutes = "recent_routes"
         case ruleStats = "rule_stats"
+        case portBindings = "port_bindings"
     }
 
     init(from decoder: Decoder) throws {
@@ -501,6 +570,7 @@ struct GhostStatusSnapshot: Codable, Equatable {
         customRules = (try? c.decode([String].self, forKey: .customRules)) ?? []
         recentRoutes = (try? c.decode([GhostRecentRoute].self, forKey: .recentRoutes)) ?? []
         ruleStats = (try? c.decode(GhostRuleStats.self, forKey: .ruleStats)) ?? GhostRuleStats()
+        portBindings = (try? c.decode([GhostPortBindingStatus].self, forKey: .portBindings)) ?? []
     }
 }
 
