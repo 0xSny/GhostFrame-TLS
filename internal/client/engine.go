@@ -44,9 +44,10 @@ type ClientConfig struct {
 	EnableIPv6    bool            `json:"enable_ipv6,omitempty"`
 	CloseToTray   *bool           `json:"close_to_tray,omitempty"`
 	CustomRules   []string        `json:"custom_rules,omitempty"`
-	RuleBundleURL string            `json:"rule_bundle_url,omitempty"`
-	ChainProxy    *ChainProxyConfig `json:"chain_proxy,omitempty"`
-	Gateway       json.RawMessage   `json:"gateway,omitempty"`
+	RuleBundleURL string              `json:"rule_bundle_url,omitempty"`
+	ChainProxy    *ChainProxyConfig   `json:"chain_proxy,omitempty"`
+	PortBindings  []PortBindingConfig `json:"port_bindings,omitempty"`
+	Gateway       json.RawMessage     `json:"gateway,omitempty"`
 }
 
 // LogEntry is a single line in the client rolling log.
@@ -103,6 +104,8 @@ type Engine struct {
 	systemLookupIPFn   func(context.Context, string, string) ([]net.IP, error)
 	socksSrv           *SOCKS5Server
 	httpSrv            *HTTPProxyServer
+	portBindingsMu     sync.Mutex
+	portSlots          []*portBindingSlot
 	sysProxyApplied    bool
 	proxyDrifted       atomic.Bool
 	directDNSBypass     atomic.Bool
@@ -267,6 +270,9 @@ func NewEngine(cfgPath string) (*Engine, error) {
 
 	e.socksSrv = NewSOCKS5Server(e.config.SocksAddr, e)
 	e.httpSrv = NewHTTPProxyServer(e.config.HTTPAddr, e)
+	e.mu.Lock()
+	e.sanitizePortBindingsLocked()
+	e.mu.Unlock()
 	return e, nil
 }
 
@@ -322,6 +328,7 @@ func (e *Engine) StartServers() error {
 	}
 	e.Logf("HTTP proxy listening on %s", e.config.HTTPAddr)
 
+	e.startPortBindings()
 	e.statsOnce.Do(func() { go e.statsLoop() })
 	return nil
 }
@@ -416,6 +423,12 @@ func (e *Engine) SetProxyPorts(socksPort, httpPort int) error {
 	e.mu.RLock()
 	oldSocksAddr := e.config.SocksAddr
 	oldHTTPAddr := e.config.HTTPAddr
+	for _, b := range e.config.PortBindings {
+		if b.Enabled && (b.Port == socksPort || b.Port == httpPort) {
+			e.mu.RUnlock()
+			return fmt.Errorf("端口 %d 已被独立节点映射占用，请先修改映射端口", b.Port)
+		}
+	}
 	e.mu.RUnlock()
 
 	socksHost := splitHostOrDefault(oldSocksAddr)
@@ -967,6 +980,7 @@ func (e *Engine) DeleteNode(idx int) error {
 	if wasActive {
 		e.Disconnect()
 	}
+	e.syncPortBindingsAfterNodeDelete(idx)
 	return e.SaveConfig()
 }
 
@@ -2203,6 +2217,7 @@ func (e *Engine) connectOnce(stopAuto bool) error {
 		_, _ = e.RecoverSystemProxyIfDirty()
 		e.Logf("Core mode active: local proxy ready (%s / %s), system proxy untouched", socksAddr, httpAddr)
 	}
+	go e.connectPortBindingsAsync()
 	return nil
 }
 
@@ -2248,6 +2263,7 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 		if sched != nil {
 			sched.Close()
 		}
+		e.disconnectPortBindings()
 		e.DisconnectDrainingNode(0)
 	}
 	if maxSchedWait > 0 && (connSched != nil || sched != nil) {
@@ -2356,6 +2372,7 @@ func (e *Engine) OnSystemWake() {
 	e.mu.RUnlock()
 	if connected && sched != nil {
 		sched.OnSystemWake()
+		go e.wakePortBindings()
 	}
 	e.checkSysProxyDrift()
 }
@@ -2842,6 +2859,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"draining_nodes":   e.DrainingNodes(),
 		"config_load_err":  e.ConfigLoadError(),
 		"chain_proxy":      e.ChainProxy(),
+		"port_bindings":    e.PortBindingsStatus(),
 	}
 	if includeHistory {
 		out["history"] = histCopy
@@ -2943,6 +2961,7 @@ func (e *Engine) Close() {
 	if httpSrv != nil {
 		_ = httpSrv.Close()
 	}
+	e.closePortBindings()
 	e.disconnectWithWait(1200 * time.Millisecond)
 	_, _ = e.RecoverSystemProxyIfDirty()
 }

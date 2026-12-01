@@ -40,7 +40,8 @@ func SetLocalMgmtHandler(fn LocalMgmtHandler) {
 // HTTPProxyServer handles incoming HTTP and HTTPS (CONNECT) proxy requests.
 type HTTPProxyServer struct {
 	addr         string
-	engine       *Engine
+	engine       proxyBackend
+	mgmt         *Engine
 	listener     net.Listener
 	closed       chan struct{}
 	mu           sync.Mutex
@@ -67,9 +68,14 @@ func (s *HTTPProxyServer) logDisconnectedThrottled() {
 
 // NewHTTPProxyServer creates a new HTTP proxy server instance.
 func NewHTTPProxyServer(addr string, eng *Engine) *HTTPProxyServer {
+	return newHTTPProxyServerWithBackend(addr, eng, eng)
+}
+
+func newHTTPProxyServerWithBackend(addr string, backend proxyBackend, mgmt *Engine) *HTTPProxyServer {
 	return &HTTPProxyServer{
 		addr:   addr,
-		engine: eng,
+		engine: backend,
+		mgmt:   mgmt,
 		closed: make(chan struct{}),
 	}
 }
@@ -141,7 +147,7 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 		return
 	}
 
-	if req.Method != http.MethodConnect && req.URL.Scheme == "" && req.URL.Host == "" &&
+	if s.mgmt != nil && req.Method != http.MethodConnect && req.URL.Scheme == "" && req.URL.Host == "" &&
 		(strings.HasPrefix(req.URL.Path, "/_ksl/") || strings.HasPrefix(req.URL.Path, "/_gft/")) {
 		localMgmtMu.RLock()
 		fn := localMgmtHandler

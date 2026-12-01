@@ -1166,6 +1166,29 @@ tr.alert-row { background: #FFFBEB; }
 
       <div class="card" style="margin-top:12px;">
         <div class="card-title">
+          <span>多端口节点映射（独立端口 · 全局直通指定节点）</span>
+          <span style="font-size:11.5px;color:var(--text-sub);font-weight:500;">同端口同时支持 HTTP 与 SOCKS5</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px;">
+          <div style="width:120px;">
+            <label class="field-label">本地端口</label>
+            <input id="inPortBindPort" class="input num mono" type="number" min="1024" max="65535" placeholder="如 7894" style="width:100%;" />
+          </div>
+          <div style="flex:1;min-width:180px;">
+            <label class="field-label">绑定节点（全局出口）</label>
+            <select id="inPortBindNode" class="select" style="width:100%;"></select>
+          </div>
+          <div style="width:150px;">
+            <label class="field-label">备注（可选）</label>
+            <input id="inPortBindRemark" class="input" type="text" placeholder="如 浏览器2" style="width:100%;" />
+          </div>
+          <button id="btnAddPortBinding" class="btn btn-primary" type="button">添加端口映射</button>
+        </div>
+        <div id="portBindingsList"></div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">
           <span>KSLR 离线分流规则库状态</span>
           <button id="btnUpdateKSLR" class="btn btn-primary btn-sm">在线更新规则库</button>
         </div>
@@ -1793,6 +1816,8 @@ function renderSettingsTab(st) {
   $("btnUpdateKSLR").disabled = !!st.rules_updating;
   $("btnUpdateKSLR").textContent = st.rules_updating ? "更新中..." : "在线更新规则库";
 
+  renderPortBindingsSection(st);
+
   const rules = Array.isArray(st.custom_rules) ? st.custom_rules : [];
   if (ruleEditorMode === "text" && !rulesDirty) {
     $("txtCustomRules").value = rules.join("\n");
@@ -2229,6 +2254,96 @@ $("btnSaveChainProxy").addEventListener("click", async () => {
     setTimeout(pollStatus, 120);
   } catch (e) { showToast(e.message, "err"); }
 });
+
+function renderPortBindingsSection(st) {
+  const sel = $("inPortBindNode");
+  const nodes = Array.isArray(st.nodes) ? st.nodes : [];
+  const prevVal = sel.value;
+  sel.innerHTML = nodes.length === 0
+    ? `<option value="">请先导入节点</option>`
+    : nodes.map(n => `<option value="${n.index}">#${n.index + 1} ${escHtml(n.name)} (${escHtml(n.host)}:${n.port})</option>`).join("");
+  if (prevVal !== "" && nodes.some(n => String(n.index) === prevVal)) {
+    sel.value = prevVal;
+  }
+
+  const list = Array.isArray(st.port_bindings) ? st.port_bindings : [];
+  const box = $("portBindingsList");
+  if (list.length === 0) {
+    box.innerHTML = `<div style="padding:10px;text-align:center;color:var(--text-sub);font-size:12px;">暂无独立端口映射（可添加如 7894 绑定其他节点，支持 HTTP/SOCKS5 混合接入）</div>`;
+    return;
+  }
+  box.innerHTML = list.map((b, i) => {
+    let badge = `<span class="badge">待机</span>`;
+    if (!b.enabled) {
+      badge = `<span class="badge">已停用</span>`;
+    } else if (b.state === "connected") {
+      const rtt = b.rtt_ms > 0 ? ` · ${b.rtt_ms}ms` : "";
+      const tr = b.active_transport ? ` · ${escHtml(b.active_transport.toUpperCase())}` : "";
+      badge = `<span class="badge green">已连通${tr}${rtt}</span>`;
+    } else if (b.state === "connecting") {
+      badge = `<span class="badge amber">连接中</span>`;
+    } else if (b.state === "error") {
+      badge = `<span class="badge red" title="${escHtml(b.last_err || "")}">失败</span>`;
+    }
+    const rmk = b.remark ? ` · ${escHtml(b.remark)}` : "";
+    return `
+      <div class="rule-row" style="gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:220px;">
+          <span class="mono" style="font-weight:700;">127.0.0.1:${b.port}</span>
+          <span>→</span>
+          <strong>${escHtml(b.node_name)}</strong>
+          <span style="font-size:11.5px;color:var(--text-sub);">全局${rmk}</span>
+          ${badge}
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm" type="button" onclick="togglePortBindingAt(${i})">${b.enabled ? "停用" : "启用"}</button>
+          <button class="btn btn-sm btn-danger-ghost" type="button" onclick="removePortBindingAt(${i})">删除</button>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+async function commitPortBindings(bindings) {
+  await apiFetch("/api/settings/port-bindings", { method: "POST", body: JSON.stringify({ bindings }) });
+  setTimeout(pollStatus, 150);
+}
+
+$("btnAddPortBinding").addEventListener("click", async () => {
+  const port = parseInt($("inPortBindPort").value, 10) || 0;
+  const nodeIdxRaw = $("inPortBindNode").value;
+  if (nodeIdxRaw === "") { showToast("请先导入节点", "err"); return; }
+  const nodeIndex = parseInt(nodeIdxRaw, 10);
+  const remark = $("inPortBindRemark").value.trim();
+  if (port < 1024 || port > 65535) { showToast("端口需在 1024-65535 之间", "err"); return; }
+  const cur = ((lastStatus && lastStatus.port_bindings) || []).map(x => ({
+    port: x.port, node_index: x.node_index, enabled: !!x.enabled, remark: x.remark || ""
+  }));
+  const existingIdx = cur.findIndex(x => x.port === port);
+  const entry = { port, node_index: nodeIndex, enabled: true, remark };
+  if (existingIdx >= 0) cur[existingIdx] = entry; else cur.push(entry);
+  try {
+    await commitPortBindings(cur);
+    $("inPortBindPort").value = "";
+    $("inPortBindRemark").value = "";
+  } catch (e) { showToast(e.message, "err"); }
+});
+
+window.togglePortBindingAt = async (idx) => {
+  const cur = ((lastStatus && lastStatus.port_bindings) || []).map(x => ({
+    port: x.port, node_index: x.node_index, enabled: !!x.enabled, remark: x.remark || ""
+  }));
+  if (!cur[idx]) return;
+  cur[idx].enabled = !cur[idx].enabled;
+  try { await commitPortBindings(cur); } catch (e) { showToast(e.message, "err"); }
+};
+
+window.removePortBindingAt = async (idx) => {
+  const cur = ((lastStatus && lastStatus.port_bindings) || []).map(x => ({
+    port: x.port, node_index: x.node_index, enabled: !!x.enabled, remark: x.remark || ""
+  }));
+  cur.splice(idx, 1);
+  try { await commitPortBindings(cur); } catch (e) { showToast(e.message, "err"); }
+};
 
 $("btnUpdateKSLR").addEventListener("click", async () => {
   try {

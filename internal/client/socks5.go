@@ -17,7 +17,7 @@ import (
 // SOCKS5Server handles SOCKS5 CONNECT (0x01) and UDP ASSOCIATE (0x03) requests.
 type SOCKS5Server struct {
 	addr     string
-	engine   *Engine
+	engine   proxyBackend
 	listener net.Listener
 	closed   chan struct{}
 	mu       sync.Mutex
@@ -25,9 +25,13 @@ type SOCKS5Server struct {
 
 // NewSOCKS5Server creates a new SOCKS5 server instance.
 func NewSOCKS5Server(addr string, eng *Engine) *SOCKS5Server {
+	return newSOCKS5ServerWithBackend(addr, eng)
+}
+
+func newSOCKS5ServerWithBackend(addr string, backend proxyBackend) *SOCKS5Server {
 	return &SOCKS5Server{
 		addr:   addr,
-		engine: eng,
+		engine: backend,
 		closed: make(chan struct{}),
 	}
 }

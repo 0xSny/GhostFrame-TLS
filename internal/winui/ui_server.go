@@ -280,6 +280,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleSetParams)
 	case "/api/settings/chain-proxy":
 		s.requirePost(w, r, s.handleSetChainProxy)
+	case "/api/settings/port-bindings":
+		s.requirePost(w, r, s.handleSetPortBindings)
 	case "/api/settings/close-behavior":
 		s.requirePost(w, r, s.handleSetCloseBehavior)
 	case "/api/rules/append":
@@ -788,6 +790,26 @@ func (s *uiServer) handleSetChainProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"chain_proxy": saved,
+	})
+}
+
+func (s *uiServer) handleSetPortBindings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Bindings []client.PortBindingConfig `json:"bindings"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.SetPortBindings(req.Bindings); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bindings := s.eng.PortBindingsStatus()
+	s.setToastSuccess(fmt.Sprintf("已保存并应用多端口映射（%d 条）", len(bindings)))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"port_bindings": bindings,
 	})
 }
 
