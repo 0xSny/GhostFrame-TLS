@@ -216,6 +216,15 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 		_, _ = ctrl.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
+	if blocker, ok := s.engine.(interface {
+		IsUDPBlockedByChainProxy() bool
+		RecordChainUDPBlock()
+	}); ok && blocker.IsUDPBlockedByChainProxy() {
+		blocker.RecordChainUDPBlock()
+		// RFC 1928 reply 0x02 (connection not allowed by ruleset) forces QUIC/UDP clients to fall back to TCP.
+		_, _ = ctrl.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
 	bindIP := "127.0.0.1"
 	if la, ok := ctrl.LocalAddr().(*net.TCPAddr); ok && la.IP != nil {
 		if v4 := la.IP.To4(); v4 != nil {

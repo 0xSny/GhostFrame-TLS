@@ -1556,11 +1556,26 @@ func TestStealthSTUNNoPrivateAttributesAndLegacyCompat(t *testing.T) {
 		t.Fatal("Stealth STUN request must NOT emit legacy private attribute 0xC057")
 	}
 	uVal, okU := findSTUNAttr(reqAttrs, attrUsername)
-	if !okU || !strings.Contains(string(uVal), ":") {
-		t.Fatalf("expected RFC 8445 USERNAME ufrag:ufrag in Stealth STUN request, got %q", string(uVal))
+	if !okU || !strings.Contains(string(uVal), ":") || len(uVal) > 32 {
+		t.Fatalf("expected browser-like RFC 8445 USERNAME ufrag:ufrag (<=32B) in Stealth STUN v2 request, got %q", string(uVal))
 	}
-	if macVal, okM := findSTUNAttr(reqAttrs, attrMsgIntegritySHA256); !okM || len(macVal) != FastMACLen {
-		t.Fatalf("expected 16B MESSAGE-INTEGRITY-SHA256 in Stealth STUN request, ok=%v len=%d", okM, len(macVal))
+	if _, okN := findSTUNAttr(reqAttrs, attrNonce); !okN {
+		t.Fatal("expected standard NONCE (0x0015) in Stealth STUN v2 request")
+	}
+	if macVal, okM := findSTUNAttr(reqAttrs, attrMsgIntegrity); !okM || len(macVal) != MsgIntegrityLen {
+		t.Fatalf("expected 20B MESSAGE-INTEGRITY (0x0008) in Stealth STUN v2 request, ok=%v len=%d", okM, len(macVal))
+	}
+
+	// Verify Stealth STUN v1 (v4.2.2-v4.2.11 16B 0x001C) still passes PreScreen and Parse for rolling upgrades.
+	v1Req, _, _, err := BuildClientBindingReqStealthV1(psk, cid, 200, 0, now)
+	if err != nil {
+		t.Fatalf("BuildClientBindingReqStealthV1 failed: %v", err)
+	}
+	if !PreScreenClientBindingReq(v1Req, psk) {
+		t.Fatal("Stealth STUN v1 failed PreScreenClientBindingReq")
+	}
+	if v1Parsed, ok := ParseClientBindingReq(v1Req, psk, NewReplayGuard(), now); !ok || !v1Parsed.StealthSTUN {
+		t.Fatalf("ParseClientBindingReq failed on Stealth STUN v1: ok=%v", ok)
 	}
 
 	guard := NewReplayGuard()

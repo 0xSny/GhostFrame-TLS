@@ -271,11 +271,13 @@ func (s *portBindingSlot) OpenTargetStream(target string, first []byte) (gft.Dat
 	if len(first) > 0 {
 		s.eng.RecordTargetTraffic(target, uint64(len(first)), 0)
 	}
-	return &trackedDataStream{
+	return s.eng.registerTrackedStream(&trackedDataStream{
 		DataStream: st,
 		eng:        s.eng,
+		source:     fmt.Sprintf(":%d", s.cfg.Port),
 		target:     target,
-	}, ActionProxy, nil
+		action:     "BIND",
+	}, uint64(len(first))), ActionProxy, nil
 }
 
 func (s *portBindingSlot) OpenUDPAssociation() (gft.UDPAssociation, error) {

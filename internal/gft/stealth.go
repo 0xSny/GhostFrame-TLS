@@ -19,7 +19,7 @@ import (
 
 const (
 	stegoBucketSeconds   int64 = 30
-	stegoReplayWindowSec int64 = 180
+	stegoReplayWindowSec int64 = 240
 	inspectTimeout             = 1500 * time.Millisecond
 )
 
@@ -120,7 +120,7 @@ func (v *StegoVerifier) VerifySessionID(sessionID, clientRandom []byte) bool {
 	tagSlice := sessionID[16:32]
 
 	matched := false
-	for _, delta := range [3]int64{-1, 0, 1} {
+	for _, delta := range [7]int64{-3, -2, -1, 0, 1, 2, 3} {
 		b := baseBucket + delta
 		if b < 0 {
 			continue
@@ -186,7 +186,7 @@ func (v *StegoVerifier) VerifyQUICCID(cid []byte) bool {
 	tagSlice := cid[8:16]
 
 	matched := false
-	for _, delta := range [3]int64{-1, 0, 1} {
+	for _, delta := range [7]int64{-3, -2, -1, 0, 1, 2, 3} {
 		b := baseBucket + delta
 		if b < 0 {
 			continue

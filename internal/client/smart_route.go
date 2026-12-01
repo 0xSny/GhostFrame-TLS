@@ -18,6 +18,7 @@ import (
 const (
 	smartRouteCacheCap        = 4096
 	smartRouteProxyCacheTTL   = 15 * time.Minute
+	smartRouteGeoIPProxyTTL   = 3 * time.Minute
 	smartRouteDirectCacheTTL  = 30 * time.Minute
 	smartRouteTimeoutBackoff  = 5 * time.Second
 	smartTunnelDNSTimeout     = 800 * time.Millisecond
@@ -180,6 +181,8 @@ func (c *smartRouteCache) Put(ent smartRouteEntry) {
 	ttl := smartRouteProxyCacheTTL
 	if ent.reason == "proxy:tunnel-dns-timeout" || ent.reason == "proxy:tunnel-offline" {
 		ttl = smartRouteTimeoutBackoff
+	} else if ent.reason == "proxy:geoip-overseas" {
+		ttl = smartRouteGeoIPProxyTTL
 	} else if ent.act == ActionDirect {
 		ttl = smartRouteDirectCacheTTL
 	}
@@ -484,7 +487,35 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 		}
 	}
 
-	// Step 2: Overseas / unresolved / filtered domains go directly through proxy (0 local DNS contact).
+	// Step 2: Unknown dual-region CN CDN GeoDNS guard -> only for unmistakable CN TLDs/CDN edges.
+	// Arbitrary overseas domains NEVER trigger local CN DNS queries (strict zero-CN-leak invariant).
+	if confirmedCNIP == nil && ent.reason == "proxy:geoip-overseas" && isLikelyCNCDNDomain(hostLower) {
+		probeFn := cnFn
+		if probeFn == nil {
+			probeFn = defaultDirectCNProbe
+		}
+		gctx, gcancel := context.WithTimeout(context.Background(), smartDNSProbeTimeout)
+		cnIPs, wireResp, cnErr := probeFn(gctx, hostLower)
+		gcancel()
+		if cnErr == nil && len(cnIPs) > 0 {
+			for _, ip := range cnIPs {
+				if cip4, valid := isValidPublicNonPoisonedIPv4(ip); valid && e.router.IsDirectIPv4(cip4) {
+					ent.act = ActionDirect
+					ent.reason = "direct:cn-geodns-guard"
+					ent.directIP = cip4.String()
+					if len(wireResp) >= 12 {
+						ent.wireResp = wireResp
+						ent.wireAt = time.Now()
+					}
+					e.smartCache.Put(ent)
+					call.res = ent
+					return ent
+				}
+			}
+		}
+	}
+
+	// Step 2b: Overseas / unresolved / filtered domains go directly through proxy (0 local DNS contact).
 	if confirmedCNIP == nil {
 		e.smartCache.Put(ent)
 		call.res = ent
@@ -518,6 +549,32 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 	e.smartCache.Put(ent)
 	call.res = ent
 	return ent
+}
+
+var cnCDNGuardSuffixes = []string{
+	"alicdn.com", "aliyuncs.com", "kunluncan.com", "kunlunar.com",
+	"myqcloud.com", "qcloudcdn.com", "cdngslb.com", "tencent-cloud.net",
+	"bdstatic.com", "baidubce.com", "bytecdn.cn", "bytedns1.com",
+	"volceapplog.com", "snssdk.com", "douyincdn.com", "pstatp.com",
+	"bilivideo.com", "bilivideo.cn", "hdslb.com", "ksyuncdn.com",
+	"wsdvs.com", "wscdns.com", "huaweicloud.com", "cdnhwc1.com",
+	"cdnhwc2.com", "qingcdn.com", "qiniudns.com", "upyun.com",
+	"mgtv.com", "iqiyi.com", "xhscdn.com", "jdcloud-oss.com",
+}
+
+func isLikelyCNCDNDomain(hostLower string) bool {
+	if hostLower == "" {
+		return false
+	}
+	if strings.HasSuffix(hostLower, ".cn") {
+		return true
+	}
+	for _, sfx := range cnCDNGuardSuffixes {
+		if hostLower == sfx || strings.HasSuffix(hostLower, "."+sfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func splitHostPortSafe(target string) (host, port string) {

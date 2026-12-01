@@ -952,6 +952,7 @@ tr.alert-row { background: #FFFBEB; }
         <div class="toolbar-right">
           <div id="routesSubTabs" class="seg">
             <button class="seg-btn active" data-sub="recent">实时分流明细</button>
+            <button class="seg-btn" data-sub="live">活跃连接</button>
             <button class="seg-btn" data-sub="uploads">流量排行</button>
             <button class="seg-btn" data-sub="logs">内核运行日志</button>
           </div>
@@ -984,6 +985,27 @@ tr.alert-row { background: #FFFBEB; }
               </tr>
             </thead>
             <tbody id="recentRoutesBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subLive" style="display:none;">
+        <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-size:12px;color:var(--text-sub);">实时展示当前正在传输的 TCP/代理/直连活跃会话（来源端口、出口策略、持续时长与双向流量）</span>
+          <span class="badge blue num" id="liveStreamsCountBadge">0 活跃</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>目标主机</th>
+                <th style="width:72px;">来源</th>
+                <th style="width:76px;">通道</th>
+                <th style="width:72px;">时长</th>
+                <th style="width:150px;">上传 / 下载</th>
+              </tr>
+            </thead>
+            <tbody id="liveStreamsBody"></tbody>
           </table>
         </div>
       </div>
@@ -1094,6 +1116,15 @@ tr.alert-row { background: #FFFBEB; }
               <button class="seg-btn" data-val="exit" type="button">直接全部关闭</button>
             </div>
           </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);gap:8px;">
+            <div>
+              <div style="font-size:12.5px;font-weight:600;">节点自动故障转移</div>
+              <div style="font-size:11.5px;color:var(--text-sub);">当前节点失联 15 秒后自动测速并切至最快备用节点</div>
+            </div>
+            <div class="switch-wrap" id="wrapAutoFailoverToggle" style="cursor:pointer;">
+              <div id="swAutoFailover" class="switch"></div>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -1159,7 +1190,12 @@ tr.alert-row { background: #FFFBEB; }
             <input id="inChainRemark" class="input" type="text" placeholder="如 美国静态住宅" style="width:100%;" />
           </div>
         </div>
-        <div style="display:flex;justify-content:flex-end;margin-top:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:10px;flex-wrap:wrap;">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-sub);cursor:pointer;">
+            <input id="chkChainBlockUDP" type="checkbox" checked />
+            <span>拦截 UDP/QUIC 防双 IP 泄漏（推荐，强制浏览器回退 TCP 走住宅 IP）</span>
+            <span id="chainUdpBlockedBadge" class="badge amber num" style="display:none;">已拦截 0</span>
+          </label>
           <button id="btnSaveChainProxy" class="btn btn-primary" type="button">保存并应用链式代理</button>
         </div>
       </div>
@@ -1448,7 +1484,15 @@ function renderStatus(st) {
   const protoBadge = $("heroProtoBadge");
   if (st.active_transport) {
     protoBadge.style.display = "inline-flex";
-    protoBadge.textContent = st.active_transport;
+    if (st.active_transport === "TCP-QoS-Fallback") {
+      protoBadge.textContent = "TCP-QoS降级";
+      protoBadge.style.background = "rgba(217, 119, 6, 0.14)";
+      protoBadge.style.color = "var(--amber, #d97706)";
+    } else {
+      protoBadge.textContent = st.active_transport;
+      protoBadge.style.background = "";
+      protoBadge.style.color = "";
+    }
   } else {
     protoBadge.style.display = "none";
   }
@@ -1648,18 +1692,36 @@ function renderRoutesTab(st) {
       $("recentRoutesBody").innerHTML = rows.map(r => {
         const badgeCls = r.action === "DIRECT" ? "green" : (r.action === "REJECT" ? "red" : "blue");
         const host = r.host || r.target || "";
-        return `<tr>
+        const isGeoOvers = r.reason === "proxy:geoip-overseas";
+        return `<tr${isGeoOvers ? ' style="background:rgba(217,119,6,0.05);"' : ''}>
           <td class="mono num" style="color:var(--text-sub);">${escHtml(r.time)}</td>
           <td class="mono">${escHtml(r.host || r.target)}</td>
           <td><span class="badge ${badgeCls}">${escHtml(r.action)}</span></td>
           <td style="color:var(--text-sub);">${escHtml(r.reason)}</td>
           <td>
             <div style="display:flex;gap:4px;">
-              <button class="btn btn-sm" data-quick-rule="${escHtml(host)}" data-rule-act="DIRECT">改直连</button>
+              <button class="btn btn-sm${isGeoOvers ? ' btn-primary' : ''}" data-quick-rule="${escHtml(host)}" data-rule-act="DIRECT">${isGeoOvers ? '纠偏直连' : '改直连'}</button>
               <button class="btn btn-sm" data-quick-rule="${escHtml(host)}" data-rule-act="PROXY">改代理</button>
               <button class="btn btn-sm btn-danger-ghost" data-quick-rule="${escHtml(host)}" data-rule-act="REJECT">拦截</button>
             </div>
           </td>
+        </tr>`;
+      }).join("");
+    }
+  } else if (routesSubTab === "live") {
+    const lives = Array.isArray(st.live_streams) ? st.live_streams : [];
+    $("liveStreamsCountBadge").textContent = `${lives.length} 活跃`;
+    if (lives.length === 0) {
+      $("liveStreamsBody").innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-sub);padding:20px;">当前无活跃连接</td></tr>`;
+    } else {
+      $("liveStreamsBody").innerHTML = lives.map(s => {
+        const cls = s.action === "DIRECT" ? "green" : (s.action === "CHAIN" ? "amber" : "blue");
+        return `<tr>
+          <td class="mono">${escHtml(s.target)}</td>
+          <td class="mono" style="color:var(--text-sub);">${escHtml(s.source || "main")}</td>
+          <td><span class="badge ${cls}">${escHtml(s.action)}</span></td>
+          <td class="mono num" style="color:var(--text-sub);">${Number(s.duration_s || 0)}s</td>
+          <td class="mono num">${fmtBytes(s.up_bytes)} / ${fmtBytes(s.down_bytes)}</td>
         </tr>`;
       }).join("");
     }
@@ -1802,6 +1864,7 @@ function renderSettingsTab(st) {
   const rs = st.rule_stats || {};
   $("kslrDomains").textContent = String(rs.builtin_domains || 0);
   $("kslrCidr").textContent = String(rs.builtin_cidrs || 0);
+  $("swAutoFailover").classList.toggle("on", !!st.auto_failover);
   const cp = st.chain_proxy || {};
   if (!window.__chainDirty) {
     $("swChainProxy").classList.toggle("on", !!cp.enabled);
@@ -1811,6 +1874,13 @@ function renderSettingsTab(st) {
     $("inChainUser").value = cp.username || "";
     $("inChainPass").value = cp.password || "";
     $("inChainRemark").value = cp.remark || "";
+    $("chkChainBlockUDP").checked = (cp.block_udp === undefined || cp.block_udp === null) ? true : !!cp.block_udp;
+  }
+  const udpBlk = Number(st.chain_proxy_udp_blocked || 0);
+  const udpBadge = $("chainUdpBlockedBadge");
+  if (udpBadge) {
+    udpBadge.style.display = udpBlk > 0 ? "inline-flex" : "none";
+    udpBadge.textContent = `已拦截 ${udpBlk}`;
   }
   $("kslrCustom").textContent = String(rs.custom_rules || 0);
   $("btnUpdateKSLR").disabled = !!st.rules_updating;
@@ -2019,6 +2089,7 @@ document.querySelectorAll("#routesSubTabs .seg-btn").forEach(b => {
     routesSubTab = b.dataset.sub;
     document.querySelectorAll("#routesSubTabs .seg-btn").forEach(x => x.classList.toggle("active", x === b));
     $("subRecent").style.display = routesSubTab === "recent" ? "block" : "none";
+    $("subLive").style.display = routesSubTab === "live" ? "block" : "none";
     $("subUploads").style.display = routesSubTab === "uploads" ? "block" : "none";
     $("subLogs").style.display = routesSubTab === "logs" ? "block" : "none";
     if (lastStatus) renderRoutesTab(lastStatus);
@@ -2198,10 +2269,19 @@ $("btnSaveParams").addEventListener("click", async () => {
   } catch (e) { showToast(e.message, "err"); }
 });
 
+$("wrapAutoFailoverToggle").addEventListener("click", async () => {
+  const next = !$("swAutoFailover").classList.contains("on");
+  try {
+    await apiFetch("/api/settings/failover", { method: "POST", body: JSON.stringify({ enable: next }) });
+    setTimeout(pollStatus, 80);
+  } catch (e) { showToast(e.message, "err"); }
+});
+
 ["inChainProto","inChainHost","inChainPort","inChainUser","inChainPass","inChainRemark"].forEach(id => {
   $(id).addEventListener("input", () => { window.__chainDirty = true; });
   $(id).addEventListener("change", () => { window.__chainDirty = true; });
 });
+$("chkChainBlockUDP").addEventListener("change", () => { window.__chainDirty = true; });
 $("wrapChainProxyToggle").addEventListener("click", () => {
   window.__chainDirty = true;
   $("swChainProxy").classList.toggle("on");
@@ -2246,7 +2326,8 @@ $("btnSaveChainProxy").addEventListener("click", async () => {
     port: parseInt($("inChainPort").value, 10) || 0,
     username: $("inChainUser").value.trim(),
     password: $("inChainPass").value,
-    remark: $("inChainRemark").value.trim()
+    remark: $("inChainRemark").value.trim(),
+    block_udp: $("chkChainBlockUDP").checked
   };
   try {
     await apiFetch("/api/settings/chain-proxy", { method: "POST", body: JSON.stringify(payload) });

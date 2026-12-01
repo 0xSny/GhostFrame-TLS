@@ -3,11 +3,14 @@ package client
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ghostframe/internal/gft"
 )
 
 func TestParseChainProxyURI(t *testing.T) {
@@ -175,5 +178,71 @@ func TestEngineSetChainProxyPersists(t *testing.T) {
 	got := eng2.ChainProxy()
 	if !got.Enabled || got.Host != "203.0.113.10" || got.Port != 10808 || got.Username != "res" || got.Remark != "Residential-1" {
 		t.Fatalf("reloaded ChainProxy mismatch: %+v", got)
+	}
+}
+
+func TestChainProxyUDPAntiLeakAndSOCKS5Reply(t *testing.T) {
+	t.Setenv("KSL_NO_SYSPROXY", "1")
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Disconnect()
+
+	// Default BlockUDP is true when ChainProxy is enabled.
+	if err := eng.SetChainProxy(ChainProxyConfig{
+		Enabled:  true,
+		Protocol: "socks5",
+		Host:     "203.0.113.10",
+		Port:     10808,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.IsUDPBlockedByChainProxy() {
+		t.Fatal("expected IsUDPBlockedByChainProxy=true by default when enabled")
+	}
+	if _, err := eng.OpenUDPAssociation(); !errors.Is(err, ErrUDPBlockedByChainProxy) {
+		t.Fatalf("expected ErrUDPBlockedByChainProxy, got %v", err)
+	}
+
+	// SOCKS5 UDP ASSOCIATE (0x03) must return 0x02 (not allowed) when connected & blocked.
+	sched := gft.NewApexScheduler(nil, nil, 1, nil)
+	eng.mu.Lock()
+	eng.state = StateConnected
+	eng.sched = sched
+	eng.mu.Unlock()
+	defer func() {
+		eng.mu.Lock()
+		eng.sched = nil
+		eng.state = StateDisconnected
+		eng.mu.Unlock()
+		sched.Close()
+	}()
+	s5 := NewSOCKS5Server("127.0.0.1:0", eng)
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go s5.handleUDPAssociate(c2)
+	rep := make([]byte, 10)
+	if _, err := io.ReadFull(c1, rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep[0] != 0x05 || rep[1] != 0x02 {
+		t.Fatalf("expected SOCKS5 reply 0x05 0x02, got %x", rep[:2])
+	}
+
+	// Explicit block_udp=false disables UDP blocking.
+	f := false
+	if err := eng.SetChainProxy(ChainProxyConfig{
+		Enabled:  true,
+		Protocol: "socks5",
+		Host:     "203.0.113.10",
+		Port:     10808,
+		BlockUDP: &f,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eng.IsUDPBlockedByChainProxy() {
+		t.Fatal("expected IsUDPBlockedByChainProxy=false when block_udp=false")
 	}
 }

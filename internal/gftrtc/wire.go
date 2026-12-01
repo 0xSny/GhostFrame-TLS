@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -61,6 +62,7 @@ const (
 	stunTypeBindingInd   = uint16(0x0011)
 	stunFingerprintXOR     = uint32(0x5354554E)
 	attrUsername           = uint16(0x0006)
+	attrMsgIntegrity       = uint16(0x0008)
 	attrNonce              = uint16(0x0015)
 	attrMsgIntegritySHA256 = uint16(0x001C)
 	attrXorMappedAddr      = uint16(0x0020)
@@ -68,7 +70,8 @@ const (
 	attrFingerprint        = uint16(0x8028)
 	attrIceControlling     = uint16(0x802A)
 	attrKSLTicket          = uint16(0xC057) // Legacy v3.4-v4.2.1 fallback only
-	stunTicketMagic      = "GRTC"
+	MsgIntegrityLen        = 20
+	stunTicketMagic        = "GRTC"
 	stunSkewSec          = int64(90)
 	stunReplayWindowSec  = int64(180)
 	DefaultInitWin       = 4 * 1024 * 1024
@@ -82,6 +85,8 @@ const (
 	FlagPreferChaCha20 uint16 = 0x0001
 	FlagLowMemSession  uint16 = 0x0002
 	FlagFlowAcctV2     uint16 = 0x0004
+	FlagCleanKeyPhase  uint16 = 0x0008
+	FlagDTLSMimic      uint16 = 0x0010
 
 	pktBufCap = 1600
 )
@@ -384,9 +389,42 @@ func computeFastMACZeroAlloc(psk, stunHdr, ticketBody []byte) ([FastMACLen]byte,
 	return out, true
 }
 
-// PreScreenClientBindingReq validates STUN header, CRC32 FINGERPRINT, and 16-byte FastMAC
+func computeFastMAC20ZeroAlloc(psk, stunHdr, ticketBody []byte) ([MsgIntegrityLen]byte, bool) {
+	var out [MsgIntegrityLen]byte
+	if len(stunHdr) != stunHeaderLen || len(ticketBody) > maxFastMACBody {
+		return out, false
+	}
+	var key [64]byte
+	if len(psk) > sha256.BlockSize {
+		sum := sha256.Sum256(psk)
+		copy(key[:], sum[:])
+	} else {
+		copy(key[:], psk)
+	}
+
+	var iBuf [sha256.BlockSize + len(fastMACLabel) + stunHeaderLen + maxFastMACBody]byte
+	for i := 0; i < sha256.BlockSize; i++ {
+		iBuf[i] = key[i] ^ 0x36
+	}
+	off := sha256.BlockSize
+	off += copy(iBuf[off:], fastMACLabel)
+	off += copy(iBuf[off:], stunHdr)
+	off += copy(iBuf[off:], ticketBody)
+	inner := sha256.Sum256(iBuf[:off])
+
+	var oBuf [sha256.BlockSize + sha256.Size]byte
+	for i := 0; i < sha256.BlockSize; i++ {
+		oBuf[i] = key[i] ^ 0x5c
+	}
+	copy(oBuf[sha256.BlockSize:], inner[:])
+	outer := sha256.Sum256(oBuf[:])
+	copy(out[:], outer[:MsgIntegrityLen])
+	return out, true
+}
+
+// PreScreenClientBindingReq validates STUN header, CRC32 FINGERPRINT, and FastMAC
 // in constant time with zero heap allocations before any X25519 or AEAD allocation occurs.
-// Supports both standard-attribute Stealth STUN (USERNAME + MESSAGE-INTEGRITY-SHA256)
+// Supports Stealth STUN v2 (NONCE + 20B MESSAGE-INTEGRITY), Stealth STUN v1 (USERNAME + 16B 0x001C),
 // and legacy v4.0-v4.2.1 0xC057 packets for rolling upgrades.
 func PreScreenClientBindingReq(pkt, psk []byte) bool {
 	if len(psk) < 16 || len(pkt) < MinClientSTUNReqLen || len(pkt) > MaxUDPPayload {
@@ -396,7 +434,14 @@ func PreScreenClientBindingReq(pkt, psk []byte) bool {
 	if !ok {
 		return false
 	}
-	// Primary path: RFC 5389/8489 standard USERNAME (0x0006) + MESSAGE-INTEGRITY-SHA256 (0x001C).
+	// Primary path (Stealth v2): RFC 5389 standard NONCE (0x0015) + 20B MESSAGE-INTEGRITY (0x0008).
+	if nVal, okN := findSTUNAttr(attrs, attrNonce); okN && len(nVal) >= 96 && len(nVal) <= maxFastMACBody {
+		if macVal, okM := findSTUNAttr(attrs, attrMsgIntegrity); okM && len(macVal) == MsgIntegrityLen {
+			wantMAC, ok := computeFastMAC20ZeroAlloc(psk, pkt[:stunHeaderLen], nVal)
+			return ok && subtle.ConstantTimeCompare(wantMAC[:], macVal) == 1
+		}
+	}
+	// Fallback path (Stealth v1): RFC 5389/8489 USERNAME (0x0006) + 16B MESSAGE-INTEGRITY-SHA256 (0x001C).
 	if uVal, okU := findSTUNAttr(attrs, attrUsername); okU && len(uVal) >= 97 && len(uVal) <= maxFastMACBody {
 		if macVal, okM := findSTUNAttr(attrs, attrMsgIntegritySHA256); okM && len(macVal) == FastMACLen {
 			wantMAC, ok := computeFastMACZeroAlloc(psk, pkt[:stunHeaderLen], uVal)
@@ -691,11 +736,38 @@ func decodeStealthICEUsername(val []byte, dst []byte) ([]byte, bool) {
 	return dst[:written], true
 }
 
+func randomICEPriority() uint32 {
+	typePrefs := [3]uint32{126, 110, 100}
+	tp := typePrefs[mrand.IntN(len(typePrefs))]
+	localPref := uint32(1 + mrand.IntN(65534))
+	return (tp << 24) | (localPref << 8) | 255
+}
+
+func randomBrowserICEUser() []byte {
+	const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
+	u1 := 4 + mrand.IntN(5)  // 4..8 chars
+	u2 := 12 + mrand.IntN(9) // 12..20 chars -> total ~17..29 chars like Chrome/Safari
+	out := make([]byte, u1+1+u2)
+	for i := 0; i < u1; i++ {
+		out[i] = alpha[mrand.IntN(len(alpha))]
+	}
+	out[u1] = ':'
+	for i := u1 + 1; i < len(out); i++ {
+		out[i] = alpha[mrand.IntN(len(alpha))]
+	}
+	return out
+}
+
 // BuildClientBindingReq builds a 100% RFC 5389 / RFC 8489 standard ICE-STUN Binding Request
-// with zero private attributes (no 0xC057): the encrypted X25519 + PSK auth ticket is encoded
-// as an RFC 8445 ICE USERNAME (0x0006) and authenticated by a 16-byte FastMAC inside
-// MESSAGE-INTEGRITY-SHA256 (0x001C).
+// with browser-like USERNAME (17..29 chars), NONCE-carried encrypted ticket, randomized PRIORITY,
+// and standard 20-byte MESSAGE-INTEGRITY (0x0008).
 func BuildClientBindingReq(psk []byte, clientID [8]byte, maxRxMbps, flags uint16, now time.Time) ([]byte, *ecdh.PrivateKey, [12]byte, error) {
+	return buildClientBindingReqStealthV2(psk, clientID, maxRxMbps, flags, now)
+}
+
+// BuildClientBindingReqStealthV1 builds the v4.2.2-v4.2.11 Stealth STUN Binding Request
+// (ticket in USERNAME + 16B 0x001C) for seamless fallback against un-upgraded v4.2.x servers.
+func BuildClientBindingReqStealthV1(psk []byte, clientID [8]byte, maxRxMbps, flags uint16, now time.Time) ([]byte, *ecdh.PrivateKey, [12]byte, error) {
 	return buildClientBindingReqStealth(psk, clientID, maxRxMbps, flags, now)
 }
 
@@ -709,6 +781,79 @@ func BuildClientBindingReqLegacyV4(psk []byte, clientID [8]byte, maxRxMbps, flag
 // 16-byte FastMAC in attribute 0xC057) for backward compatibility with un-upgraded v3.4 servers.
 func BuildClientBindingReqLegacyV3(psk []byte, clientID [8]byte, maxRxMbps, flags uint16, now time.Time) ([]byte, *ecdh.PrivateKey, [12]byte, error) {
 	return buildClientBindingReqInternal(psk, clientID, maxRxMbps, flags, now, false)
+}
+
+func buildClientBindingReqStealthV2(psk []byte, clientID [8]byte, maxRxMbps, flags uint16, now time.Time) ([]byte, *ecdh.PrivateKey, [12]byte, error) {
+	var txID [12]byte
+	if len(psk) < 16 {
+		return nil, nil, txID, errors.New("gftrtc: invalid psk length")
+	}
+	if _, err := io.ReadFull(rand.Reader, txID[:]); err != nil {
+		return nil, nil, txID, err
+	}
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, txID, err
+	}
+	pub := priv.PublicKey().Bytes()
+
+	aead, err := hkdfAEADChaCha(psk, txID[:], "gftrtc-v1-c2s")
+	if err != nil {
+		return nil, nil, txID, err
+	}
+
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagCleanKeyPhase | FlagDTLSMimic
+	if IsLowMemMode() {
+		flags |= FlagLowMemSession
+	}
+	if PrioritizeChaCha20() {
+		flags |= FlagPreferChaCha20
+	}
+	padLen := 4 + mrand.IntN(17)
+	pt := make([]byte, 24+padLen)
+	copy(pt[0:4], stunTicketMagic)
+	binary.BigEndian.PutUint64(pt[4:12], uint64(now.Unix()))
+	copy(pt[12:20], clientID[:])
+	binary.BigEndian.PutUint16(pt[20:22], maxRxMbps)
+	binary.BigEndian.PutUint16(pt[22:24], flags)
+	fillFastRandom(pt[24:])
+
+	ticketBody := make([]byte, 32+len(pt)+aead.Overhead())
+	copy(ticketBody, pub)
+	aead.Seal(ticketBody[:32], txID[:], pt, pub)
+
+	nonceVal := make([]byte, base64.RawStdEncoding.EncodedLen(len(ticketBody)))
+	base64.RawStdEncoding.Encode(nonceVal, ticketBody)
+
+	buf := make([]byte, 0, 256)
+	buf = binary.BigEndian.AppendUint16(buf, stunTypeBindingReq)
+	buf = binary.BigEndian.AppendUint16(buf, 0)
+	buf = binary.BigEndian.AppendUint32(buf, stunMagicCookie)
+	buf = append(buf, txID[:]...)
+
+	buf = appendSTUNAttr(buf, attrUsername, randomBrowserICEUser())
+	buf = appendSTUNAttr(buf, attrNonce, nonceVal)
+	var iceCtrl [8]byte
+	fillFastRandom(iceCtrl[:])
+	buf = appendSTUNAttr(buf, attrIceControlling, iceCtrl[:])
+	var prio [4]byte
+	binary.BigEndian.PutUint32(prio[:], randomICEPriority())
+	buf = appendSTUNAttr(buf, attrPriority, prio[:])
+
+	macValOff := len(buf) + 4
+	var zeroMAC [MsgIntegrityLen]byte
+	buf = appendSTUNAttr(buf, attrMsgIntegrity, zeroMAC[:])
+
+	finalMsgLen := len(buf) + 8 - stunHeaderLen
+	binary.BigEndian.PutUint16(buf[2:4], uint16(finalMsgLen))
+	mac, ok := computeFastMAC20ZeroAlloc(psk, buf[:stunHeaderLen], nonceVal)
+	if !ok {
+		return nil, nil, txID, errors.New("gftrtc: compute fastmac20 failed")
+	}
+	copy(buf[macValOff:macValOff+MsgIntegrityLen], mac[:])
+
+	buf = finalizeSTUNWithFingerprint(buf)
+	return buf, priv, txID, nil
 }
 
 func buildClientBindingReqStealth(psk []byte, clientID [8]byte, maxRxMbps, flags uint16, now time.Time) ([]byte, *ecdh.PrivateKey, [12]byte, error) {
@@ -730,7 +875,7 @@ func buildClientBindingReqStealth(psk []byte, clientID [8]byte, maxRxMbps, flags
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -764,7 +909,7 @@ func buildClientBindingReqStealth(psk []byte, clientID [8]byte, maxRxMbps, flags
 	fillFastRandom(iceCtrl[:])
 	buf = appendSTUNAttr(buf, attrIceControlling, iceCtrl[:])
 	var prio [4]byte
-	binary.BigEndian.PutUint32(prio[:], 0x6E001EFF)
+	binary.BigEndian.PutUint32(prio[:], randomICEPriority())
 	buf = appendSTUNAttr(buf, attrPriority, prio[:])
 
 	// Reserve MESSAGE-INTEGRITY-SHA256 (0x001C, 16B) and compute FastMAC over final header + USERNAME.
@@ -803,7 +948,7 @@ func buildClientBindingReqInternal(psk []byte, clientID [8]byte, maxRxMbps, flag
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -843,7 +988,7 @@ func buildClientBindingReqInternal(psk []byte, clientID [8]byte, maxRxMbps, flag
 	fillFastRandom(iceCtrl[:])
 	buf = appendSTUNAttr(buf, attrIceControlling, iceCtrl[:])
 	var prio [4]byte
-	binary.BigEndian.PutUint32(prio[:], 0x6E001EFF)
+	binary.BigEndian.PutUint32(prio[:], randomICEPriority())
 	buf = appendSTUNAttr(buf, attrPriority, prio[:])
 
 	ticketValOff := len(buf) + 4
@@ -887,14 +1032,30 @@ func ParseClientBindingReq(pkt, psk []byte, guard *ReplayGuard, now time.Time) (
 	var rawBuf [maxFastMACBody]byte
 	stealth := false
 
-	if uVal, okU := findSTUNAttr(attrs, attrUsername); okU {
-		if macVal, okM := findSTUNAttr(attrs, attrMsgIntegritySHA256); okM && len(macVal) == FastMACLen {
-			decoded, okDec := decodeStealthICEUsername(uVal, rawBuf[:])
-			if !okDec || len(decoded) < 32+24+chacha20poly1305.Overhead {
+	if nVal, okN := findSTUNAttr(attrs, attrNonce); okN && len(nVal) >= 96 && len(nVal) <= maxFastMACBody {
+		if macVal, okM := findSTUNAttr(attrs, attrMsgIntegrity); okM && len(macVal) == MsgIntegrityLen {
+			decLen := base64.RawStdEncoding.DecodedLen(len(nVal))
+			if decLen > len(rawBuf) {
 				return nil, false
 			}
-			ticketBody = decoded
+			n, decErr := base64.RawStdEncoding.Decode(rawBuf[:], nVal)
+			if decErr != nil || n < 32+24+chacha20poly1305.Overhead {
+				return nil, false
+			}
+			ticketBody = rawBuf[:n]
 			stealth = true
+		}
+	}
+	if !stealth {
+		if uVal, okU := findSTUNAttr(attrs, attrUsername); okU {
+			if macVal, okM := findSTUNAttr(attrs, attrMsgIntegritySHA256); okM && len(macVal) == FastMACLen {
+				decoded, okDec := decodeStealthICEUsername(uVal, rawBuf[:])
+				if !okDec || len(decoded) < 32+24+chacha20poly1305.Overhead {
+					return nil, false
+				}
+				ticketBody = decoded
+				stealth = true
+			}
 		}
 	}
 	if !stealth {
@@ -1004,6 +1165,12 @@ func BuildServerBindingResp(psk []byte, req *ParsedClientReq, clientAddr net.Add
 	}
 	if req.ClientFlags&FlagFlowAcctV2 != 0 {
 		outFlags |= FlagFlowAcctV2
+	}
+	if req.ClientFlags&FlagCleanKeyPhase != 0 {
+		outFlags |= FlagCleanKeyPhase
+	}
+	if req.ClientFlags&FlagDTLSMimic != 0 {
+		outFlags |= FlagDTLSMimic
 	}
 	if IsLowMemMode() || (serverFlags&FlagLowMemSession != 0) {
 		outFlags |= FlagLowMemSession
@@ -1339,4 +1506,174 @@ func OpenRTCPMimic(dst, pkt []byte, aead cipher.AEAD, iv [4]byte, mask uint64) (
 		return 0, err
 	}
 	return binary.BigEndian.Uint32(pkt[4:8]), nil
+}
+
+// ---- RFC 6347 DTLS 1.2 Handshake Mimicry (0x16 / 0x14) ----
+
+// IsDTLSRecord reports whether pkt is a structurally valid DTLS 1.2/1.0 Handshake (0x16) or ChangeCipherSpec (0x14) record.
+func IsDTLSRecord(pkt []byte) bool {
+	if len(pkt) < 14 {
+		return false
+	}
+	if pkt[0] != 0x16 && pkt[0] != 0x14 {
+		return false
+	}
+	if pkt[1] != 0xFE || (pkt[2] != 0xFD && pkt[2] != 0xFF) {
+		return false
+	}
+	recLen := int(binary.BigEndian.Uint16(pkt[11:13]))
+	return 13+recLen == len(pkt)
+}
+
+func computeDTLSAuthTag(chainKey [32]byte, txID [12]byte, label string) [8]byte {
+	mac := hmac.New(sha256.New, chainKey[:])
+	_, _ = mac.Write([]byte(label))
+	_, _ = mac.Write(txID[:])
+	var full [32]byte
+	sum := mac.Sum(full[:0])
+	var tag [8]byte
+	copy(tag[:], sum[:8])
+	return tag
+}
+
+// BuildDTLSClientHelloMimic constructs a valid RFC 6347 DTLS 1.2 ClientHello (0x16)
+// authenticated with an 8-byte HMAC tag in ClientRandom[4:12] bound to txID & ChainKey.
+func BuildDTLSClientHelloMimic(txID [12]byte, chainKey [32]byte, now time.Time) []byte {
+	// Extensions: extended_master_secret (0x0017), use_srtp (0x000E), supported_groups (0x000A), ec_point_formats (0x000B), signature_algorithms (0x000D)
+	exts := []byte{
+		0x00, 0x17, 0x00, 0x00, // extended_master_secret
+		0x00, 0x0E, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00, // use_srtp: SRTP_AES128_CM_HMAC_SHA1_80
+		0x00, 0x0A, 0x00, 0x08, 0x00, 0x06, 0x00, 0x1D, 0x00, 0x17, 0x00, 0x18, // x25519, secp256r1, secp384r1
+		0x00, 0x0B, 0x00, 0x02, 0x01, 0x00, // ec_point_formats: uncompressed
+		0x00, 0x0D, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, // signature_algorithms
+	}
+	cipherSuites := []byte{
+		0xC0, 0x2B, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+		0xC0, 0x2F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+		0xCC, 0xA9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+		0xCC, 0xA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+		0xC0, 0x2C, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+		0xC0, 0x30, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+	}
+	// Body: version(2) + random(32) + sid_len(1) + cookie_len(1) + cs_len(2) + cs + comp_len(1) + comp(1) + ext_len(2) + exts
+	bodyLen := 2 + 32 + 1 + 1 + 2 + len(cipherSuites) + 1 + 1 + 2 + len(exts)
+	hsLen := 12 + bodyLen
+	pkt := make([]byte, 13+hsLen)
+	// DTLS 1.2 Record Header (13B)
+	pkt[0] = 0x16
+	pkt[1] = 0xFE
+	pkt[2] = 0xFD
+	// epoch=0 (bytes 3..4), seq=0 (bytes 5..10)
+	binary.BigEndian.PutUint16(pkt[11:13], uint16(hsLen))
+	// DTLS Handshake Header (12B)
+	hs := pkt[13:]
+	hs[0] = 0x01 // ClientHello
+	hs[1] = byte(bodyLen >> 16)
+	hs[2] = byte(bodyLen >> 8)
+	hs[3] = byte(bodyLen)
+	// message_seq=0 (4..5), frag_offset=0 (6..8), frag_len=bodyLen (9..11)
+	hs[9] = byte(bodyLen >> 16)
+	hs[10] = byte(bodyLen >> 8)
+	hs[11] = byte(bodyLen)
+
+	b := hs[12:]
+	b[0] = 0xFE
+	b[1] = 0xFD
+	binary.BigEndian.PutUint32(b[2:6], uint32(now.Unix()))
+	tag := computeDTLSAuthTag(chainKey, txID, "gftrtc-dtls-ch")
+	copy(b[6:14], tag[:])
+	fillFastRandom(b[14:34])
+	off := 34
+	b[off] = 0 // session_id_len = 0
+	off++
+	b[off] = 0 // cookie_len = 0
+	off++
+	binary.BigEndian.PutUint16(b[off:off+2], uint16(len(cipherSuites)))
+	off += 2
+	off += copy(b[off:], cipherSuites)
+	b[off] = 1 // compression_methods len
+	off++
+	b[off] = 0 // null
+	off++
+	binary.BigEndian.PutUint16(b[off:off+2], uint16(len(exts)))
+	off += 2
+	copy(b[off:], exts)
+	return pkt
+}
+
+// VerifyDTLSClientHelloMimic verifies a DTLS 1.2 ClientHello mimic packet against txID and ChainKey.
+func VerifyDTLSClientHelloMimic(pkt []byte, txID [12]byte, chainKey [32]byte) bool {
+	if !IsDTLSRecord(pkt) || pkt[0] != 0x16 || len(pkt) < 13+12+34 {
+		return false
+	}
+	hs := pkt[13:]
+	if hs[0] != 0x01 {
+		return false
+	}
+	want := computeDTLSAuthTag(chainKey, txID, "gftrtc-dtls-ch")
+	return subtle.ConstantTimeCompare(hs[18:26], want[:]) == 1
+}
+
+// BuildDTLSServerHelloMimic constructs a valid RFC 6347 DTLS 1.2 ServerHello (0x16)
+// authenticated with an 8-byte HMAC tag in ServerRandom[4:12].
+func BuildDTLSServerHelloMimic(txID [12]byte, chainKey [32]byte, now time.Time) []byte {
+	exts := []byte{
+		0x00, 0x17, 0x00, 0x00, // extended_master_secret
+		0x00, 0x0E, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00, // use_srtp
+	}
+	// Body: version(2) + random(32) + sid_len(1) + cipher_suite(2) + comp(1) + ext_len(2) + exts
+	bodyLen := 2 + 32 + 1 + 2 + 1 + 2 + len(exts)
+	hsLen := 12 + bodyLen
+	pkt := make([]byte, 13+hsLen)
+	pkt[0] = 0x16
+	pkt[1] = 0xFE
+	pkt[2] = 0xFD
+	binary.BigEndian.PutUint16(pkt[11:13], uint16(hsLen))
+
+	hs := pkt[13:]
+	hs[0] = 0x02 // ServerHello
+	hs[1] = byte(bodyLen >> 16)
+	hs[2] = byte(bodyLen >> 8)
+	hs[3] = byte(bodyLen)
+	hs[9] = byte(bodyLen >> 16)
+	hs[10] = byte(bodyLen >> 8)
+	hs[11] = byte(bodyLen)
+
+	b := hs[12:]
+	b[0] = 0xFE
+	b[1] = 0xFD
+	binary.BigEndian.PutUint32(b[2:6], uint32(now.Unix()))
+	tag := computeDTLSAuthTag(chainKey, txID, "gftrtc-dtls-sh")
+	copy(b[6:14], tag[:])
+	fillFastRandom(b[14:34])
+	off := 34
+	b[off] = 0 // session_id_len = 0
+	off++
+	b[off] = 0xC0
+	b[off+1] = 0x2B
+	off += 2
+	b[off] = 0 // compression null
+	off++
+	binary.BigEndian.PutUint16(b[off:off+2], uint16(len(exts)))
+	off += 2
+	copy(b[off:], exts)
+	return pkt
+}
+
+// VerifyDTLSServerHelloMimic verifies a DTLS 1.2 ServerHello mimic packet against txID and ChainKey.
+func VerifyDTLSServerHelloMimic(pkt []byte, txID [12]byte, chainKey [32]byte) bool {
+	if !IsDTLSRecord(pkt) || pkt[0] != 0x16 || len(pkt) < 13+12+34 {
+		return false
+	}
+	hs := pkt[13:]
+	if hs[0] != 0x02 {
+		return false
+	}
+	want := computeDTLSAuthTag(chainKey, txID, "gftrtc-dtls-sh")
+	return subtle.ConstantTimeCompare(hs[18:26], want[:]) == 1
+}
+
+// BuildDTLSChangeCipherSpecMimic returns a valid 14-byte RFC 6347 DTLS 1.2 ChangeCipherSpec record (0x14).
+func BuildDTLSChangeCipherSpecMimic() []byte {
+	return []byte{0x14, 0xFE, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01}
 }

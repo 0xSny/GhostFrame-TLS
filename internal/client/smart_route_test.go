@@ -549,3 +549,41 @@ func TestBuiltinCNDirectRulesExpanded(t *testing.T) {
 		}
 	}
 }
+
+func TestSmartRouteCNCDNGeoDNSGuardAndZeroOverseasLeak(t *testing.T) {
+	t.Setenv("KSL_NO_SYSPROXY", "1")
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Disconnect()
+
+	var cnCalls atomic.Int32
+	eng.SetTunnelDNSResolverForTest(func(ctx context.Context, host string) ([]net.IP, error) {
+		// Simulate overseas VPS receiving an overseas GeoDNS edge IP for both domains.
+		return []net.IP{net.ParseIP("8.8.4.4")}, nil
+	})
+	eng.SetDirectCNResolverForTest(func(ctx context.Context, host string) ([]net.IP, []byte, error) {
+		cnCalls.Add(1)
+		ip := net.ParseIP("114.114.114.114")
+		return []net.IP{ip}, buildMockAResponse(0x1234, host, ip), nil
+	})
+
+	// 1. Unknown overseas domain must STILL make 0 CN DNS calls and use shorter 3m TTL.
+	actO, _, reasonO := eng.DecideSmartRoute("random-overseas.example:443", "random-overseas.example:443")
+	if actO != ActionProxy || reasonO != "proxy:geoip-overseas" {
+		t.Fatalf("expected proxy:geoip-overseas, got (%v, %q)", actO, reasonO)
+	}
+	if cnCalls.Load() != 0 {
+		t.Fatalf("expected 0 CN DNS calls for overseas domain, got %d", cnCalls.Load())
+	}
+
+	// 2. Unknown dual-region CN CDN edge is rescued to ActionDirect even when tunnel DNS sees overseas IP.
+	entC := eng.probeUnknownDomainSmart("img.edge-test.alicdn.com")
+	if entC.act != ActionDirect || entC.reason != "direct:cn-geodns-guard" || entC.directIP != "114.114.114.114" {
+		t.Fatalf("expected direct:cn-geodns-guard, got (%v, %q, %q)", entC.act, entC.directIP, entC.reason)
+	}
+	if cnCalls.Load() != 1 {
+		t.Fatalf("expected 1 CN DNS confirmation call, got %d", cnCalls.Load())
+	}
+}

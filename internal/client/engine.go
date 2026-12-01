@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +21,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.11"
+var Version = "v4.2.12"
 
 type ConnState string
 
@@ -41,6 +42,7 @@ type ClientConfig struct {
 	HTTPAddr      string          `json:"http_addr"`
 	SysProxy      bool            `json:"sys_proxy"`
 	AutoConnect   bool            `json:"auto_connect,omitempty"`
+	AutoFailover  bool            `json:"auto_failover,omitempty"`
 	EnableIPv6    bool            `json:"enable_ipv6,omitempty"`
 	CloseToTray   *bool           `json:"close_to_tray,omitempty"`
 	CustomRules   []string        `json:"custom_rules,omitempty"`
@@ -110,10 +112,23 @@ type Engine struct {
 	proxyDrifted       atomic.Bool
 	directDNSBypass     atomic.Bool
 	enableIPv6          atomic.Bool
-	lastAntiLoopTCPLogNs atomic.Int64
-	lastAntiLoopUDPLogNs atomic.Int64
-	antiLoopBlocked      atomic.Uint64
-	nodeHostsGen         atomic.Uint64
+	lastAntiLoopTCPLogNs  atomic.Int64
+	lastAntiLoopUDPLogNs  atomic.Int64
+	antiLoopBlocked       atomic.Uint64
+	chainUDPBlocked       atomic.Uint64
+	lastChainUDPBlockLog  atomic.Int64
+	nodeHostsGen          atomic.Uint64
+
+	activeStreamsMu   sync.Mutex
+	activeStreams     map[uint64]*trackedDataStream
+	nextStreamTrackID atomic.Uint64
+
+	failoverBadTicks  int
+	lastFailoverAt    time.Time
+	failoverBusy      atomic.Bool
+	failoverCooldown  time.Duration
+	failoverTickLimit int
+	pingNodeFn        func(context.Context, int) NodePingResult
 
 	// Stats
 	prevUp     uint64
@@ -153,6 +168,18 @@ type DrainingNodeInfo struct {
 	ActiveStreams int    `json:"active_streams"`
 }
 
+// ActiveStreamInfo describes a live client connection tracked by Engine for the Routes/Connections inspector.
+type ActiveStreamInfo struct {
+	ID        uint64 `json:"id"`
+	Source    string `json:"source"`
+	Target    string `json:"target"`
+	Action    string `json:"action"`
+	StartedAt int64  `json:"started_at"`
+	DurationS int64  `json:"duration_s"`
+	UpBytes   uint64 `json:"up_bytes"`
+	DownBytes uint64 `json:"down_bytes"`
+}
+
 // directStreamConn adapts a direct net.Conn to gft.DataStream for Rule/Direct routing.
 type directStreamConn struct {
 	net.Conn
@@ -187,9 +214,12 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		router:          NewRouterWithDataDir(ruleDir),
 		tunnelDNS:       NewTunnelDNSResolver(),
 		smartCache:      newSmartRouteCache(smartRouteCacheCap),
-		recentRoutes:    newRecentRouteRing(defaultRecentRouteCap),
-		trafficTracker:  newTargetTrafficTracker(),
-		history:         make([]TrafficPoint, 0, 60),
+		recentRoutes:      newRecentRouteRing(defaultRecentRouteCap),
+		trafficTracker:    newTargetTrafficTracker(),
+		activeStreams:     make(map[uint64]*trackedDataStream),
+		failoverCooldown:  60 * time.Second,
+		failoverTickLimit: 3,
+		history:           make([]TrafficPoint, 0, 60),
 		logRing:         NewLogRingBuffer(defaultLogRingCap),
 		stopStats:       make(chan struct{}),
 		config: ClientConfig{
@@ -645,6 +675,7 @@ func sliceIndexLink(nodes []*gft.Link, target *gft.Link) int {
 // untouched and rolling back cleanly to the working node if the new node fails to connect.
 func (e *Engine) SelectNode(idx int) error {
 	e.mu.Lock()
+	e.failoverBadTicks = 0
 	if idx < 0 || idx >= len(e.config.Nodes) || e.config.Nodes[idx] == nil {
 		e.mu.Unlock()
 		return errors.New("node index out of range")
@@ -1569,11 +1600,13 @@ func (e *Engine) dialDirectTrackedStream(resolvedDial, metricTarget string, firs
 		}
 		e.RecordTargetTraffic(metricTarget, uint64(len(first)), 0)
 	}
-	return &trackedDataStream{
+	return e.registerTrackedStream(&trackedDataStream{
 		DataStream: &directStreamConn{Conn: c, target: resolvedDial},
 		eng:        e,
+		source:     "main",
 		target:     metricTarget,
-	}, ActionDirect, nil
+		action:     "DIRECT",
+	}, uint64(len(first))), ActionDirect, nil
 }
 
 // OpenTargetStreamWithRoute classifies routing using routeTarget (e.g. sniffed TLS SNI)
@@ -1645,7 +1678,9 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 	proxyDial := selectProxyDialTarget(dialTarget, routeTarget)
 	var st gft.DataStream
 	var err error
+	streamAction := "PROXY"
 	if chainCfg := e.activeChainProxy(); chainCfg.Enabled {
+		streamAction = "CHAIN"
 		st, err = sched.OpenStream(chainCfg.Address(), nil)
 		if err != nil {
 			return nil, ActionProxy, err
@@ -1669,11 +1704,13 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 	if len(first) > 0 {
 		e.RecordTargetTraffic(metricTarget, uint64(len(first)), 0)
 	}
-	return &trackedDataStream{
+	return e.registerTrackedStream(&trackedDataStream{
 		DataStream: st,
 		eng:        e,
+		source:     "main",
 		target:     metricTarget,
-	}, ActionProxy, nil
+		action:     streamAction,
+	}, uint64(len(first))), ActionProxy, nil
 }
 
 // selectProxyDialTarget prefers a sniffed domain in routeTarget over a raw IP dialTarget
@@ -1719,8 +1756,22 @@ func (e *Engine) OpenStreamWithOptionalSNISniff(c net.Conn, target string, sendA
 	return st, act, rc, false, err
 }
 
-// OpenUDPAssociation opens a GFT UDP association (QUIC Datagrams or TCP Mux fallback).
-func (e *Engine) OpenUDPAssociation() (gft.UDPAssociation, error) {
+// IsUDPBlockedByChainProxy reports whether non-chain UDP/QUIC must be blocked to prevent dual-IP leaks.
+func (e *Engine) IsUDPBlockedByChainProxy() bool {
+	return e.activeChainProxy().ShouldBlockUDP()
+}
+
+// RecordChainUDPBlock increments the blocked-UDP counter and logs at most once per 30s.
+func (e *Engine) RecordChainUDPBlock() {
+	e.chainUDPBlocked.Add(1)
+	nowNs := time.Now().UnixNano()
+	prevNs := e.lastChainUDPBlockLog.Load()
+	if nowNs-prevNs >= int64(30*time.Second) && e.lastChainUDPBlockLog.CompareAndSwap(prevNs, nowNs) {
+		e.Logf("[ChainProxy] 已拦截非链式 UDP/QUIC 流量（防双 IP 泄漏，浏览器将自动回退 TCP 走住宅 IP）")
+	}
+}
+
+func (e *Engine) openRawTunnelUDPAssociation() (gft.UDPAssociation, error) {
 	e.mu.RLock()
 	state := e.state
 	sched := e.sched
@@ -1729,6 +1780,16 @@ func (e *Engine) OpenUDPAssociation() (gft.UDPAssociation, error) {
 		return nil, errNoActiveSession
 	}
 	return sched.OpenUDP()
+}
+
+// OpenUDPAssociation opens a GFT UDP association (QUIC Datagrams or TCP Mux fallback),
+// blocking non-chain UDP/QUIC when residential chain proxy anti-leak protection is active.
+func (e *Engine) OpenUDPAssociation() (gft.UDPAssociation, error) {
+	if e.IsUDPBlockedByChainProxy() {
+		e.RecordChainUDPBlock()
+		return nil, ErrUDPBlockedByChainProxy
+	}
+	return e.openRawTunnelUDPAssociation()
 }
 
 // ChainProxy returns the configured residential/upstream chain proxy settings.
@@ -1791,7 +1852,7 @@ func (e *Engine) ForwardRawDNSThroughTunnel(ctx context.Context, query []byte) (
 	if len(query) < 12 {
 		return nil, errors.New("dns: short query packet")
 	}
-	assoc, err := e.OpenUDPAssociation()
+	assoc, err := e.openRawTunnelUDPAssociation()
 	if err != nil {
 		return nil, err
 	}
@@ -2236,6 +2297,7 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 	}
 	e.state = StateDisconnected
 	e.connectGen++
+	e.failoverBadTicks = 0
 	e.switchingNode = -1
 	e.switchingName = ""
 	e.prevUp = 0
@@ -2324,7 +2386,228 @@ func (e *Engine) statsLoop() {
 				e.history = append(e.history, pt)
 			}
 			e.mu.Unlock()
+			if tickCount%5 == 0 {
+				e.evaluateAutoFailoverTick(time.Now())
+			}
 		}
+	}
+}
+
+func (e *Engine) registerTrackedStream(ts *trackedDataStream, initUp uint64) *trackedDataStream {
+	if ts == nil {
+		return nil
+	}
+	ts.id = e.nextStreamTrackID.Add(1)
+	if ts.startedAt.IsZero() {
+		ts.startedAt = time.Now()
+	}
+	if initUp > 0 {
+		ts.upBytes.Add(initUp)
+	}
+	e.activeStreamsMu.Lock()
+	if e.activeStreams == nil {
+		e.activeStreams = make(map[uint64]*trackedDataStream)
+	}
+	e.activeStreams[ts.id] = ts
+	e.activeStreamsMu.Unlock()
+	return ts
+}
+
+func (e *Engine) unregisterTrackedStream(id uint64) {
+	e.activeStreamsMu.Lock()
+	if e.activeStreams != nil {
+		delete(e.activeStreams, id)
+	}
+	e.activeStreamsMu.Unlock()
+}
+
+// ActiveStreams returns a newest-first snapshot of live tracked connections (capped at 120).
+func (e *Engine) ActiveStreams() []ActiveStreamInfo {
+	now := time.Now()
+	e.activeStreamsMu.Lock()
+	out := make([]ActiveStreamInfo, 0, len(e.activeStreams))
+	for _, ts := range e.activeStreams {
+		if ts == nil {
+			continue
+		}
+		dur := int64(now.Sub(ts.startedAt).Seconds())
+		if dur < 0 {
+			dur = 0
+		}
+		out = append(out, ActiveStreamInfo{
+			ID:        ts.id,
+			Source:    ts.source,
+			Target:    ts.target,
+			Action:    ts.action,
+			StartedAt: ts.startedAt.Unix(),
+			DurationS: dur,
+			UpBytes:   ts.upBytes.Load(),
+			DownBytes: ts.downBytes.Load(),
+		})
+	}
+	e.activeStreamsMu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > 120 {
+		out = out[:120]
+	}
+	return out
+}
+
+// AutoFailover reports whether automatic node failover is enabled.
+func (e *Engine) AutoFailover() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.config.AutoFailover
+}
+
+// SetAutoFailover enables or disables automatic node failover on sustained tunnel loss.
+func (e *Engine) SetAutoFailover(enable bool) error {
+	e.mu.Lock()
+	e.config.AutoFailover = enable
+	if !enable {
+		e.failoverBadTicks = 0
+	}
+	e.mu.Unlock()
+	if err := e.SaveConfig(); err != nil {
+		return err
+	}
+	if enable {
+		e.Logf("[Failover] 已开启节点自动故障转移（当前节点失联 15 秒自动切至最快备用节点）")
+	} else {
+		e.Logf("[Failover] 已关闭节点自动故障转移")
+	}
+	return nil
+}
+
+func (e *Engine) evaluateAutoFailoverTick(now time.Time) {
+	if e.failoverBusy.Load() {
+		return
+	}
+	e.mu.Lock()
+	enabled := e.config.AutoFailover
+	nodeCount := len(e.config.Nodes)
+	activeIdx := e.config.ActiveNode
+	state := e.state
+	sched := e.sched
+	hasActiveLink := e.activeSchedLink != nil
+	switching := e.switchingNode >= 0
+	cooldown := e.failoverCooldown
+	if cooldown <= 0 {
+		cooldown = 60 * time.Second
+	}
+	limit := e.failoverTickLimit
+	if limit <= 0 {
+		limit = 3
+	}
+	if !enabled || nodeCount <= 1 || switching || (!e.lastFailoverAt.IsZero() && now.Sub(e.lastFailoverAt) < cooldown) {
+		if !enabled {
+			e.failoverBadTicks = 0
+		}
+		e.mu.Unlock()
+		return
+	}
+
+	dead := false
+	if state == StateError && hasActiveLink {
+		dead = true
+	} else if state == StateConnected && sched != nil {
+		st := sched.Stats()
+		if st.ActiveConns == 0 && !st.RTCConnected {
+			dead = true
+		}
+	} else if state == StateDisconnected {
+		e.failoverBadTicks = 0
+		e.mu.Unlock()
+		return
+	} else {
+		e.mu.Unlock()
+		return
+	}
+
+	if !dead {
+		e.failoverBadTicks = 0
+		e.mu.Unlock()
+		return
+	}
+	e.failoverBadTicks++
+	trigger := e.failoverBadTicks >= limit
+	if trigger {
+		e.failoverBadTicks = 0
+		e.lastFailoverAt = now
+		e.failoverBusy.Store(true)
+	}
+	e.mu.Unlock()
+
+	if trigger {
+		go e.runAutoFailover(activeIdx)
+	}
+}
+
+func (e *Engine) runAutoFailover(failedIdx int) {
+	defer e.failoverBusy.Store(false)
+
+	e.mu.RLock()
+	n := len(e.config.Nodes)
+	pingFn := e.pingNodeFn
+	e.mu.RUnlock()
+	if n <= 1 {
+		return
+	}
+	if pingFn == nil {
+		pingFn = e.PingNode
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	results := make([]NodePingResult, 0, n-1)
+	var rMu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		if i == failedIdx {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res := pingFn(ctx, idx)
+			rMu.Lock()
+			results = append(results, res)
+			rMu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	bestIdx := -1
+	var bestRTT int64
+	for _, r := range results {
+		if r.Error == "" && r.RTTMs > 0 {
+			if bestIdx < 0 || r.RTTMs < bestRTT {
+				bestIdx = r.Index
+				bestRTT = r.RTTMs
+			}
+		}
+	}
+	if bestIdx < 0 {
+		e.Logf("[Failover] 自动故障转移探测完成：暂无可用备用节点")
+		return
+	}
+
+	e.mu.RLock()
+	var name string
+	if bestIdx >= 0 && bestIdx < len(e.config.Nodes) && e.config.Nodes[bestIdx] != nil {
+		name = e.config.Nodes[bestIdx].Remark
+		if name == "" {
+			name = fmt.Sprintf("%s:%d", e.config.Nodes[bestIdx].Host, e.config.Nodes[bestIdx].Port)
+		}
+	}
+	e.mu.RUnlock()
+
+	e.Logf("[Failover] 当前节点失联，自动切换至备用节点 %s (%dms)", name, bestRTT)
+	if err := e.SelectNode(bestIdx); err != nil {
+		e.Logf("[Failover] 自动切换节点失败: %v", err)
 	}
 }
 
@@ -2763,6 +3046,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 	var srttMs, minRTTMs int64
 	var rtcPort, activeConns, activeStreams int
 	var lossPct, pacingMbps float64
+	var qosDegraded bool
 	if sched != nil {
 		st := sched.Stats()
 		totalUp = st.TotalUp
@@ -2780,6 +3064,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		pacingMbps = st.PacingMbps
 		activeConns = st.ActiveConns
 		activeStreams = st.ActiveStreams
+		qosDegraded = st.QoSDegraded
 		if st.RTTMs > 0 {
 			pingMs = st.RTTMs
 		}
@@ -2836,9 +3121,12 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"pacing_mbps":      pacingMbps,
 		"up_mbps":          upMbps,
 		"down_mbps":        downMbps,
-		"active_conns":     activeConns,
-		"active_streams":   activeStreams,
-		"ping_ms":          pingMs,
+		"active_conns":            activeConns,
+		"active_streams":          activeStreams,
+		"qos_degraded":            qosDegraded,
+		"auto_failover":           e.AutoFailover(),
+		"chain_proxy_udp_blocked": e.chainUDPBlocked.Load(),
+		"ping_ms":                 pingMs,
 		"up_bps":           upBps,
 		"down_bps":         downBps,
 		"total_up":         totalUp,
@@ -2866,6 +3154,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 	}
 	if fullCompat || tab == "routes" {
 		out["recent_routes"] = e.RecentRoutes()
+		out["live_streams"] = e.ActiveStreams()
 	}
 	if fullCompat || tab == "settings" || tab == "routes" {
 		out["custom_rules"] = e.CustomRules()

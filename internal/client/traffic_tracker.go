@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ghostframe/internal/gft"
@@ -155,27 +156,52 @@ func (t *targetTrafficTracker) TopUpload(limit int) []TargetTrafficStat {
 	return out
 }
 
-// trackedDataStream wraps gft.DataStream to record per-target upload and download byte counts.
+// trackedDataStream wraps gft.DataStream to record per-target upload and download byte counts
+// and track live active connections in Engine.
 type trackedDataStream struct {
 	gft.DataStream
-	eng    *Engine
-	target string
+	eng       *Engine
+	id        uint64
+	source    string
+	target    string
+	action    string
+	startedAt time.Time
+	upBytes   atomic.Uint64
+	downBytes atomic.Uint64
+	closeOnce sync.Once
 }
 
 func (s *trackedDataStream) Read(p []byte) (int, error) {
 	n, err := s.DataStream.Read(p)
-	if n > 0 && s.eng != nil {
-		s.eng.RecordTargetTraffic(s.target, 0, uint64(n))
+	if n > 0 {
+		s.downBytes.Add(uint64(n))
+		if s.eng != nil {
+			s.eng.RecordTargetTraffic(s.target, 0, uint64(n))
+		}
 	}
 	return n, err
 }
 
 func (s *trackedDataStream) Write(p []byte) (int, error) {
 	n, err := s.DataStream.Write(p)
-	if n > 0 && s.eng != nil {
-		s.eng.RecordTargetTraffic(s.target, uint64(n), 0)
+	if n > 0 {
+		s.upBytes.Add(uint64(n))
+		if s.eng != nil {
+			s.eng.RecordTargetTraffic(s.target, uint64(n), 0)
+		}
 	}
 	return n, err
+}
+
+func (s *trackedDataStream) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		if s.eng != nil && s.id != 0 {
+			s.eng.unregisterTrackedStream(s.id)
+		}
+		err = s.DataStream.Close()
+	})
+	return err
 }
 
 var _ io.ReadWriteCloser = (*trackedDataStream)(nil)

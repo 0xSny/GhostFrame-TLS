@@ -284,6 +284,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleSetPortBindings)
 	case "/api/settings/close-behavior":
 		s.requirePost(w, r, s.handleSetCloseBehavior)
+	case "/api/settings/failover":
+		s.requirePost(w, r, s.handleSetAutoFailover)
 	case "/api/rules/append":
 		s.requirePost(w, r, s.handleAppendRule)
 	case "/api/rules/set":
@@ -752,6 +754,7 @@ func (s *uiServer) handleSetChainProxy(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 		Remark   string `json:"remark"`
+		BlockUDP *bool  `json:"block_udp"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
@@ -765,6 +768,7 @@ func (s *uiServer) handleSetChainProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		parsed.Enabled = req.Enabled
+		parsed.BlockUDP = req.BlockUDP
 		cfg = parsed
 	} else {
 		cfg = client.ChainProxyConfig{
@@ -775,6 +779,7 @@ func (s *uiServer) handleSetChainProxy(w http.ResponseWriter, r *http.Request) {
 			Username: req.Username,
 			Password: req.Password,
 			Remark:   req.Remark,
+			BlockUDP: req.BlockUDP,
 		}
 	}
 	if err := s.eng.SetChainProxy(cfg); err != nil {
@@ -869,6 +874,29 @@ func (s *uiServer) handleSetCloseBehavior(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"close_to_tray": req.CloseToTray,
+	})
+}
+
+func (s *uiServer) handleSetAutoFailover(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enable bool `json:"enable"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.SetAutoFailover(req.Enable); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.Enable {
+		s.setToastSuccess("已开启节点自动故障转移")
+	} else {
+		s.setToastSuccess("已关闭节点自动故障转移")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"auto_failover": req.Enable,
 	})
 }
 

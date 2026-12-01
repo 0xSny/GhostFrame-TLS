@@ -294,6 +294,29 @@ apply_hop_firewall() {
       ok "Preserved co-hosted UDP ports (${exempt_ports[*]}) with iptables RETURN exemption"
     fi
     iptables -t nat -A KSL_HOP -p udp --dport "${lo}:${hi}" -j REDIRECT --to-ports "${dst}"
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -t nat -D PREROUTING -j GFT_HOP >/dev/null 2>&1 || true
+      ip6tables -t nat -D PREROUTING -p udp -j GFT_HOP >/dev/null 2>&1 || true
+      ip6tables -t nat -D PREROUTING -j KSL_HOP >/dev/null 2>&1 || true
+      ip6tables -t nat -N KSL_HOP >/dev/null 2>&1 || true
+      ip6tables -t nat -F KSL_HOP >/dev/null 2>&1 || true
+      ip6tables -t nat -C PREROUTING -p udp -j KSL_HOP >/dev/null 2>&1 || ip6tables -t nat -A PREROUTING -p udp -j KSL_HOP >/dev/null 2>&1 || true
+      if (( ${#exempt_ports[@]} > 0 )); then
+        local i6=0 chunk6=""
+        for p in "${exempt_ports[@]}"; do
+          chunk6="${chunk6:+${chunk6},}${p}"
+          i6=$((i6 + 1))
+          if (( i6 % 15 == 0 )); then
+            ip6tables -t nat -A KSL_HOP -p udp -m multiport --dports "${chunk6}" -j RETURN >/dev/null 2>&1 || true
+            chunk6=""
+          fi
+        done
+        if [[ -n "$chunk6" ]]; then
+          ip6tables -t nat -A KSL_HOP -p udp -m multiport --dports "${chunk6}" -j RETURN >/dev/null 2>&1 || true
+        fi
+      fi
+      ip6tables -t nat -A KSL_HOP -p udp --dport "${lo}:${hi}" -j REDIRECT --to-ports "${dst}" >/dev/null 2>&1 || true
+    fi
     if command -v netfilter-persistent >/dev/null 2>&1; then
       netfilter-persistent save >/dev/null 2>&1 || true
     fi
@@ -412,6 +435,12 @@ if [[ -z "$RANGE" ]]; then
     iptables -t nat -F KSL_HOP >/dev/null 2>&1 || true
     iptables -t nat -X KSL_HOP >/dev/null 2>&1 || true
   fi
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -t nat -D PREROUTING -j KSL_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -D PREROUTING -p udp -j KSL_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -F KSL_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -X KSL_HOP >/dev/null 2>&1 || true
+  fi
   exit 0
 fi
 LO="${RANGE%-*}"; HI="${RANGE#*-}"
@@ -452,6 +481,25 @@ elif command -v iptables >/dev/null 2>&1; then
     [[ -n "$chunk" ]] && iptables -t nat -A KSL_HOP -p udp -m multiport --dports "${chunk}" -j RETURN
   fi
   iptables -t nat -A KSL_HOP -p udp --dport "${LO}:${HI}" -j REDIRECT --to-ports "${DST}"
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -t nat -D PREROUTING -j GFT_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -D PREROUTING -p udp -j GFT_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -D PREROUTING -j KSL_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -N KSL_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -F KSL_HOP >/dev/null 2>&1 || true
+    ip6tables -t nat -C PREROUTING -p udp -j KSL_HOP >/dev/null 2>&1 || ip6tables -t nat -A PREROUTING -p udp -j KSL_HOP >/dev/null 2>&1 || true
+    if (( ${#EXEMPT[@]} > 0 )); then
+      i6=0; chunk6=""
+      for p in "${EXEMPT[@]}"; do
+        chunk6="${chunk6:+${chunk6},}${p}"; i6=$((i6+1))
+        if (( i6 % 15 == 0 )); then
+          ip6tables -t nat -A KSL_HOP -p udp -m multiport --dports "${chunk6}" -j RETURN >/dev/null 2>&1 || true; chunk6=""
+        fi
+      done
+      [[ -n "$chunk6" ]] && ip6tables -t nat -A KSL_HOP -p udp -m multiport --dports "${chunk6}" -j RETURN >/dev/null 2>&1 || true
+    fi
+    ip6tables -t nat -A KSL_HOP -p udp --dport "${LO}:${HI}" -j REDIRECT --to-ports "${DST}" >/dev/null 2>&1 || true
+  fi
 fi
 EOF
   chmod 0755 /usr/local/bin/ksl-hop-sync
@@ -592,11 +640,19 @@ uninstall_all() {
       netfilter-persistent save >/dev/null 2>&1 || true
     fi
   fi
+  if command -v ip6tables >/dev/null 2>&1; then
+    for ch in KSL_HOP GFT_HOP; do
+      ip6tables -t nat -D PREROUTING -p udp -j "$ch" >/dev/null 2>&1 || true
+      ip6tables -t nat -D PREROUTING -j "$ch" >/dev/null 2>&1 || true
+      ip6tables -t nat -F "$ch" >/dev/null 2>&1 || true
+      ip6tables -t nat -X "$ch" >/dev/null 2>&1 || true
+    done
+  fi
 
   log "Removing binaries, scripts, sysctl tuning, configs and data directories..."
   rm -f /usr/local/bin/ksl /usr/local/bin/gft /usr/local/bin/ksl-hop-sync \
         /usr/local/bin/kestrel-core /usr/local/bin/gft-core \
-        /etc/sysctl.d/99-kestrel.conf /etc/sysctl.d/99-ghostframe.conf
+        /etc/sysctl.d/99-ksl-rtc.conf /etc/sysctl.d/99-kestrel.conf /etc/sysctl.d/99-ghostframe.conf
   rm -rf /opt/kestrel /etc/kestrel /var/lib/kestrel /opt/ghostframe /etc/gft /var/lib/gft
   sysctl --system >/dev/null 2>&1 || true
   if id -u gft >/dev/null 2>&1; then

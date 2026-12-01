@@ -24,6 +24,18 @@ type ChainProxyConfig struct {
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
 	Remark   string `json:"remark,omitempty"`
+	BlockUDP *bool  `json:"block_udp,omitempty"` // default true when enabled: blocks raw VPS UDP/QUIC to prevent dual-IP leaks
+}
+
+// ErrUDPBlockedByChainProxy is returned when non-chain UDP/QUIC is blocked to prevent dual-IP leaks.
+var ErrUDPBlockedByChainProxy = errors.New("udp blocked while residential chain proxy is active to prevent dual-ip leak")
+
+// ShouldBlockUDP reports whether non-chain UDP/QUIC traffic should be blocked (default true when enabled).
+func (c ChainProxyConfig) ShouldBlockUDP() bool {
+	if !c.Enabled || c.Host == "" || c.Port <= 0 {
+		return false
+	}
+	return c.BlockUDP == nil || *c.BlockUDP
 }
 
 // NormalizeAndValidate canonicalizes fields and validates required host/port/protocol when enabled.

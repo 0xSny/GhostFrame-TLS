@@ -101,9 +101,11 @@ type ApexStats struct {
 	RekeyCount    uint64  `json:"rekey_count"`
 	LossRate      float64 `json:"loss_rate"`
 	PacingMbps    float64 `json:"pacing_mbps"`
-	ActiveConns   int     `json:"active_conns"`
-	ActiveStreams int     `json:"active_streams"`
-	TotalUp       uint64  `json:"total_up"`
+	ActiveConns      int     `json:"active_conns"`
+	ActiveStreams    int     `json:"active_streams"`
+	QoSDegraded      bool    `json:"qos_degraded,omitempty"`
+	QoSFallbackCount uint64  `json:"qos_fallback_count,omitempty"`
+	TotalUp          uint64  `json:"total_up"`
 	TotalDown     uint64  `json:"total_down"`
 	LastErr       string  `json:"last_err"`
 }
@@ -162,6 +164,14 @@ type ApexScheduler struct {
 	retiredHops  uint64
 	retiredRekey uint64
 	lastErr      string
+
+	rtcQoSDegradedUntil  time.Time
+	rtcQoSHighLossTicks  int
+	rtcQoSCooldown       time.Duration
+	rtcQoSLossThreshold  float64
+	rtcQoSConsecutiveReq int
+	rtcQoSWasDegraded    bool
+	rtcQoSFallbackCount  atomic.Uint64
 
 	rtcRR       atomic.Uint64
 	nextAssocID atomic.Uint32
@@ -232,6 +242,9 @@ func NewApexScheduler(l *Link, ps *ParamStore, tcpPoolSize int, logf func(string
 		rtcElastic:       true,
 		rtcMinSlots:      1,
 		rtcIdleShrinkDur: defaultIdleShrinkDur,
+		rtcQoSCooldown:   90 * time.Second,
+		rtcQoSLossThreshold: 0.15,
+		rtcQoSConsecutiveReq: 3,
 		udpAssocs:        make(map[uint16]*SchedulerUDPAssoc),
 		tcpWakeCh:        make(chan struct{}, 1),
 		wakeHopCh:        make(chan struct{}, 1),
@@ -715,6 +728,9 @@ func (a *ApexScheduler) OnSystemWake() {
 		return
 	}
 	a.mu.Lock()
+	a.rtcQoSDegradedUntil = time.Time{}
+	a.rtcQoSHighLossTicks = 0
+	a.rtcQoSWasDegraded = false
 	slots := make([]*rtcSlot, len(a.rtcSlots))
 	copy(slots, a.rtcSlots)
 	a.mu.Unlock()
@@ -932,6 +948,7 @@ func (a *ApexScheduler) reapAndTopUpSlots(backoff *time.Duration) {
 	if allRTCDown {
 		a.wakeTCPTrack()
 	}
+	a.evaluateRTCQoS(now)
 
 	// Execute Make-Before-Break 0ms socket port-hop migration quietly (updates header badge, no log spam).
 	for _, sl := range dueHop {
@@ -1100,9 +1117,96 @@ func (a *ApexScheduler) handleEmergencyProbeAndHop(probeTimeout time.Duration, f
 	return closedAny.Load()
 }
 
+func (a *ApexScheduler) evaluateRTCQoS(now time.Time) {
+	if a.link != nil && a.link.EffectiveTransport() == "tcp" {
+		return
+	}
+	var wakeTCP bool
+	var recoverLog, degradeLog string
+
+	a.mu.Lock()
+	if !a.rtcQoSDegradedUntil.IsZero() && now.Before(a.rtcQoSDegradedUntil) {
+		a.mu.Unlock()
+		return
+	}
+	if a.rtcQoSWasDegraded {
+		a.rtcQoSWasDegraded = false
+		a.rtcQoSDegradedUntil = time.Time{}
+		a.rtcQoSHighLossTicks = 0
+		recoverLog = "[QoS] UDP QoS 冷却期结束，重新恢复 Kestrel-RTC 主通道"
+	}
+
+	lossThresh := a.rtcQoSLossThreshold
+	if lossThresh <= 0 {
+		lossThresh = 0.15
+	}
+	needTicks := a.rtcQoSConsecutiveReq
+	if needTicks <= 0 {
+		needTicks = 3
+	}
+	cooldown := a.rtcQoSCooldown
+	if cooldown <= 0 {
+		cooldown = 90 * time.Second
+	}
+
+	aliveSlots := 0
+	impairedSlots := 0
+	var worstLoss float64
+	for _, sl := range a.rtcSlots {
+		if sl == nil || sl.sess == nil {
+			continue
+		}
+		select {
+		case <-sl.sess.Done():
+			continue
+		default:
+		}
+		aliveSlots++
+		st := sl.sess.Stats()
+		hasTraffic := st.UpBytes+st.DownBytes > 16*1024 || st.ActiveStream > 0
+		highLoss := hasTraffic && st.LossRate >= lossThresh
+		stalled := sl.pingFails >= 2 || sl.streamFails.Load() >= 2
+		if highLoss || stalled {
+			impairedSlots++
+			if st.LossRate > worstLoss {
+				worstLoss = st.LossRate
+			}
+		}
+	}
+
+	if aliveSlots > 0 && impairedSlots == aliveSlots {
+		a.rtcQoSHighLossTicks++
+		if a.rtcQoSHighLossTicks >= needTicks {
+			a.rtcQoSDegradedUntil = now.Add(cooldown)
+			a.rtcQoSWasDegraded = true
+			a.rtcQoSHighLossTicks = 0
+			a.rtcQoSFallbackCount.Add(1)
+			wakeTCP = true
+			degradeLog = fmt.Sprintf("[QoS] 检测到跨网 UDP 持续高丢包/QoS 限速 (loss=%.1f%%)，自动平滑降级至 TCP-uTLS（%ds 后自动恢复探测）", worstLoss*100, int(cooldown.Seconds()))
+		}
+	} else {
+		a.rtcQoSHighLossTicks = 0
+	}
+	a.mu.Unlock()
+
+	if recoverLog != "" && a.onLog != nil {
+		a.onLog("%s", recoverLog)
+	}
+	if degradeLog != "" && a.onLog != nil {
+		a.onLog("%s", degradeLog)
+	}
+	if wakeTCP {
+		a.wakeTCPTrack()
+	}
+}
+
 func (a *ApexScheduler) activeSlotForSend(exclude *gftrtc.RTCSession) *rtcSlot {
 	now := time.Now()
 	a.mu.Lock()
+	if !a.rtcQoSDegradedUntil.IsZero() && now.Before(a.rtcQoSDegradedUntil) {
+		a.mu.Unlock()
+		return nil
+	}
 	var best *rtcSlot
 	bestStreams := int(^uint(0) >> 1)
 	n := len(a.rtcSlots)
@@ -1615,6 +1719,7 @@ func (a *ApexScheduler) Stats() ApexStats {
 		}
 	}
 	lErr := a.lastErr
+	qosDegraded := !a.rtcQoSDegradedUntil.IsZero() && time.Now().Before(a.rtcQoSDegradedUntil)
 	a.mu.Unlock()
 
 	_, _, hasHop := a.link.ParseHopRange()
@@ -1654,29 +1759,35 @@ func (a *ApexScheduler) Stats() ApexStats {
 				bestRTT = rRTT
 			}
 		} else if ps.ActiveConns > 0 {
-			mode = "TCP-Fallback"
+			if qosDegraded {
+				mode = "TCP-QoS-Fallback"
+			} else {
+				mode = "TCP-Fallback"
+			}
 		}
 	}
 
 	return ApexStats{
-		Mode:          mode,
-		RTCConnected:  rAlive,
-		RTCPort:       rPort,
-		RTCPorts:      rtcPorts,
-		RTCRTTMs:      rRTT,
-		SRTTMs:        srttMs,
-		MinRTTMs:      minRTTMs,
-		TCPRTTMs:      tRTT,
-		RTTMs:         bestRTT,
-		FECRecovered:  rFEC,
-		HopCount:      rHops,
-		HopState:      hopState,
-		RekeyCount:    rRekey,
-		LossRate:      maxLoss,
-		PacingMbps:    sumPacing,
-		ActiveConns:   conns,
-		ActiveStreams: ps.ActiveStreams + rStreams,
-		TotalUp:       ps.TotalUp + rUp,
+		Mode:             mode,
+		RTCConnected:     rAlive,
+		RTCPort:          rPort,
+		RTCPorts:         rtcPorts,
+		RTCRTTMs:         rRTT,
+		SRTTMs:           srttMs,
+		MinRTTMs:         minRTTMs,
+		TCPRTTMs:         tRTT,
+		RTTMs:            bestRTT,
+		FECRecovered:     rFEC,
+		HopCount:         rHops,
+		HopState:         hopState,
+		RekeyCount:       rRekey,
+		LossRate:         maxLoss,
+		PacingMbps:       sumPacing,
+		ActiveConns:      conns,
+		ActiveStreams:    ps.ActiveStreams + rStreams,
+		QoSDegraded:      qosDegraded,
+		QoSFallbackCount: a.rtcQoSFallbackCount.Load(),
+		TotalUp:          ps.TotalUp + rUp,
 		TotalDown:     ps.TotalDown + rDown,
 		LastErr:       lErr,
 	}

@@ -319,6 +319,8 @@ type RTCSession struct {
 	winMu           sync.Mutex
 	winCond         *sync.Cond
 	flowAcctV2      atomic.Bool
+	cleanKeyPhase   atomic.Bool
+	dtlsMimic       atomic.Bool
 	peerSessMax     atomic.Int64
 	hasPeerSessWin  atomic.Bool
 	txQueuedBytes   atomic.Int64
@@ -433,6 +435,12 @@ func newRTCSession(isClient bool, ssrc uint32, clientID [8]byte, host string, re
 func (s *RTCSession) applyPeerHandshakeFlags(peerFlags uint16) {
 	if peerFlags&FlagFlowAcctV2 != 0 {
 		s.flowAcctV2.Store(true)
+	}
+	if peerFlags&FlagCleanKeyPhase != 0 {
+		s.cleanKeyPhase.Store(true)
+	}
+	if peerFlags&FlagDTLSMimic != 0 {
+		s.dtlsMimic.Store(true)
 	}
 	if peerFlags&FlagLowMemSession != 0 {
 		s.peerSessMax.Store(LowMemSessionMaxWindow)
@@ -881,6 +889,43 @@ func (s *RTCSession) getRXState(phase uint8, now time.Time) *dirKeyState {
 	return st
 }
 
+func (s *RTCSession) getRXCandidates(wirePhase uint8, now time.Time) [2]*dirKeyState {
+	if !s.cleanKeyPhase.Load() {
+		return [2]*dirKeyState{s.getRXState(wirePhase, now), nil}
+	}
+	s.keyMu.RLock()
+	s0 := s.rxSlots[0]
+	s1 := s.rxSlots[1]
+	curPhase := s.txState.phase
+	s.keyMu.RUnlock()
+
+	valid := func(st *dirKeyState) bool {
+		return st != nil && (st.graceUntil.IsZero() || !now.After(st.graceUntil))
+	}
+	// Prefer the active (non-grace) or current phase slot first so steady-state packets take 1 AEAD op.
+	var first, second *dirKeyState
+	if curPhase&1 == 0 {
+		first, second = s0, s1
+	} else {
+		first, second = s1, s0
+	}
+	if valid(second) && (!valid(first) || (!second.graceUntil.IsZero() && first.graceUntil.IsZero())) {
+		// keep active (zero graceUntil) first
+	} else if valid(first) && !first.graceUntil.IsZero() && valid(second) && second.graceUntil.IsZero() {
+		first, second = second, first
+	}
+	var out [2]*dirKeyState
+	idx := 0
+	if valid(first) {
+		out[idx] = first
+		idx++
+	}
+	if valid(second) && second != first {
+		out[idx] = second
+	}
+	return out
+}
+
 func (s *RTCSession) TriggerRekey() error {
 	select {
 	case <-s.done:
@@ -921,7 +966,11 @@ func (s *RTCSession) sealAndWriteTo(pc net.PacketConn, raddr net.Addr, plain []b
 	seq := uint16(s.rtpSeq.Add(1))
 	ts := s.currentTS90k()
 	tx := s.currentTXState()
-	sealed, serr := SealRTPPhase(*bp, tx.aead, tx.iv, tx.mask, tx.phase, s.ssrc, seq, ts, pt, marker, pktNum, plain)
+	wirePhase := tx.phase
+	if s.cleanKeyPhase.Load() {
+		wirePhase = 0
+	}
+	sealed, serr := SealRTPPhase(*bp, tx.aead, tx.iv, tx.mask, wirePhase, s.ssrc, seq, ts, pt, marker, pktNum, plain)
 	if serr != nil {
 		return 0, 0, serr
 	}
@@ -948,8 +997,12 @@ func (s *RTCSession) sendRTCPMimicPacket() {
 	bp := GetPktBuf()
 	defer PutPktBuf(bp)
 	tx := s.currentTXState()
+	wirePhase := tx.phase
+	if s.cleanKeyPhase.Load() {
+		wirePhase = 0
+	}
 	seq := s.rtcpSeq.Add(1)
-	pkt, err := SealRTCPMimic(*bp, tx.aead, tx.iv, tx.mask, tx.phase, s.ssrc, seq, nil)
+	pkt, err := SealRTCPMimic(*bp, tx.aead, tx.iv, tx.mask, wirePhase, s.ssrc, seq, nil)
 	if err != nil {
 		return
 	}
@@ -1502,19 +1555,28 @@ func (s *RTCSession) inboundWorker() {
 
 func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 	wire := (*pkt.buf)[:pkt.n]
-	phase := ExtractKeyPhase(wire)
+	wirePhase := ExtractKeyPhase(wire)
+	cands := s.getRXCandidates(wirePhase, pkt.at)
 
 	if IsRTCPMimic(wire) {
-		rx := s.getRXState(phase, pkt.at)
-		if rx == nil {
-			return
+		var matchedPhase uint8
+		ok := false
+		for _, rx := range cands {
+			if rx == nil {
+				continue
+			}
+			if _, err := OpenRTCPMimic(dst, wire, rx.aead, rx.iv, rx.mask); err == nil {
+				matchedPhase = rx.phase
+				ok = true
+				break
+			}
 		}
-		if _, err := OpenRTCPMimic(dst, wire, rx.aead, rx.iv, rx.mask); err != nil {
+		if !ok {
 			return
 		}
 		s.lastRecvNs.Store(pkt.at.UnixNano())
 		s.unackedTxSinceNs.Store(0)
-		s.maybePromotePeerPhase(phase, pkt.at)
+		s.maybePromotePeerPhase(matchedPhase, pkt.at)
 		if s.isClient && pkt.pc != nil {
 			s.notifyProbeHit(pkt.pc)
 		}
@@ -1537,21 +1599,35 @@ func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 	if !ok {
 		return
 	}
-	rx := s.getRXState(phase, pkt.at)
-	if rx == nil {
-		return
+	var (
+		pktNum       uint64
+		pt           []byte
+		matchedPhase uint8
+		decrypted    bool
+	)
+	for _, rx := range cands {
+		if rx == nil {
+			continue
+		}
+		pn := maskedPN ^ rx.mask
+		if !s.replay.Allow(pn) {
+			continue
+		}
+		pNum, outPT, _, _, _, err := OpenRTPPhase(dst, wire, rx.aead, rx.iv, rx.mask)
+		if err == nil && len(outPT) >= FECHeaderLen {
+			pktNum = pNum
+			pt = outPT
+			matchedPhase = rx.phase
+			decrypted = true
+			break
+		}
 	}
-	pn := maskedPN ^ rx.mask
-	if !s.replay.Allow(pn) {
-		return
-	}
-	pktNum, pt, _, _, _, err := OpenRTPPhase(dst, wire, rx.aead, rx.iv, rx.mask)
-	if err != nil || len(pt) < FECHeaderLen {
+	if !decrypted {
 		return
 	}
 
 	s.lastRecvNs.Store(pkt.at.UnixNano())
-	s.maybePromotePeerPhase(phase, pkt.at)
+	s.maybePromotePeerPhase(matchedPhase, pkt.at)
 	if s.isClient && pkt.pc != nil {
 		s.notifyProbeHit(pkt.pc)
 	}
@@ -2570,6 +2646,10 @@ func (s *RTCSession) HopWithProbePC(newPC net.PacketConn, ownPC bool, newRemoteA
 
 	go s.clientReadLoop(newPC, ownPC)
 
+	// Preface every new UDP 5-tuple with a standard STUN Binding Indication (0x0011)
+	// before sending SRTP so stateful middleboxes never see bare SRTP as packet #1.
+	_, _ = newPC.WriteTo(BuildSTUNIndication(), newRemoteAddr)
+
 	sendProbePing := func() error {
 		pingFrame := encodeFramePingPong(FramePing, time.Now().UnixNano())
 		var plain [FECHeaderLen + 9]byte
@@ -2853,9 +2933,11 @@ func DialWithPacketConn(ctx context.Context, pc net.PacketConn, ownPC bool, radd
 	defer func() { _ = pc.SetReadDeadline(time.Time{}) }()
 
 	for attempt, wait := range retryWaits {
-		// Attempts 0, 1, 4 use Stealth STUN (100% RFC 5389/8489 standard attributes, zero 0xC057);
-		// attempt 2 falls back to legacy v4.0-v4.2.1 0xC057+FastMAC for un-upgraded v4.x servers;
-		// attempt 3 falls back to v3.4 tickets for un-upgraded v3.4 servers.
+		// Attempts 0, 4+ use Stealth STUN v2 (NONCE ticket + 20B MESSAGE-INTEGRITY + browser USERNAME);
+		// attempt 1 falls back to Stealth STUN v1 (USERNAME ticket + 16B 0x001C) for un-upgraded v4.2.2-v4.2.11 servers;
+		// attempt 2 falls back to legacy v4.0-v4.2.1 0xC057+FastMAC;
+		// attempt 3 falls back to v3.4 tickets.
+		useStealthV1 := attempt == 1
 		useLegacyV4 := attempt == 2
 		useLegacyV3 := attempt == 3
 		var (
@@ -2868,6 +2950,8 @@ func DialWithPacketConn(ctx context.Context, pc net.PacketConn, ownPC bool, radd
 			reqPkt, cliPriv, txID, err = BuildClientBindingReqLegacyV3(opts.PSK, opts.ClientID, rxMbps, 0, time.Now())
 		} else if useLegacyV4 {
 			reqPkt, cliPriv, txID, err = BuildClientBindingReqLegacyV4(opts.PSK, opts.ClientID, rxMbps, 0, time.Now())
+		} else if useStealthV1 {
+			reqPkt, cliPriv, txID, err = BuildClientBindingReqStealthV1(opts.PSK, opts.ClientID, rxMbps, 0, time.Now())
 		} else {
 			reqPkt, cliPriv, txID, err = BuildClientBindingReq(opts.PSK, opts.ClientID, rxMbps, 0, time.Now())
 		}
@@ -2901,6 +2985,39 @@ func DialWithPacketConn(ctx context.Context, pc net.PacketConn, ownPC bool, radd
 			if hsRTT <= 0 {
 				hsRTT = time.Millisecond
 			}
+			if resp.Flags&FlagDTLSMimic != 0 {
+				dtlsClientHello := BuildDTLSClientHelloMimic(txID, keys.ChainKey, time.Now())
+				dtlsWaits := [2]time.Duration{300 * time.Millisecond, 450 * time.Millisecond}
+				dtlsDone := false
+				for _, dw := range dtlsWaits {
+					if dialCtx.Err() != nil {
+						break
+					}
+					if _, werr := pc.WriteTo(dtlsClientHello, raddr); werr != nil {
+						break
+					}
+					ddl := time.Now().Add(dw)
+					if ctxDL, has := dialCtx.Deadline(); has && ctxDL.Before(ddl) {
+						ddl = ctxDL
+					}
+					for {
+						_ = pc.SetReadDeadline(ddl)
+						dn, _, derr := pc.ReadFrom(buf)
+						if derr != nil {
+							break
+						}
+						if VerifyDTLSServerHelloMimic(buf[:dn], txID, keys.ChainKey) {
+							_, _ = pc.WriteTo(BuildDTLSChangeCipherSpecMimic(), raddr)
+							dtlsDone = true
+							break
+						}
+					}
+					if dtlsDone {
+						break
+					}
+				}
+				_ = pc.SetReadDeadline(time.Time{})
+			}
 			pj := opts.ParamsJSON
 			if len(resp.ParamsJSON) > 0 {
 				pj = resp.ParamsJSON
@@ -2931,6 +3048,12 @@ type ssrcShard struct {
 	m  map[uint32]*RTCSession
 }
 
+type dtlsPendingEntry struct {
+	txID     [12]byte
+	chainKey [32]byte
+	expires  time.Time
+}
+
 // RTCListener multiplexes thousands of concurrent WebRTC-mimic sessions over one UDP socket
 // with O(1) 256-shard SSRC lookup, silent invalid-packet dropping, and 0ms port migration.
 type RTCListener struct {
@@ -2946,6 +3069,10 @@ type RTCListener struct {
 	closeOnce  sync.Once
 	dropped    atomic.Uint64
 	nextSSRC   atomic.Uint32
+
+	dtlsMu      sync.Mutex
+	dtlsPending map[string]dtlsPendingEntry
+	dtlsLastGC  time.Time
 }
 
 // SetParamsJSON atomically updates the params JSON sent in future STUN Binding Responses.
@@ -3074,6 +3201,52 @@ func (l *RTCListener) lookupSSRC(ssrc uint32) *RTCSession {
 	return sess
 }
 
+func (l *RTCListener) registerDTLSPending(addrStr string, txID [12]byte, chainKey [32]byte, now time.Time) {
+	l.dtlsMu.Lock()
+	defer l.dtlsMu.Unlock()
+	if l.dtlsPending == nil {
+		l.dtlsPending = make(map[string]dtlsPendingEntry, 64)
+	}
+	if now.Sub(l.dtlsLastGC) >= 10*time.Second || len(l.dtlsPending) > 4096 {
+		l.dtlsLastGC = now
+		for k, v := range l.dtlsPending {
+			if now.After(v.expires) {
+				delete(l.dtlsPending, k)
+			}
+		}
+	}
+	l.dtlsPending[addrStr] = dtlsPendingEntry{
+		txID:     txID,
+		chainKey: chainKey,
+		expires:  now.Add(8 * time.Second),
+	}
+}
+
+func (l *RTCListener) lookupDTLSPending(addrStr string, now time.Time) (dtlsPendingEntry, bool) {
+	l.dtlsMu.Lock()
+	defer l.dtlsMu.Unlock()
+	if l.dtlsPending == nil {
+		return dtlsPendingEntry{}, false
+	}
+	ent, ok := l.dtlsPending[addrStr]
+	if !ok {
+		return dtlsPendingEntry{}, false
+	}
+	if now.After(ent.expires) {
+		delete(l.dtlsPending, addrStr)
+		return dtlsPendingEntry{}, false
+	}
+	return ent, true
+}
+
+func (l *RTCListener) deleteDTLSPending(addrStr string) {
+	l.dtlsMu.Lock()
+	if l.dtlsPending != nil {
+		delete(l.dtlsPending, addrStr)
+	}
+	l.dtlsMu.Unlock()
+}
+
 // Dropped returns the count of silently dropped invalid/probe/replayed packets.
 func (l *RTCListener) Dropped() uint64 { return l.dropped.Load() }
 
@@ -3173,6 +3346,24 @@ func (l *RTCListener) readLoop() {
 			}
 		}
 
+		// Handle RFC 6347 DTLS 1.2 Handshake / ChangeCipherSpec mimicry (0x16 / 0x14).
+		if IsDTLSRecord(raw) {
+			now := time.Now()
+			if ent, ok := l.lookupDTLSPending(addr.String(), now); ok {
+				if raw[0] == 0x16 && VerifyDTLSClientHelloMimic(raw, ent.txID, ent.chainKey) {
+					PutPktBuf(bp)
+					sh := BuildDTLSServerHelloMimic(ent.txID, ent.chainKey, now)
+					_, _ = l.pc.WriteTo(sh, addr)
+					continue
+				}
+				if raw[0] == 0x14 {
+					l.deleteDTLSPending(addr.String())
+					PutPktBuf(bp)
+					continue
+				}
+			}
+		}
+
 		PutPktBuf(bp)
 		l.dropped.Add(1)
 	}
@@ -3209,6 +3400,9 @@ func (l *RTCListener) handleSTUNHandshake(pkt []byte, addr net.Addr) {
 
 	// Register SSRC BEFORE sending STUN Binding Response so fast client 0-RTT RTP packets never miss!
 	l.registerSSRC(ssrc, sess)
+	if req.ClientFlags&FlagDTLSMimic != 0 {
+		l.registerDTLSPending(addr.String(), req.TxID, keys.ChainKey, time.Now())
+	}
 	sess.startLoops()
 
 	if _, werr := l.pc.WriteTo(respPkt, addr); werr != nil {
