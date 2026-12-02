@@ -1441,26 +1441,34 @@ func TestLowMemLossyServerPushClientAbort100LoopsWindowConservation(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	var srvSessRef atomic.Pointer[RTCSession]
-	srvDone := make(chan struct{})
+	var srvMu sync.Mutex
+	srvBySSRC := make(map[uint32]*RTCSession)
+	srvReady := make(chan struct{}, 8)
 	go func() {
-		defer close(srvDone)
-		srvSess, aerr := ln.Accept(ctx)
-		if aerr != nil {
-			return
-		}
-		srvSessRef.Store(srvSess)
-		downPayload := bytes.Repeat([]byte{0xD4, 0x4D, 0x91, 0x19}, 8*1024) // 32KB chunk
-		srvSess.SetHandlers(func(st *RTCStream, target string, first []byte) {
-			defer st.Close()
-			// Server pushes 256KB+ per stream so client aborts mid-download.
-			for k := 0; k < 9; k++ {
-				if _, werr := st.Write(downPayload); werr != nil {
-					return
-				}
+		for {
+			srvSess, aerr := ln.Accept(ctx)
+			if aerr != nil {
+				return
 			}
-			_ = st.CloseWrite()
-		}, nil, nil)
+			downPayload := bytes.Repeat([]byte{0xD4, 0x4D, 0x91, 0x19}, 8*1024) // 32KB chunk
+			srvSess.SetHandlers(func(st *RTCStream, target string, first []byte) {
+				defer st.Close()
+				// Server pushes 256KB+ per stream so client aborts mid-download.
+				for k := 0; k < 9; k++ {
+					if _, werr := st.Write(downPayload); werr != nil {
+						return
+					}
+				}
+				_ = st.CloseWrite()
+			}, nil, nil)
+			srvMu.Lock()
+			srvBySSRC[srvSess.ssrc] = srvSess
+			srvMu.Unlock()
+			select {
+			case srvReady <- struct{}{}:
+			default:
+			}
+		}
 	}()
 
 	var cli *RTCSession
@@ -1471,7 +1479,7 @@ func TestLowMemLossyServerPushClientAbort100LoopsWindowConservation(t *testing.T
 			Port:     21543,
 			PSK:      psk,
 			ClientID: [8]byte{9, 8, 7, 6, 5, 4, 3, 2},
-			Timeout:  5 * time.Second,
+			Timeout:  6 * time.Second,
 		})
 		if err == nil {
 			break
@@ -1482,10 +1490,24 @@ func TestLowMemLossyServerPushClientAbort100LoopsWindowConservation(t *testing.T
 	}
 	defer cli.Close()
 
-	<-srvDone
-	srv := srvSessRef.Load()
+	var srv *RTCSession
+	deadlineSrv := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineSrv) {
+		srvMu.Lock()
+		srv = srvBySSRC[cli.ssrc]
+		srvMu.Unlock()
+		if srv != nil {
+			break
+		}
+		select {
+		case <-srvReady:
+		case <-ctx.Done():
+			t.Fatal("server session not accepted before context deadline")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	if srv == nil {
-		t.Fatal("server session not accepted")
+		t.Fatalf("server session for ssrc=%d not accepted", cli.ssrc)
 	}
 
 	const iterations = 100

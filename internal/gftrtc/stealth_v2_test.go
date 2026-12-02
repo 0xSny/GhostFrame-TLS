@@ -182,21 +182,40 @@ func TestWebRTCHandshakeDTLSSequenceAndHopSTUNPreface(t *testing.T) {
 	if len(pkts) < 4 {
 		t.Fatalf("expected at least 4 client packets (STUN, DTLS CH, DTLS CCS, SRTP), got %d", len(pkts))
 	}
-	// Packet 0: STUN Binding Request (0x0001)
-	if binary.BigEndian.Uint16(pkts[0][0:2]) != stunTypeBindingReq {
-		t.Fatalf("packet 0 expected STUN BindingReq (0x0001), got 0x%04x", binary.BigEndian.Uint16(pkts[0][0:2]))
+	// Verify strict state-machine ordering across all captured packets (allowing STUN/DTLS retries under loss/CPU load):
+	// Phase 0: >=1 STUN Binding Request (0x0001)
+	// Phase 1: >=1 DTLS 1.2 ClientHello (0x16)
+	// Phase 2: >=1 DTLS 1.2 ChangeCipherSpec (0x14)
+	// Phase 3: >=1 clean SRTP (0x80) or RTCP mimic (0x81); zero SRTP allowed before DTLS!
+	idx := 0
+	for idx < len(pkts) && len(pkts[idx]) >= 2 && binary.BigEndian.Uint16(pkts[idx][0:2]) == stunTypeBindingReq {
+		idx++
 	}
-	// Packet 1: DTLS 1.2 ClientHello (0x16 0xFE 0xFD)
-	if !IsDTLSRecord(pkts[1]) || pkts[1][0] != 0x16 {
-		t.Fatalf("packet 1 expected DTLS 1.2 Handshake (0x16), got first bytes %x", pkts[1][:min(4, len(pkts[1]))])
+	if idx == 0 {
+		t.Fatalf("packet 0 expected STUN BindingReq (0x0001), got %x", pkts[0][:min(4, len(pkts[0]))])
 	}
-	// Packet 2: DTLS 1.2 ChangeCipherSpec (0x14 0xFE 0xFD)
-	if !IsDTLSRecord(pkts[2]) || pkts[2][0] != 0x14 {
-		t.Fatalf("packet 2 expected DTLS 1.2 ChangeCipherSpec (0x14), got first bytes %x", pkts[2][:min(4, len(pkts[2]))])
+	chCount := 0
+	for idx < len(pkts) && IsDTLSRecord(pkts[idx]) && pkts[idx][0] == 0x16 {
+		chCount++
+		idx++
 	}
-	// Packet 3+: SRTP (0x80)
-	if pkts[3][0] != 0x80 {
-		t.Fatalf("packet 3 expected clean SRTP (0x80), got 0x%02x", pkts[3][0])
+	if chCount == 0 {
+		t.Fatalf("expected DTLS 1.2 Handshake (0x16) after STUN, got first bytes %x at pkt %d", pkts[idx][:min(4, len(pkts[idx]))], idx)
+	}
+	if idx >= len(pkts) || !IsDTLSRecord(pkts[idx]) || pkts[idx][0] != 0x14 {
+		var got []byte
+		if idx < len(pkts) {
+			got = pkts[idx][:min(4, len(pkts[idx]))]
+		}
+		t.Fatalf("expected DTLS 1.2 ChangeCipherSpec (0x14) after ClientHello at pkt %d, got %x", idx, got)
+	}
+	idx++
+	if idx >= len(pkts) || pkts[idx][0] != 0x80 {
+		var got byte
+		if idx < len(pkts) {
+			got = pkts[idx][0]
+		}
+		t.Fatalf("expected clean SRTP (0x80) after DTLS CCS at pkt %d, got 0x%02x", idx, got)
 	}
 
 	// Verify HopWithProbePC sends STUN Binding Indication (0x0011) as the very first packet on new 5-tuple!

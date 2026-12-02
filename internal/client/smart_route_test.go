@@ -587,3 +587,67 @@ func TestSmartRouteCNCDNGeoDNSGuardAndZeroOverseasLeak(t *testing.T) {
 		t.Fatalf("expected 1 CN DNS confirmation call, got %d", cnCalls.Load())
 	}
 }
+
+func TestBilibiliAndDomesticVideoCDNRouting(t *testing.T) {
+	r := NewRouter()
+	biliDirect := []string{
+		"www.bilibili.com:443",
+		"api.bilibili.com:443",
+		"api.live.bilibili.com:443",
+		"passport.bilibili.com:443",
+		"data.bilibili.com:443",
+		"app.bilibili.cn:443",
+		"i0.hdslb.com:443",
+		"s1.hdslb.com:443",
+		"upos-sz-mirrorcos.bilivideo.com:443",
+		"upos-sz-mirrorhw.bilivideo.cn:443",
+		"xy114x80x1x2.mcdn.bilivideo.cn:443",
+		"cn-hbwh-fx-01-02.bilivideo.net:443",
+		"xy114x80x1x2.szbdyd.com:443",
+		"upos-sz-mirrorali.acgvideo.com:443",
+		"b23.tv:443",
+		"acg.tv:443",
+		"bfs.biliimg.com:443",
+		"static.xycdn.com:443",
+		"node.onethingpcs.com:443",
+		"p2p.kuiniuca.com:443",
+		"edge.ksyuncdn.com:443",
+		"live.wsdvs.com:443",
+		"vod.kunluncan.com:443",
+	}
+	for _, hp := range biliDirect {
+		if act, reason := r.DecideWithReason(RouteRule, hp); act != ActionDirect {
+			t.Fatalf("expected ActionDirect for %s, got (%v, %q)", hp, act, reason)
+		}
+	}
+
+	// Verify GeoDNS Guard also rescues CN CDN domains when tunnel DNS times out (not only on overseas IP).
+	t.Setenv("KSL_NO_SYSPROXY", "1")
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Disconnect()
+
+	var cnCalls atomic.Int32
+	eng.SetTunnelDNSResolverForTest(func(ctx context.Context, host string) ([]net.IP, error) {
+		return nil, context.DeadlineExceeded
+	})
+	eng.SetDirectCNResolverForTest(func(ctx context.Context, host string) ([]net.IP, []byte, error) {
+		cnCalls.Add(1)
+		ip := net.ParseIP("114.114.114.114")
+		return []net.IP{ip}, buildMockAResponse(0x2345, host, ip), nil
+	})
+
+	entMCDN := eng.probeUnknownDomainSmart("unknown-edge.szbdyd.com")
+	if entMCDN.act != ActionDirect || entMCDN.reason != "direct:cn-geodns-guard" {
+		t.Fatalf("expected direct:cn-geodns-guard on tunnel timeout for CN CDN edge, got (%v, %q)", entMCDN.act, entMCDN.reason)
+	}
+	entOverseas := eng.probeUnknownDomainSmart("unknown-timeout-overseas.example")
+	if entOverseas.act != ActionProxy {
+		t.Fatalf("expected ActionProxy for unknown overseas domain timeout, got %v", entOverseas.act)
+	}
+	if cnCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 CN DNS probe (zero leak on overseas timeout), got %d", cnCalls.Load())
+	}
+}

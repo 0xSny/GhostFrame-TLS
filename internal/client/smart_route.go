@@ -488,8 +488,9 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 	}
 
 	// Step 2: Unknown dual-region CN CDN GeoDNS guard -> only for unmistakable CN TLDs/CDN edges.
-	// Arbitrary overseas domains NEVER trigger local CN DNS queries (strict zero-CN-leak invariant).
-	if confirmedCNIP == nil && ent.reason == "proxy:geoip-overseas" && isLikelyCNCDNDomain(hostLower) {
+	// Runs on overseas GeoDNS results, tunnel DNS timeouts, or non-public answers so CN MCDN edges
+	// never get poisoned into ActionProxy. Arbitrary overseas domains NEVER trigger local CN DNS queries.
+	if confirmedCNIP == nil && isLikelyCNCDNDomain(hostLower) {
 		probeFn := cnFn
 		if probeFn == nil {
 			probeFn = defaultDirectCNProbe
@@ -554,11 +555,12 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 var cnCDNGuardSuffixes = []string{
 	"alicdn.com", "aliyuncs.com", "kunluncan.com", "kunlunar.com",
 	"myqcloud.com", "qcloudcdn.com", "cdngslb.com", "tencent-cloud.net",
-	"bdstatic.com", "baidubce.com", "bytecdn.cn", "bytedns1.com",
+	"bdstatic.com", "baidubce.com", "bdydns.com", "jomodns.com", "bytecdn.cn", "bytedns1.com",
 	"volceapplog.com", "snssdk.com", "douyincdn.com", "pstatp.com",
-	"bilivideo.com", "bilivideo.cn", "hdslb.com", "ksyuncdn.com",
-	"wsdvs.com", "wscdns.com", "huaweicloud.com", "cdnhwc1.com",
-	"cdnhwc2.com", "qingcdn.com", "qiniudns.com", "upyun.com",
+	"bilivideo.com", "bilivideo.cn", "bilivideo.net", "hdslb.com", "biliimg.com",
+	"acgvideo.com", "acg.tv", "b23.tv", "szbdyd.com", "xycdn.com", "onethingpcs.com", "kuiniuca.com",
+	"ksyuncdn.com", "ks-cdn.com", "wsdvs.com", "wscdns.com", "wswebcdn.com", "ourwebpic.com",
+	"huaweicloud.com", "cdnhwc1.com", "cdnhwc2.com", "qingcdn.com", "qiniudns.com", "upyun.com",
 	"mgtv.com", "iqiyi.com", "xhscdn.com", "jdcloud-oss.com",
 }
 
