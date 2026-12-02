@@ -2695,13 +2695,16 @@ func (s *RTCSession) HopWithProbePC(newPC net.PacketConn, ownPC bool, newRemoteA
 		return err
 	}
 
-	retryAfter := probeTimeout / 3
+	retryAfter := probeTimeout / 4
 	if retryAfter < 40*time.Millisecond {
 		retryAfter = 40 * time.Millisecond
 	}
-	retryTimer := time.NewTimer(retryAfter)
+	if retryAfter > 300*time.Millisecond {
+		retryAfter = 300 * time.Millisecond
+	}
+	retryTicker := time.NewTicker(retryAfter)
 	timeoutTimer := time.NewTimer(probeTimeout)
-	defer retryTimer.Stop()
+	defer retryTicker.Stop()
 	defer timeoutTimer.Stop()
 
 	for {
@@ -2725,7 +2728,7 @@ func (s *RTCSession) HopWithProbePC(newPC net.PacketConn, ownPC bool, newRemoteA
 				}
 			})
 			return nil
-		case <-retryTimer.C:
+		case <-retryTicker.C:
 			_ = sendProbePing()
 		case <-timeoutTimer.C:
 			if ownPC {
@@ -3121,7 +3124,7 @@ type RTCListener struct {
 	nextSSRC   atomic.Uint32
 
 	dtlsMu      sync.Mutex
-	dtlsPending map[string]dtlsPendingEntry
+	dtlsPending map[string][]dtlsPendingEntry
 	dtlsLastGC  time.Time
 }
 
@@ -3255,38 +3258,99 @@ func (l *RTCListener) registerDTLSPending(addrStr string, txID [12]byte, chainKe
 	l.dtlsMu.Lock()
 	defer l.dtlsMu.Unlock()
 	if l.dtlsPending == nil {
-		l.dtlsPending = make(map[string]dtlsPendingEntry, 64)
+		l.dtlsPending = make(map[string][]dtlsPendingEntry, 64)
 	}
 	if now.Sub(l.dtlsLastGC) >= 10*time.Second || len(l.dtlsPending) > 4096 {
 		l.dtlsLastGC = now
-		for k, v := range l.dtlsPending {
-			if now.After(v.expires) {
+		for k, list := range l.dtlsPending {
+			kept := list[:0]
+			for _, v := range list {
+				if !now.After(v.expires) {
+					kept = append(kept, v)
+				}
+			}
+			if len(kept) == 0 {
 				delete(l.dtlsPending, k)
+			} else {
+				l.dtlsPending[k] = kept
 			}
 		}
 	}
-	l.dtlsPending[addrStr] = dtlsPendingEntry{
+	existing := l.dtlsPending[addrStr]
+	entries := existing[:0]
+	for _, v := range existing {
+		if !now.After(v.expires) && v.txID != txID {
+			entries = append(entries, v)
+		}
+	}
+	entries = append(entries, dtlsPendingEntry{
 		txID:     txID,
 		chainKey: chainKey,
 		expires:  now.Add(8 * time.Second),
+	})
+	if len(entries) > 4 {
+		entries = entries[len(entries)-4:]
 	}
+	l.dtlsPending[addrStr] = entries
 }
 
-func (l *RTCListener) lookupDTLSPending(addrStr string, now time.Time) (dtlsPendingEntry, bool) {
+func (l *RTCListener) matchDTLSPendingClientHello(addrStr string, raw []byte, now time.Time) (dtlsPendingEntry, bool) {
+	var buf [4]dtlsPendingEntry
+	n := 0
+
+	l.dtlsMu.Lock()
+	if l.dtlsPending != nil {
+		if list, ok := l.dtlsPending[addrStr]; ok {
+			kept := list[:0]
+			for _, v := range list {
+				if !now.After(v.expires) {
+					kept = append(kept, v)
+				}
+			}
+			if len(kept) == 0 {
+				delete(l.dtlsPending, addrStr)
+			} else {
+				l.dtlsPending[addrStr] = kept
+				if len(kept) > len(buf) {
+					kept = kept[len(kept)-len(buf):]
+				}
+				n = copy(buf[:], kept)
+			}
+		}
+	}
+	l.dtlsMu.Unlock()
+
+	for i := n - 1; i >= 0; i-- {
+		ent := buf[i]
+		if VerifyDTLSClientHelloMimic(raw, ent.txID, ent.chainKey) {
+			return ent, true
+		}
+	}
+	return dtlsPendingEntry{}, false
+}
+
+func (l *RTCListener) hasDTLSPending(addrStr string, now time.Time) bool {
 	l.dtlsMu.Lock()
 	defer l.dtlsMu.Unlock()
 	if l.dtlsPending == nil {
-		return dtlsPendingEntry{}, false
+		return false
 	}
-	ent, ok := l.dtlsPending[addrStr]
+	list, ok := l.dtlsPending[addrStr]
 	if !ok {
-		return dtlsPendingEntry{}, false
+		return false
 	}
-	if now.After(ent.expires) {
+	kept := list[:0]
+	for _, v := range list {
+		if !now.After(v.expires) {
+			kept = append(kept, v)
+		}
+	}
+	if len(kept) == 0 {
 		delete(l.dtlsPending, addrStr)
-		return dtlsPendingEntry{}, false
+		return false
 	}
-	return ent, true
+	l.dtlsPending[addrStr] = kept
+	return true
 }
 
 func (l *RTCListener) deleteDTLSPending(addrStr string) {
@@ -3399,18 +3463,18 @@ func (l *RTCListener) readLoop() {
 		// Handle RFC 6347 DTLS 1.2 Handshake / ChangeCipherSpec mimicry (0x16 / 0x14).
 		if IsDTLSRecord(raw) {
 			now := time.Now()
-			if ent, ok := l.lookupDTLSPending(addr.String(), now); ok {
-				if raw[0] == 0x16 && VerifyDTLSClientHelloMimic(raw, ent.txID, ent.chainKey) {
+			addrStr := addr.String()
+			if raw[0] == 0x16 {
+				if ent, ok := l.matchDTLSPendingClientHello(addrStr, raw, now); ok {
 					PutPktBuf(bp)
 					sh := BuildDTLSServerHelloMimic(ent.txID, ent.chainKey, now)
 					_, _ = l.pc.WriteTo(sh, addr)
 					continue
 				}
-				if raw[0] == 0x14 {
-					l.deleteDTLSPending(addr.String())
-					PutPktBuf(bp)
-					continue
-				}
+			} else if raw[0] == 0x14 && l.hasDTLSPending(addrStr, now) {
+				l.deleteDTLSPending(addrStr)
+				PutPktBuf(bp)
+				continue
 			}
 		}
 

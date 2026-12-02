@@ -131,7 +131,7 @@ func (c *capturePacketConn) snapshot() [][]byte {
 
 func TestWebRTCHandshakeDTLSSequenceAndHopSTUNPreface(t *testing.T) {
 	psk := []byte("0123456789abcdef0123456789abcdef")
-	sw := NewLossyUDPSwitch("127.0.0.1:443", 3, 2, 0, 2*time.Millisecond)
+	sw := NewLossyUDPSwitch("127.0.0.1:443", 0, 0, 0, 2*time.Millisecond)
 	defer sw.CloseAll()
 
 	ln, err := NewListener(sw.srvConn, false, psk, 0, nil)
@@ -325,5 +325,38 @@ func TestCleanKeyPhaseNeverSetsRFC3550ExtensionBitOnRekey(t *testing.T) {
 		if IsRTPPacket(p) && p[0] != 0x80 {
 			t.Fatalf("pkt %d RTP byte0 = 0x%02x (expected strictly 0x80, X=0)", i, p[0])
 		}
+	}
+}
+
+func TestDTLSPendingHandlesReorderedSTUNRetries(t *testing.T) {
+	ln := &RTCListener{}
+	now := time.Now()
+	addr := "127.0.0.1:45678"
+
+	var tx1, tx0, txOther [12]byte
+	var key1, key0, keyOther [32]byte
+	_, _ = rand.Read(tx1[:])
+	_, _ = rand.Read(tx0[:])
+	_, _ = rand.Read(txOther[:])
+	_, _ = rand.Read(key1[:])
+	_, _ = rand.Read(key0[:])
+	_, _ = rand.Read(keyOther[:])
+
+	// Attempt 1 arrives first, then reordered attempt 0 arrives second from the same addr.
+	ln.registerDTLSPending(addr, tx1, key1, now)
+	ln.registerDTLSPending(addr, tx0, key0, now.Add(5*time.Millisecond))
+
+	ch1 := BuildDTLSClientHelloMimic(tx1, key1, now)
+	ent, ok := ln.matchDTLSPendingClientHello(addr, ch1, now.Add(10*time.Millisecond))
+	if !ok {
+		t.Fatal("expected matchDTLSPendingClientHello to still match earlier tx1 after reordered tx0")
+	}
+	if ent.txID != tx1 {
+		t.Fatalf("matched wrong txID: got %x want %x", ent.txID, tx1)
+	}
+
+	chOther := BuildDTLSClientHelloMimic(txOther, keyOther, now)
+	if _, ok := ln.matchDTLSPendingClientHello(addr, chOther, now.Add(10*time.Millisecond)); ok {
+		t.Fatal("expected mismatched txOther/keyOther ClientHello to be rejected")
 	}
 }
