@@ -57,11 +57,13 @@ func (m *mockDataStream) Read(p []byte) (int, error) {
 func (m *mockDataStream) closeReadEOF() {
 	m.mu.Lock()
 	m.eof = true
-	m.mu.Unlock()
-	select {
-	case m.readNotify <- struct{}{}:
-	default:
+	if !m.closed {
+		select {
+		case m.readNotify <- struct{}{}:
+		default:
+		}
 	}
+	m.mu.Unlock()
 }
 
 func (m *mockDataStream) Write(p []byte) (int, error) {
@@ -82,12 +84,11 @@ func (m *mockDataStream) CloseWrite() error {
 
 func (m *mockDataStream) Close() error {
 	m.mu.Lock()
-	already := m.closed
-	m.closed = true
-	m.mu.Unlock()
-	if !already {
+	if !m.closed {
+		m.closed = true
 		close(m.readNotify)
 	}
+	m.mu.Unlock()
 	return nil
 }
 
