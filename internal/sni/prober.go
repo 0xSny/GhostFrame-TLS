@@ -398,30 +398,57 @@ func AutoSelectSNI(ctx context.Context, selfPublicIP string) (ProbeResult, []Pro
 	return pick, all, err
 }
 
-// DetectSelfPublicIP attempts to learn the host's public IP for DNS self-pointing validation.
+// DetectSelfPublicIP attempts to learn the host's public IP (preferring IPv4) for links and DNS checks.
 func DetectSelfPublicIP(ctx context.Context) string {
-	endpoints := []string{
+	v4Endpoints := []string{
+		"https://api4.ipify.org",
 		"https://api.ipify.org",
+		"https://ipv4.icanhazip.com",
 		"https://ifconfig.me/ip",
 	}
-	hc := &http.Client{Timeout: 2 * time.Second}
-	for _, u := range endpoints {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			continue
+	v4Transport := &http.Transport{
+		DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+	}
+	// Force tcp4 first so dual-stack VPS hosts prefer their public IPv4 address.
+	v4Dialer := &net.Dialer{Timeout: 2 * time.Second}
+	v4Transport.DialContext = func(dctx context.Context, _, addr string) (net.Conn, error) {
+		return v4Dialer.DialContext(dctx, "tcp4", addr)
+	}
+	defer v4Transport.CloseIdleConnections()
+
+	hc4 := &http.Client{Timeout: 2 * time.Second, Transport: v4Transport}
+	for _, u := range v4Endpoints {
+		if ip := fetchPublicIPFromEndpoint(ctx, hc4, u); ip != "" {
+			return ip
 		}
-		resp, err := hc.Do(req)
-		if err != nil {
-			continue
-		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
-		_ = resp.Body.Close()
-		ip := net.ParseIP(strings.TrimSpace(string(b)))
-		if ip != nil {
-			return ip.String()
+	}
+
+	// Fallback to dual-stack (for IPv6-only hosts).
+	hcAny := &http.Client{Timeout: 2 * time.Second}
+	for _, u := range []string{"https://api64.ipify.org", "https://ifconfig.me/ip"} {
+		if ip := fetchPublicIPFromEndpoint(ctx, hcAny, u); ip != "" {
+			return ip
 		}
 	}
 	return ""
+}
+
+func fetchPublicIPFromEndpoint(ctx context.Context, hc *http.Client, endpoint string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return ""
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+	_ = resp.Body.Close()
+	ip := net.ParseIP(strings.TrimSpace(string(b)))
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
 }
 
 // CheckDomainPointsToIP verifies that domain has an A/AAAA record resolving to targetIP.

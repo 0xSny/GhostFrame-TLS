@@ -136,6 +136,14 @@ func (c *Controller) RenderDashboard(cfg *server.Config, active bool, bbrState s
 func ShowDeliveryCard(cfgPath string, out io.Writer) error {
 	c := NewController(cfgPath)
 	c.Out = out
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	oldHost, newHost, changed, rerr := server.RefreshPublicHost(ctx, cfgPath, nil)
+	cancel()
+	if rerr == nil && changed {
+		c.okMsg(fmt.Sprintf("检测到本机公网 IP 已变更: %s -> %s，已自动更新配置与导入链接", oldHost, newHost))
+	}
+
 	cfg, err := server.LoadConfig(cfgPath)
 	if err != nil {
 		return err
@@ -170,6 +178,12 @@ func ShowDeliveryCard(cfgPath string, out io.Writer) error {
 func (c *Controller) Run() error {
 	sc := bufio.NewScanner(c.In)
 	sc.Buffer(make([]byte, 4096), 64*1024)
+
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _, _, _ = server.RefreshPublicHost(ctx, c.CfgPath, nil)
+		cancel()
+	}
 
 	for {
 		cfg, err := server.LoadConfig(c.CfgPath)

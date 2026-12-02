@@ -930,3 +930,54 @@ func TestServerCamouflageDialNetworkDisableIPv6(t *testing.T) {
 		t.Fatalf("expected DisableIPv6 camouflageDialNetwork=tcp4, got %q", got)
 	}
 }
+
+func TestRefreshPublicHostUpdatesChangedIPAndPreservesDomain(t *testing.T) {
+	dir := t.TempDir()
+	_, err := InitWithOptions(InitOptions{
+		ConfDir:      filepath.Join(dir, "conf"),
+		StateDir:     filepath.Join(dir, "state"),
+		Host:         "35.212.130.229",
+		Listen:       ":443",
+		SNI:          "ftp.jaist.ac.jp",
+		CertMode:     "self_signed_90d",
+		FallbackMode: "builtin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "conf", "server.json")
+
+	// 1. Public IP changed: must atomically update server.json and encoded Link host.
+	oldH, newH, changed, err := RefreshPublicHost(context.Background(), cfgPath, func(context.Context) string {
+		return "35.212.174.66"
+	})
+	if err != nil || !changed || oldH != "35.212.130.229" || newH != "35.212.174.66" {
+		t.Fatalf("expected RefreshPublicHost update, got old=%q new=%q changed=%v err=%v", oldH, newH, changed, err)
+	}
+	c2, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.PublicHost != "35.212.174.66" {
+		t.Fatalf("persisted PublicHost=%q, want 35.212.174.66", c2.PublicHost)
+	}
+	if lnk := c2.Link(gft.DefaultParams()); lnk.Host != "35.212.174.66" {
+		t.Fatalf("Link.Host=%q, want 35.212.174.66", lnk.Host)
+	}
+
+	// 2. Domain name PublicHost must NEVER be overwritten with an IP.
+	c2.PublicHost = "node.example.com"
+	if err := SaveConfigAtomic(cfgPath, c2); err != nil {
+		t.Fatal(err)
+	}
+	_, _, changed2, err := RefreshPublicHost(context.Background(), cfgPath, func(context.Context) string {
+		return "35.212.174.66"
+	})
+	if err != nil || changed2 {
+		t.Fatalf("expected domain PublicHost untouched, got changed=%v err=%v", changed2, err)
+	}
+	c3, err := LoadConfig(cfgPath)
+	if err != nil || c3.PublicHost != "node.example.com" {
+		t.Fatalf("domain PublicHost was altered: %q (err=%v)", c3.PublicHost, err)
+	}
+}

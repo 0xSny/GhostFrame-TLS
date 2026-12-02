@@ -507,6 +507,55 @@ func (c *Config) Link(p gft.Params) *gft.Link {
 	}
 }
 
+// ShouldAutoRefreshPublicHost reports whether host is empty or a public IP literal
+// (returning false for domain names, loopback, and private test addresses).
+func ShouldAutoRefreshPublicHost(host string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmed == "" {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	if ip == nil {
+		// Explicit domain name: never overwrite with a raw IP.
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return false
+	}
+	return true
+}
+
+// RefreshPublicHost checks whether the server's public IP has changed (for IP-based configs)
+// and atomically updates cfgPath when a new public IP is detected.
+func RefreshPublicHost(ctx context.Context, cfgPath string, detectFn func(context.Context) string) (oldHost, newHost string, changed bool, err error) {
+	c, err := LoadConfig(cfgPath)
+	if err != nil {
+		return "", "", false, err
+	}
+	oldHost = strings.TrimSpace(c.PublicHost)
+	if !ShouldAutoRefreshPublicHost(oldHost) {
+		return oldHost, oldHost, false, nil
+	}
+	if detectFn == nil {
+		if testing.Testing() {
+			return oldHost, oldHost, false, nil
+		}
+		detectFn = sni.DetectSelfPublicIP
+	}
+	detected := strings.Trim(strings.TrimSpace(detectFn(ctx)), "[]")
+	if detected == "" || net.ParseIP(detected) == nil {
+		return oldHost, oldHost, false, nil
+	}
+	if detected == strings.Trim(oldHost, "[]") {
+		return oldHost, oldHost, false, nil
+	}
+	c.PublicHost = detected
+	if err := SaveConfigAtomic(cfgPath, c); err != nil {
+		return oldHost, oldHost, false, err
+	}
+	return oldHost, detected, true, nil
+}
+
 func secretsFrom(c *Config, pass string, created bool) *Secrets {
 	p := gft.DefaultParams()
 	if c.Params != nil && c.Params.Validate() == nil {

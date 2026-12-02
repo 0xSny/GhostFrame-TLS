@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -41,11 +43,12 @@ type loginAttempt struct {
 
 // Panel implements the hidden management web console and its REST APIs.
 type Panel struct {
-	srv      *Server
-	mu       sync.Mutex
-	sessions map[string]panelSession
-	loginMu  sync.Mutex
-	failures map[string]*loginAttempt // IP -> failure/lockout state
+	srv           *Server
+	mu            sync.Mutex
+	sessions      map[string]panelSession
+	loginMu       sync.Mutex
+	failures      map[string]*loginAttempt // IP -> failure/lockout state
+	lastIPCheckNs atomic.Int64
 }
 
 func newPanel(s *Server) *Panel {
@@ -592,6 +595,25 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Panel) handleLink(w http.ResponseWriter, r *http.Request) {
+	if p.srv.cfgPath != "" {
+		nowNs := time.Now().UnixNano()
+		prevNs := p.lastIPCheckNs.Load()
+		if nowNs-prevNs >= int64(30*time.Second) && p.lastIPCheckNs.CompareAndSwap(prevNs, nowNs) {
+			p.srv.cfgMu.RLock()
+			curHost := p.srv.cfg.PublicHost
+			p.srv.cfgMu.RUnlock()
+			if ShouldAutoRefreshPublicHost(curHost) {
+				dctx, dcancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+				_, newHost, changed, rerr := RefreshPublicHost(dctx, p.srv.cfgPath, nil)
+				dcancel()
+				if rerr == nil && changed && newHost != "" {
+					p.srv.cfgMu.Lock()
+					p.srv.cfg.PublicHost = newHost
+					p.srv.cfgMu.Unlock()
+				}
+			}
+		}
+	}
 	curParams := p.srv.params.Get()
 	p.srv.cfgMu.RLock()
 	linkObj := p.srv.cfg.Link(curParams)

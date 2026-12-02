@@ -68,19 +68,41 @@ func main() {
 		runSNITest(os.Args[2:])
 	case "reselect-sni":
 		runReselectSNI(os.Args[2:])
+	case "sync-ip":
+		fs := flag.NewFlagSet("sync-ip", flag.ExitOnError)
+		conf := fs.String("config", tui.DefaultConfigPath, "config file")
+		_ = fs.Parse(os.Args[2:])
+		cfgPath := resolveServerConfigPath(*conf)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		oldHost, newHost, changed, err := server.RefreshPublicHost(ctx, cfgPath, nil)
+		cancel()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if changed {
+			fmt.Printf("updated public_host: %s -> %s\n", oldHost, newHost)
+		} else {
+			fmt.Printf("public_host unchanged: %s\n", newHost)
+		}
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ExitOnError)
 		conf := fs.String("config", tui.DefaultConfigPath, "config file")
 		_ = fs.Parse(os.Args[2:])
 		cfgPath := resolveServerConfigPath(*conf)
+		rctx, rcancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		oldHost, newHost, changed, _ := server.RefreshPublicHost(rctx, cfgPath, nil)
+		rcancel()
 		c, err := server.LoadConfig(cfgPath)
 		if err != nil {
 			log.Fatal(err)
 		}
+		logger := log.New(os.Stderr, "ksl ", log.LstdFlags)
+		if changed {
+			logger.Printf("[ksl] detected public IP change: %s -> %s (updated server.json)", oldHost, newHost)
+		}
 		if os.Getenv("GOMEMLIMIT") == "" {
 			debug.SetMemoryLimit(int64(c.EffectiveMaxMemoryMB()) << 20)
 		}
-		logger := log.New(os.Stderr, "ksl ", log.LstdFlags)
 		s, err := server.New(c, logger)
 		if err != nil {
 			log.Fatal(err)
