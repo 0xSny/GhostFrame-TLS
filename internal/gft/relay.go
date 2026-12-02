@@ -68,6 +68,30 @@ func Relay(st DataStream, c net.Conn, idle time.Duration) {
 	relayWithGrace(st, c, idle, halfCloseReadGrace)
 }
 
+func waitHalfClose(peerDone <-chan struct{}, lastPeerReadNs *atomic.Int64, halfCloseGrace time.Duration, onExpire func()) {
+	tickDur := halfCloseGrace / 4
+	if tickDur < 25*time.Millisecond {
+		tickDur = 25 * time.Millisecond
+	}
+	if tickDur > 2*time.Second {
+		tickDur = 2 * time.Second
+	}
+	t := time.NewTicker(tickDur)
+	defer t.Stop()
+	for {
+		select {
+		case <-peerDone:
+			return
+		case <-t.C:
+			last := time.Unix(0, lastPeerReadNs.Load())
+			if time.Since(last) >= halfCloseGrace {
+				onExpire()
+				return
+			}
+		}
+	}
+}
+
 func relayWithGrace(st DataStream, c net.Conn, idle, halfCloseGrace time.Duration) {
 	if idle <= 0 {
 		idle = 120 * time.Second
@@ -75,9 +99,13 @@ func relayWithGrace(st DataStream, c net.Conn, idle, halfCloseGrace time.Duratio
 	if halfCloseGrace <= 0 || halfCloseGrace > idle {
 		halfCloseGrace = idle
 	}
+	nowNs := time.Now().UnixNano()
 	var lastStreamReadNs atomic.Int64
-	lastStreamReadNs.Store(time.Now().UnixNano())
+	lastStreamReadNs.Store(nowNs)
+	var lastConnReadNs atomic.Int64
+	lastConnReadNs.Store(nowNs)
 	streamDone := make(chan struct{})
+	connDone := make(chan struct{})
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -89,37 +117,26 @@ func relayWithGrace(st DataStream, c net.Conn, idle, halfCloseGrace time.Duratio
 		})
 		if cw, ok := c.(interface{ CloseWrite() error }); ok && err == nil {
 			_ = cw.CloseWrite()
+			waitHalfClose(connDone, &lastConnReadNs, halfCloseGrace, func() {
+				_ = c.Close()
+				_ = st.Close()
+			})
 		} else {
 			_ = c.Close()
 		}
 	}()
 	go func() { // conn -> stream
 		defer wg.Done()
-		err := CopyBuf(st, deadliner{c, idle}, nil)
+		defer close(connDone)
+		err := CopyBuf(st, deadliner{c, idle}, func(_ int) {
+			lastConnReadNs.Store(time.Now().UnixNano())
+		})
 		if err == nil {
 			_ = st.CloseWrite()
-			tickDur := halfCloseGrace / 4
-			if tickDur < 25*time.Millisecond {
-				tickDur = 25 * time.Millisecond
-			}
-			if tickDur > 2*time.Second {
-				tickDur = 2 * time.Second
-			}
-			t := time.NewTicker(tickDur)
-			defer t.Stop()
-			for {
-				select {
-				case <-streamDone:
-					return
-				case <-t.C:
-					last := time.Unix(0, lastStreamReadNs.Load())
-					if time.Since(last) >= halfCloseGrace {
-						_ = st.Close()
-						_ = c.Close()
-						return
-					}
-				}
-			}
+			waitHalfClose(streamDone, &lastStreamReadNs, halfCloseGrace, func() {
+				_ = st.Close()
+				_ = c.Close()
+			})
 		} else {
 			_ = st.Close()
 		}

@@ -590,7 +590,12 @@ func (p *SessionPool) probeAllHealth() {
 					if p.onLog != nil {
 						p.onLog("[TCP] Pool slot #%d blackholed (%d ping timeouts), closing to reconnect", ent.id, fails)
 					}
+					if p.bond != nil {
+						p.bond.RemoveSession(ent.sess, false)
+					}
 					ent.sess.Close()
+				} else {
+					ent.sess.NoteBondNackPenalty(5 * time.Second)
 				}
 				return
 			}

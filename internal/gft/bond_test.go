@@ -507,3 +507,274 @@ func TestBondOpenStreamLargeFirstOverflow(t *testing.T) {
 		t.Fatal("bonded large-first echo mismatch")
 	}
 }
+
+func TestBondCarrierDeathRetransmitsInFlightTailChunk(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	received := make(chan []byte, 4)
+	srvGrp := NewBondGroup(func(st DataStream, target string, first []byte) {
+		defer st.Close()
+		buf := make([]byte, 4096)
+		n, err := st.Read(buf)
+		if err == nil && n > 0 {
+			cp := append([]byte(nil), buf[:n]...)
+			received <- cp
+		}
+	})
+	cliGrp := NewBondGroup(nil)
+
+	// Carrier 0 swallows outbound writes on the client side after handshake; carrier 1 is healthy.
+	c0, s0 := net.Pipe()
+	dropC0 := &dropAllAfterConn{Conn: c0}
+	srv0 := NewSession(s0, false, ps, nil)
+	cli0 := NewSession(dropC0, true, ps, nil)
+
+	c1, s1 := net.Pipe()
+	srv1 := NewSession(s1, false, ps, nil)
+	cli1 := NewSession(c1, true, ps, nil)
+
+	srvGrp.AddSession(srv0)
+	srvGrp.AddSession(srv1)
+	cliGrp.AddSession(cli0)
+	cliGrp.AddSession(cli1)
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+	go func() { _ = srv1.Run() }()
+	go func() { _ = cli1.Run() }()
+	_ = srv0.SendBondCap()
+	_ = srv1.SendBondCap()
+	defer func() {
+		cliGrp.CloseAll(ErrSessionClosed)
+		srvGrp.CloseAll(ErrSessionClosed)
+		cli0.Close()
+		srv0.Close()
+		cli1.Close()
+		srv1.Close()
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Ensure cli0 is picked first by temporarily draining cli1 during OpenStream/Write.
+	cli1.draining.Store(true)
+	st, err := cliGrp.OpenStream(3001, "tail-death.example:443", nil)
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	// Arm silent drop on carrier 0 after CmdBondOpen is sent, then send a single tail chunk (seq=0).
+	dropC0.drop.Store(true)
+	want := []byte("single-tail-turn-payload")
+	if _, err := st.Write(want); err != nil {
+		t.Fatalf("Write tail chunk failed: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	select {
+	case got := <-received:
+		t.Fatalf("expected tail chunk to be dropped on cli0 before RemoveSession, got %q", got)
+	default:
+	}
+
+	// Restore cli1 and evict dead cli0: RemoveSession must retransmit seq=0 over cli1 immediately.
+	cli1.draining.Store(false)
+	rem := cliGrp.RemoveSession(cli0, false)
+	if rem != 1 {
+		t.Fatalf("expected 1 remaining carrier, got %d", rem)
+	}
+
+	select {
+	case got := <-received:
+		if !bytes.Equal(got, want) {
+			t.Fatalf("tail chunk mismatch: got %q, want %q", got, want)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for retransmitted tail chunk after RemoveSession")
+	}
+}
+
+type dropAllAfterConn struct {
+	net.Conn
+	drop atomic.Bool
+}
+
+func (d *dropAllAfterConn) Write(p []byte) (int, error) {
+	if d.drop.Load() {
+		return len(p), nil
+	}
+	return d.Conn.Write(p)
+}
+
+func TestBondCarrierDeathRetransmitsCloseFIN(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	eofCh := make(chan error, 1)
+	srvGrp := NewBondGroup(func(st DataStream, target string, first []byte) {
+		defer st.Close()
+		_, err := io.ReadAll(st)
+		eofCh <- err
+	})
+	cliGrp := NewBondGroup(nil)
+
+	c0, s0 := net.Pipe()
+	dropC0 := &dropAllAfterConn{Conn: c0}
+	srv0 := NewSession(s0, false, ps, nil)
+	cli0 := NewSession(dropC0, true, ps, nil)
+
+	c1, s1 := net.Pipe()
+	srv1 := NewSession(s1, false, ps, nil)
+	cli1 := NewSession(c1, true, ps, nil)
+
+	srvGrp.AddSession(srv0)
+	srvGrp.AddSession(srv1)
+	cliGrp.AddSession(cli0)
+	cliGrp.AddSession(cli1)
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+	go func() { _ = srv1.Run() }()
+	go func() { _ = cli1.Run() }()
+	_ = srv0.SendBondCap()
+	_ = srv1.SendBondCap()
+	defer func() {
+		cliGrp.CloseAll(ErrSessionClosed)
+		srvGrp.CloseAll(ErrSessionClosed)
+		cli0.Close()
+		srv0.Close()
+		cli1.Close()
+		srv1.Close()
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	cli1.draining.Store(true)
+	st, err := cliGrp.OpenStream(3002, "tail-fin.example:443", []byte("hello"))
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	// Blackhole carrier 0 right before CloseWrite sends CmdBondClose(CloseFIN).
+	dropC0.drop.Store(true)
+	if err := st.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	select {
+	case err := <-eofCh:
+		t.Fatalf("expected CloseFIN to be dropped on cli0 before RemoveSession, got %v", err)
+	default:
+	}
+
+	cli1.draining.Store(false)
+	cliGrp.RemoveSession(cli0, false)
+
+	select {
+	case err := <-eofCh:
+		if err != nil {
+			t.Fatalf("expected clean EOF after CloseFIN retransmit, got %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for retransmitted CloseFIN after RemoveSession")
+	}
+}
+
+func TestBondDelayedAckAndTailLossRecovery(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	recvCh := make(chan string, 4)
+	srvGrp := NewBondGroup(func(st DataStream, target string, first []byte) {
+		defer st.Close()
+		buf := make([]byte, 4096)
+		for {
+			n, err := st.Read(buf)
+			if n > 0 {
+				recvCh <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+	cliGrp := NewBondGroup(nil)
+
+	c0, s0 := net.Pipe()
+	dropC0 := &dropAllAfterConn{Conn: c0}
+	srv0 := NewSession(s0, false, ps, nil)
+	cli0 := NewSession(dropC0, true, ps, nil)
+
+	c1, s1 := net.Pipe()
+	srv1 := NewSession(s1, false, ps, nil)
+	cli1 := NewSession(c1, true, ps, nil)
+
+	srvGrp.AddSession(srv0)
+	srvGrp.AddSession(srv1)
+	cliGrp.AddSession(cli0)
+	cliGrp.AddSession(cli1)
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+	go func() { _ = srv1.Run() }()
+	go func() { _ = cli1.Run() }()
+	_ = srv0.SendBondCap()
+	_ = srv1.SendBondCap()
+	defer func() {
+		cliGrp.CloseAll(ErrSessionClosed)
+		srvGrp.CloseAll(ErrSessionClosed)
+		cli0.Close()
+		srv0.Close()
+		cli1.Close()
+		srv1.Close()
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Turn 1 over healthy cli1: verify delayed ACK clears sentChunks and sets peerSmallAck.
+	cli0.draining.Store(true)
+	st, err := cliGrp.OpenStream(3003, "delayed-ack.example:443", nil)
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	if _, err := st.Write([]byte("turn-1")); err != nil {
+		t.Fatalf("Write turn-1 failed: %v", err)
+	}
+	select {
+	case got := <-recvCh:
+		if got != "turn-1" {
+			t.Fatalf("expected turn-1, got %q", got)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for turn-1")
+	}
+
+	// Wait for delayed ACK (~150ms) to arrive on client.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	acked := false
+	for time.Now().Before(deadline) {
+		st.mu.Lock()
+		acked = st.peerSmallAck && len(st.sentChunks) == 0
+		st.mu.Unlock()
+		if acked {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !acked {
+		t.Fatal("expected delayed small-turn ACK to clear sentChunks and set peerSmallAck")
+	}
+
+	// Turn 2: force onto cli0, blackhole cli0, then penalize cli0 -> onTailTimer recovers via cli1.
+	cli0.draining.Store(false)
+	cli1.draining.Store(true)
+	dropC0.drop.Store(true)
+	if _, err := st.Write([]byte("turn-2-tail")); err != nil {
+		t.Fatalf("Write turn-2-tail failed: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	select {
+	case got := <-recvCh:
+		t.Fatalf("expected turn-2-tail to be dropped on cli0 before onTailTimer, got %q", got)
+	default:
+	}
+	cli1.draining.Store(false)
+	cli0.NoteBondNackPenalty(5 * time.Second)
+
+	select {
+	case got := <-recvCh:
+		if got != "turn-2-tail" {
+			t.Fatalf("expected turn-2-tail, got %q", got)
+		}
+	case <-time.After(3500 * time.Millisecond):
+		t.Fatal("timed out waiting for tail timer recovery of turn-2-tail")
+	}
+}
