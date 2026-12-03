@@ -15,7 +15,7 @@ import (
 	"ghostframe/internal/gft"
 )
 
-var version = "v4.2.17"
+var version = "v4.2.18"
 
 func main() {
 	cfgFlag := flag.String("config", "", "optional path to client.json (e.g. /etc/kestrel/client.json)")

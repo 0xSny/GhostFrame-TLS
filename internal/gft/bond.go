@@ -237,10 +237,10 @@ func (g *BondGroup) retransmitForRemovedSession(dead *Session, streams []*Bonded
 				copy(frameBuf[12:], it.b)
 				pl := frameBuf[:12+len(it.b)]
 				usedSess := alt
-				if err := alt.writeFrame(CmdBondData, 0, 0, pl, 0); err != nil {
+				if err := alt.writeFrame(CmdBondData, 0, 0, pl, int64(it.seq)+1); err != nil {
 					usedSess = nil
 					if alt2 := g.pickSendSession(alt); alt2 != nil && alt2 != dead {
-						if alt2.writeFrame(CmdBondData, 0, 0, pl, 0) == nil {
+						if alt2.writeFrame(CmdBondData, 0, 0, pl, int64(it.seq)+1) == nil {
 							usedSess = alt2
 						}
 					}
@@ -986,10 +986,10 @@ func (bs *BondedStream) onTailTimer() {
 			copy(frameBuf[12:], it.b)
 			pl := frameBuf[:12+len(it.b)]
 			usedSess := alt
-			if err := alt.writeFrame(CmdBondData, 0, 0, pl, 0); err != nil {
+			if err := alt.writeFrame(CmdBondData, 0, 0, pl, int64(it.seq)+1); err != nil {
 				usedSess = nil
 				if alt2 := bs.g.pickSendSession(alt); alt2 != nil {
-					if alt2.writeFrame(CmdBondData, 0, 0, pl, 0) == nil {
+					if alt2.writeFrame(CmdBondData, 0, 0, pl, int64(it.seq)+1) == nil {
 						usedSess = alt2
 					}
 				}
@@ -1245,9 +1245,9 @@ func (bs *BondedStream) handleNack(seqStart, count uint32) {
 			binary.BigEndian.PutUint64(frameBuf[:8], bs.id)
 			binary.BigEndian.PutUint32(frameBuf[8:12], it.seq)
 			copy(frameBuf[12:], it.b)
-			if err := alt.writeFrame(CmdBondData, 0, 0, frameBuf[:12+len(it.b)], 0); err != nil {
+			if err := alt.writeFrame(CmdBondData, 0, 0, frameBuf[:12+len(it.b)], int64(it.seq)+1); err != nil {
 				if alt2 := bs.g.pickSendSession(alt); alt2 != nil {
-					_ = alt2.writeFrame(CmdBondData, 0, 0, frameBuf[:12+len(it.b)], 0)
+					_ = alt2.writeFrame(CmdBondData, 0, 0, frameBuf[:12+len(it.b)], int64(it.seq)+1)
 				}
 			}
 		}
@@ -1454,7 +1454,7 @@ func (bs *BondedStream) Write(p []byte) (int, error) {
 		copy(frameBuf[12:], p[:n])
 		pl := frameBuf[:12+n]
 
-		if err := s.writeFrame(CmdBondData, 0, 0, pl, 0); err != nil {
+		if err := s.writeFrame(CmdBondData, 0, 0, pl, int64(seq)+1); err != nil {
 			alt := bs.g.pickSendSession(s)
 			if alt == nil {
 				bs.abort(err)
@@ -1467,7 +1467,7 @@ func (bs *BondedStream) Write(p []byte) (int, error) {
 				bs.sentChunks[seq] = sc
 			}
 			bs.mu.Unlock()
-			if aerr := alt.writeFrame(CmdBondData, 0, 0, pl, 0); aerr != nil {
+			if aerr := alt.writeFrame(CmdBondData, 0, 0, pl, int64(seq)+1); aerr != nil {
 				bs.abort(aerr)
 				bs.g.removeStream(bs.id)
 				return total, aerr

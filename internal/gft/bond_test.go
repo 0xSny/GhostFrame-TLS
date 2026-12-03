@@ -778,3 +778,146 @@ func TestBondDelayedAckAndTailLossRecovery(t *testing.T) {
 		t.Fatal("timed out waiting for tail timer recovery of turn-2-tail")
 	}
 }
+
+type bondWireFrame struct {
+	cmd  byte
+	plen int
+	pad  int
+	seq  uint32
+}
+
+type recordWireConn struct {
+	net.Conn
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (r *recordWireConn) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	r.buf = append(r.buf, p...)
+	r.mu.Unlock()
+	return r.Conn.Write(p)
+}
+
+func (r *recordWireConn) parseFrames() []bondWireFrame {
+	r.mu.Lock()
+	raw := append([]byte(nil), r.buf...)
+	r.mu.Unlock()
+	var out []bondWireFrame
+	off := 0
+	for off+HeaderLen <= len(raw) {
+		cmd := raw[off]
+		plen := int(binary.BigEndian.Uint16(raw[off+4 : off+6]))
+		pad := int(binary.BigEndian.Uint16(raw[off+6 : off+8]))
+		if off+HeaderLen+plen+pad > len(raw) {
+			break
+		}
+		var seq uint32
+		if cmd == CmdBondData && plen >= 12 {
+			seq = binary.BigEndian.Uint32(raw[off+HeaderLen+8 : off+HeaderLen+12])
+		}
+		out = append(out, bondWireFrame{cmd: cmd, plen: plen, pad: pad, seq: seq})
+		off += HeaderLen + plen + pad
+	}
+	return out
+}
+
+func TestBondVisionAdaptivePaddingPhases(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	a, b := net.Pipe()
+	rec := &recordWireConn{Conn: a}
+
+	srvGrp := NewBondGroup(func(st DataStream, target string, first []byte) {
+		defer st.Close()
+		_ = CopyBuf(st, st, nil)
+	})
+	cliGrp := NewBondGroup(nil)
+
+	srv := NewSession(b, false, ps, nil)
+	srv.SetBondHandler(srvGrp.HandleFrame)
+	cli := NewSession(rec, true, ps, nil)
+	cli.SetBondHandler(cliGrp.HandleFrame)
+	defer srv.Close()
+	defer cli.Close()
+	go func() { _ = srv.Run() }()
+	go func() { _ = cli.Run() }()
+	cliGrp.AddSession(cli)
+	srvGrp.AddSession(srv)
+
+	// 1. Direct computePadding assertions for CmdBondOpen and CmdBondData.
+	p := DefaultParams()
+	bigBond := make([]byte, 12+1024)
+	if pad := cli.computePadding(CmdBondOpen, make([]byte, 24), 0, p); pad < 64 || pad > 512 {
+		t.Fatalf("CmdBondOpen idx 0 pad=%d out of [64,512]", pad)
+	}
+	for idx := int64(1); idx < 8; idx++ {
+		if pad := cli.computePadding(CmdBondData, bigBond, idx, p); pad < 64 || pad > 512 {
+			t.Fatalf("CmdBondData idx %d pad=%d out of [64,512]", idx, pad)
+		}
+	}
+	if pad := cli.computePadding(CmdBondData, bigBond, 8, p); pad != 0 {
+		t.Fatalf("CmdBondData idx 8 >=1024B must have pad=0, got %d", pad)
+	}
+	tlsBond := append(make([]byte, 12), 0x17, 0x03, 0x03, 0x00, 0x20)
+	if pad := cli.computePadding(CmdBondData, tlsBond, 8, p); pad != 0 {
+		t.Fatalf("CmdBondData idx 8 inner TLS 0x17 must have pad=0, got %d", pad)
+	}
+	smallBond := make([]byte, 12+64)
+	pForced := Params{PadMin: 16, PadMax: 64, PadProb: 100}
+	if pad := cli.computePadding(CmdBondData, smallBond, 8, pForced); pad < 16 || pad > 64 {
+		t.Fatalf("CmdBondData idx 8 small payload with PadProb=100 pad=%d out of [16,64]", pad)
+	}
+
+	// 2. End-to-end wire capture test: CmdBondOpen + 9 CmdBondData chunks (1500B each).
+	st, err := cliGrp.OpenStream(4242, "tls.example:443", nil)
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	chunk := bytes.Repeat([]byte{0x5A}, 1500)
+	var expected bytes.Buffer
+	for i := 0; i < 9; i++ {
+		if _, err := st.Write(chunk); err != nil {
+			t.Fatalf("Write chunk %d failed: %v", i, err)
+		}
+		expected.Write(chunk)
+	}
+	_ = st.CloseWrite()
+
+	echoed, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if !bytes.Equal(echoed, expected.Bytes()) {
+		t.Fatalf("echo mismatch: got %d want %d", len(echoed), expected.Len())
+	}
+
+	frames := rec.parseFrames()
+	sawOpen := false
+	seenSeq := make(map[uint32]int)
+	for _, f := range frames {
+		if f.cmd == CmdBondOpen {
+			sawOpen = true
+			if f.pad < 64 || f.pad > 512 {
+				t.Fatalf("wire CmdBondOpen pad=%d out of [64,512]", f.pad)
+			}
+		} else if f.cmd == CmdBondData {
+			seenSeq[f.seq] = f.pad
+		}
+	}
+	if !sawOpen {
+		t.Fatal("missing CmdBondOpen frame on wire")
+	}
+	for seq := uint32(0); seq < 9; seq++ {
+		pad, ok := seenSeq[seq]
+		if !ok {
+			t.Fatalf("missing CmdBondData seq=%d on wire", seq)
+		}
+		if seq < 7 {
+			if pad < 64 || pad > 512 {
+				t.Fatalf("wire CmdBondData seq=%d pad=%d out of [64,512]", seq, pad)
+			}
+		} else if pad != 0 {
+			t.Fatalf("wire CmdBondData seq=%d (1500B) expected pad=0, got %d", seq, pad)
+		}
+	}
+}

@@ -293,17 +293,21 @@ func (s *Session) touchReal() {
 // computePadding implements Section 5/6 Vision-inspired adaptive padding.
 func (s *Session) computePadding(cmd byte, payload []byte, streamFrameIdx int64, p Params) int {
 	switch cmd {
-	case CmdConnect, CmdData, CmdUDPDatagram:
+	case CmdConnect, CmdData, CmdUDPDatagram, CmdBondOpen, CmdBondData:
 		// Phase 1: Handshake erasure (first 8 frames of sub-stream)
 		if streamFrameIdx < visionPhaseN {
 			return randRange(64, 512)
 		}
+		inner := payload
+		if cmd == CmdBondData && len(payload) >= 12 {
+			inner = payload[12:]
+		}
 		// Phase 2: High-speed direct pass (payload >= 1024B OR inner TLS 1.3 Application Data 0x17 0x03 0x03)
-		if len(payload) >= 1024 || (len(payload) >= 5 && payload[0] == 0x17 && payload[1] == 0x03 && payload[2] == 0x03) {
+		if len(inner) >= 1024 || (len(inner) >= 5 && inner[0] == 0x17 && inner[1] == 0x03 && inner[2] == 0x03) {
 			return 0
 		}
 		// Phase 3: Small-packet perturbation (frame >= 9 and payload < 256B)
-		if len(payload) < 256 {
+		if len(inner) < 256 {
 			if p.PadProb > 0 && rand.IntN(100) < p.PadProb {
 				hi := p.PadMax
 				if hi > 64 {

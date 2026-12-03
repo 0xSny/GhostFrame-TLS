@@ -4,7 +4,7 @@ package main
 
 import "fmt"
 
-var Version = "v4.2.17"
+var Version = "v4.2.18"
 
 func main() {
 	fmt.Printf("Kestrel Pro Setup (%s) is intended for Windows only.\n", Version)

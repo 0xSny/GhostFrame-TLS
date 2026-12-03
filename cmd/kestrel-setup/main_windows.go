@@ -17,7 +17,7 @@ import (
 	"ghostframe/internal/wininstall"
 )
 
-var Version = "v4.2.17"
+var Version = "v4.2.18"
 
 const (
 	setupWndClass = "KestrelProSetupWndClass"
