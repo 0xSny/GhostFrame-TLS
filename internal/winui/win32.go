@@ -310,7 +310,14 @@ func windowDPI(hwnd uintptr) int32 {
 }
 
 func applyLightWindowChrome(hwnd uintptr) {
-	dark := uint32(0)
+	applyWindowChrome(hwnd, false)
+}
+
+func applyWindowChrome(hwnd uintptr, darkMode bool) {
+	var dark uint32
+	if darkMode {
+		dark = 1
+	}
 	_, _, _ = pDwmSetWindowAttribute.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
 	round := uint32(dwmwcpRound)
 	_, _, _ = pDwmSetWindowAttribute.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&round)), unsafe.Sizeof(round))
@@ -320,15 +327,26 @@ func applyLightWindowChrome(hwnd uintptr) {
 // instance already owns it, this sends the wakeup message to its window and
 // returns (0, false) so the caller can exit cleanly.
 func AcquireSingleInstance() (windows.Handle, bool) {
+	return AcquireNamedSingleInstance(singleMutexName, windowClassName)
+}
+
+// AcquireNamedSingleInstance creates a named single-instance mutex and wakes an existing window of clsName.
+func AcquireNamedSingleInstance(mutexName, clsName string) (windows.Handle, bool) {
 	if os.Getenv("KSL_NO_SINGLE_INSTANCE") == "1" || os.Getenv("GFT_NO_SINGLE_INSTANCE") == "1" {
 		return 0, true
 	}
-	mutPtr := utf16Ptr(singleMutexName)
+	if mutexName == "" {
+		mutexName = singleMutexName
+	}
+	if clsName == "" {
+		clsName = windowClassName
+	}
+	mutPtr := utf16Ptr(mutexName)
 	h, err := windows.CreateMutex(nil, false, mutPtr)
 	runtime.KeepAlive(mutPtr)
 	if h != 0 && err == windows.ERROR_ALREADY_EXISTS {
 		_ = windows.CloseHandle(h)
-		cls := utf16Ptr(windowClassName)
+		cls := utf16Ptr(clsName)
 		for i := 0; i < 6; i++ {
 			hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(cls)), 0)
 			runtime.KeepAlive(cls)

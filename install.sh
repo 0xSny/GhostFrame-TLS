@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Kestrel (Kestrel-RTC) v4.2.3 Installer (Server + Phicomm N1 / OpenWrt / Linux Client)
-REPO="Spittingjiu/Ghost"
+REPO="0xSny/Ghost"
 ROLE="server"
 UNATTENDED=0
 LISTEN_PORT=443

@@ -26,7 +26,27 @@ var (
 
 	// Overridable in unit tests to point physical direct DNS lookups at a local mock DNS server.
 	directDNSServersOverride []string
+	physicalDNSFallback      []string
 )
+
+// SetPhysicalDNSFallback registers DHCP/physical interface DNS servers as fallback
+// after public direct DNS servers (used on Windows corporate networks where 223.5.5.5 may be blocked).
+func SetPhysicalDNSFallback(servers []string) {
+	clean := make([]string, 0, len(servers))
+	for _, s := range servers {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(s); err != nil {
+			s = net.JoinHostPort(strings.Trim(s, "[]"), "53")
+		}
+		clean = append(clean, s)
+	}
+	directDNSCacheMu.Lock()
+	physicalDNSFallback = clean
+	directDNSCacheMu.Unlock()
+}
 
 type directDNSCacheEntry struct {
 	ips       []net.IP
@@ -84,6 +104,7 @@ func filterNonFakeIPs(ips []net.IP) (clean []net.IP, sawFake bool) {
 func directDNSServersForPhysical() []string {
 	directDNSCacheMu.Lock()
 	override := append([]string(nil), directDNSServersOverride...)
+	fallback := append([]string(nil), physicalDNSFallback...)
 	directDNSCacheMu.Unlock()
 	if len(override) > 0 {
 		return override
@@ -91,16 +112,17 @@ func directDNSServersForPhysical() []string {
 
 	hasV4, hasV6 := PhysicalInterfaceFamilies()
 	if IsPureIPv6Physical() || (!hasV4 && hasV6) {
-		return append([]string(nil), directDNSv6Servers...)
+		servers := append([]string(nil), directDNSv6Servers...)
+		return append(servers, fallback...)
 	}
-	servers := make([]string, 0, len(directDNSv4Servers)+len(directDNSv6Servers))
+	servers := make([]string, 0, len(directDNSv4Servers)+len(directDNSv6Servers)+len(fallback))
 	if hasV4 || !hasV6 {
 		servers = append(servers, directDNSv4Servers...)
 	}
 	if hasV6 {
 		servers = append(servers, directDNSv6Servers...)
 	}
-	return servers
+	return append(servers, fallback...)
 }
 
 func selectDNSUpstreamDial(network, serverAddr string) (dialNet, target string) {

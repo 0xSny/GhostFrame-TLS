@@ -26,7 +26,7 @@ import (
 )
 
 // Version is the mobile runtime identifier (overridable via -ldflags -X).
-var Version = "v4.2.18"
+var Version = "v4.2.19"
 
 const (
 	defaultSocksPort = 10808
@@ -660,7 +660,7 @@ func GetRuleStatsJSON() string {
 	return marshalEnvelope(nil, r.Stats())
 }
 
-// UpdateRuleBundleJSON downloads and hot-reloads rules_bundle.zlib (empty URL uses default Spittingjiu/Ghost release).
+// UpdateRuleBundleJSON downloads and hot-reloads rules_bundle.zlib (empty URL uses default 0xSny/Ghost release).
 func UpdateRuleBundleJSON(rawURL string) string {
 	mu.Lock()
 	eng := engineInst

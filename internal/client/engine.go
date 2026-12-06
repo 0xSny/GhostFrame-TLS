@@ -21,7 +21,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.18"
+var Version = "v4.2.19"
 
 type ConnState string
 
@@ -50,6 +50,14 @@ type ClientConfig struct {
 	ChainProxy    *ChainProxyConfig   `json:"chain_proxy,omitempty"`
 	PortBindings  []PortBindingConfig `json:"port_bindings,omitempty"`
 	Gateway       json.RawMessage     `json:"gateway,omitempty"`
+
+	// Desktop TUN settings (used by Kestrel Max; omitted when untouched).
+	TunEnabled       bool     `json:"tun_enabled,omitempty"`
+	TunMTU           int      `json:"tun_mtu,omitempty"`
+	TunStrictRoute   *bool    `json:"tun_strict_route,omitempty"`
+	TunStack         string   `json:"tun_stack,omitempty"`
+	TunBypassDomains []string `json:"tun_bypass_domains,omitempty"`
+	TunExcludeCIDRs  []string `json:"tun_exclude_cidrs,omitempty"`
 }
 
 // LogEntry is a single line in the client rolling log.
@@ -108,8 +116,9 @@ type Engine struct {
 	httpSrv            *HTTPProxyServer
 	portBindingsMu     sync.Mutex
 	portSlots          []*portBindingSlot
-	sysProxyApplied    bool
-	proxyDrifted       atomic.Bool
+	sysProxyApplied     bool
+	tunSuppressSysProxy atomic.Bool
+	proxyDrifted        atomic.Bool
 	directDNSBypass     atomic.Bool
 	enableIPv6          atomic.Bool
 	lastAntiLoopTCPLogNs  atomic.Int64
@@ -141,9 +150,10 @@ type Engine struct {
 	// Fixed-capacity 1000-entry rolling ring log
 	logRing *LogRingBuffer
 
-	autoConnMu     sync.Mutex
-	autoConnStopCh chan struct{}
-	autoConnWakeCh chan struct{}
+	autoConnMu      sync.Mutex
+	autoConnStopCh  chan struct{}
+	autoConnWakeCh  chan struct{}
+	onAutoConnectFn func()
 
 	drainingMu     sync.Mutex
 	drainingScheds []*drainingScheduler
@@ -513,7 +523,7 @@ func (e *Engine) SetProxyPorts(socksPort, httpPort int) error {
 		e.Logf("SaveConfig warning after port swap: %v", err)
 	}
 
-	if connected && routeMode != RouteCore {
+	if connected && routeMode != RouteCore && !e.tunSuppressSysProxy.Load() {
 		if err := UpdateSystemProxyBackupApplied(e.proxyBackupPath, newHTTPAddr); err != nil {
 			e.Logf("Failed to update proxy backup applied addr to %s: %v", newHTTPAddr, err)
 		}
@@ -824,7 +834,7 @@ func (e *Engine) SelectNode(idx int) error {
 	mode := e.config.RouteMode
 	httpAddr := e.config.HTTPAddr
 	e.config.SysProxy = mode != RouteCore
-	needSysProxy := mode != RouteCore && !e.sysProxyApplied
+	needSysProxy := mode != RouteCore && !e.sysProxyApplied && !e.tunSuppressSysProxy.Load()
 	e.mu.Unlock()
 
 	if err := e.SaveConfig(); err != nil {
@@ -1064,7 +1074,7 @@ func (e *Engine) SetRouteMode(mode RouteMode) error {
 	e.mu.Unlock()
 
 	if connected {
-		if wantSysProxy {
+		if wantSysProxy && !e.tunSuppressSysProxy.Load() {
 			if err := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); err != nil {
 				e.Logf("Failed to enable system proxy: %v", err)
 			} else {
@@ -1084,6 +1094,139 @@ func (e *Engine) SetRouteMode(mode RouteMode) error {
 
 	e.Logf("Route mode changed to: %s", mode)
 	return e.SaveConfig()
+}
+
+// SocksListenAddr returns the live SOCKS5 listener address (falling back to config.SocksAddr).
+func (e *Engine) SocksListenAddr() string {
+	e.mu.RLock()
+	srv := e.socksSrv
+	cfgAddr := e.config.SocksAddr
+	e.mu.RUnlock()
+	if srv != nil {
+		if a := srv.Addr(); a != nil {
+			return a.String()
+		}
+	}
+	return cfgAddr
+}
+
+// TunConfig returns the saved desktop TUN configuration (strict route defaults to true).
+func (e *Engine) TunConfig() (enabled bool, mtu int, strictRoute bool, bypassDomains []string) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	mtu = e.config.TunMTU
+	if mtu < 576 || mtu > 9000 {
+		mtu = 1500
+	}
+	strict := e.config.TunStrictRoute == nil || *e.config.TunStrictRoute
+	domains := append([]string(nil), e.config.TunBypassDomains...)
+	return e.config.TunEnabled, mtu, strict, domains
+}
+
+// SetTunConfig persists desktop TUN preferences to client config.
+func (e *Engine) SetTunConfig(enabled bool, mtu int, strictRoute bool, bypassDomains []string) error {
+	if mtu < 576 || mtu > 9000 {
+		mtu = 1500
+	}
+	clean := make([]string, 0, len(bypassDomains))
+	for _, d := range bypassDomains {
+		d = strings.TrimSpace(strings.ToLower(d))
+		if d != "" {
+			clean = append(clean, d)
+		}
+	}
+	sr := strictRoute
+	e.mu.Lock()
+	e.config.TunEnabled = enabled
+	e.config.TunMTU = mtu
+	e.config.TunStrictRoute = &sr
+	e.config.TunBypassDomains = clean
+	e.mu.Unlock()
+	return e.SaveConfig()
+}
+
+// TunStack returns the configured TUN protocol stack ("mixed", "gvisor", "system"), defaulting to "mixed".
+func (e *Engine) TunStack() string {
+	e.mu.RLock()
+	s := strings.ToLower(strings.TrimSpace(e.config.TunStack))
+	e.mu.RUnlock()
+	switch s {
+	case "gvisor", "system", "mixed":
+		return s
+	default:
+		return "mixed"
+	}
+}
+
+// TunExcludeCIDRs returns user-configured route-exclude CIDRs for desktop TUN mode.
+func (e *Engine) TunExcludeCIDRs() []string {
+	e.mu.RLock()
+	out := append([]string(nil), e.config.TunExcludeCIDRs...)
+	e.mu.RUnlock()
+	return out
+}
+
+// SetTunAdvanced persists TUN stack mode ("mixed"/"gvisor"/"system") and route-exclude CIDRs.
+func (e *Engine) SetTunAdvanced(stack string, excludeCIDRs []string) error {
+	s := strings.ToLower(strings.TrimSpace(stack))
+	switch s {
+	case "gvisor", "system", "mixed":
+	default:
+		s = "mixed"
+	}
+	clean := make([]string, 0, len(excludeCIDRs))
+	for _, c := range excludeCIDRs {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			clean = append(clean, c)
+		}
+	}
+	e.mu.Lock()
+	e.config.TunStack = s
+	e.config.TunExcludeCIDRs = clean
+	e.mu.Unlock()
+	return e.SaveConfig()
+}
+
+// ExternalTunActive reports whether an external desktop TUN adapter is currently active.
+func (e *Engine) ExternalTunActive() bool {
+	return e.tunSuppressSysProxy.Load()
+}
+
+// SetExternalTunActive coordinates Engine's DNS bypass and WinINET system proxy state
+// with an external desktop TUN adapter (KestrelMaxService).
+func (e *Engine) SetExternalTunActive(active bool) {
+	e.tunSuppressSysProxy.Store(active)
+	e.SetDirectDNSBypass(active)
+
+	e.mu.RLock()
+	connected := e.state == StateConnected
+	mode := e.config.RouteMode
+	httpAddr := e.config.HTTPAddr
+	wasApplied := e.sysProxyApplied
+	e.mu.RUnlock()
+
+	if active {
+		if wasApplied {
+			_ = DisableAndRestoreSystemProxyFor(e.proxyBackupPath, httpAddr)
+			e.mu.Lock()
+			e.sysProxyApplied = false
+			e.mu.Unlock()
+			e.Logf("[TUN] System proxy suspended while TUN is active")
+		}
+		return
+	}
+
+	if connected && mode != RouteCore && !wasApplied {
+		if err := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); err != nil {
+			e.Logf("Failed to restore system proxy after TUN stopped: %v", err)
+		} else {
+			e.mu.Lock()
+			e.sysProxyApplied = true
+			e.mu.Unlock()
+			e.Logf("[TUN] System proxy restored (%s)", httpAddr)
+		}
+	}
 }
 
 // IsConnected returns whether the tunnel is active.
@@ -2099,6 +2242,14 @@ func (e *Engine) NodeHostIPv6s() []string {
 	return ips
 }
 
+// SetOnAutoConnectSuccess registers a callback invoked asynchronously when StartAutoConnectLoop
+// establishes a tunnel connection.
+func (e *Engine) SetOnAutoConnectSuccess(fn func()) {
+	e.autoConnMu.Lock()
+	e.onAutoConnectFn = fn
+	e.autoConnMu.Unlock()
+}
+
 // StartAutoConnectLoop runs a cancellable exponential-backoff auto-connect loop
 // so cold-start offline boots recover automatically once network connectivity arrives.
 func (e *Engine) StartAutoConnectLoop() {
@@ -2153,7 +2304,11 @@ func (e *Engine) runAutoConnectLoop(stopCh <-chan struct{}, wakeCh <-chan struct
 				e.autoConnStopCh = nil
 				e.autoConnWakeCh = nil
 			}
+			cb := e.onAutoConnectFn
 			e.autoConnMu.Unlock()
+			if cb != nil {
+				go cb()
+			}
 			return
 		}
 		if !recoveredDirty {
@@ -2265,7 +2420,7 @@ func (e *Engine) connectOnce(stopAuto bool) error {
 
 	e.Logf("Connected via [%s] (RTT=%dms, conns=%d)", st.Mode, st.RTTMs, st.ActiveConns)
 
-	if mode != RouteCore {
+	if mode != RouteCore && !e.tunSuppressSysProxy.Load() {
 		if err := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); err != nil {
 			e.Logf("Failed to enable system proxy: %v", err)
 		} else {
@@ -3097,8 +3252,15 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		tPref = "rtc"
 	}
 
+	tunEnabled, tunMTU, tunStrict, tunBypass := e.TunConfig()
 	out := map[string]any{
-		"version":          Version,
+		"version":            Version,
+		"tun_enabled":        tunEnabled,
+		"tun_mtu":            tunMTU,
+		"tun_strict_route":   tunStrict,
+		"tun_stack":          e.TunStack(),
+		"tun_bypass_domains": tunBypass,
+		"tun_exclude_cidrs":  e.TunExcludeCIDRs(),
 		"state":            string(state),
 		"last_err":         lastErr,
 		"switching_node":   switchingNode,
@@ -3162,6 +3324,13 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 	if fullCompat || tab == "overview" || tab == "" {
 		out["link_uri"] = e.LinkURI()
 		out["clash_yaml"] = e.ClashYAML()
+		if _, hasStreams := out["live_streams"]; !hasStreams {
+			streams := e.ActiveStreams()
+			if len(streams) > 5 {
+				streams = streams[:5]
+			}
+			out["live_streams"] = streams
+		}
 	}
 	return out
 }

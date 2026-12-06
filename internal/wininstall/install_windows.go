@@ -34,6 +34,12 @@ const (
 	createNoWindow   = 0x08000000
 	shcneAssocChange = 0x08000000
 	shcnfIDList      = 0x0000
+
+	MaxAppName         = "Kestrel Max"
+	MaxExeName         = "Kestrel-Max.exe"
+	MaxRunValueName    = "KestrelMax"
+	MaxUninstallSubKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\KestrelMax`
+	MaxSetupExeName    = "Kestrel-Max-Setup.exe"
 )
 
 var (
@@ -197,6 +203,90 @@ func QueryStatus(currentExe string) StatusSnapshot {
 		AutoStart:        IsAutoStartEnabled(),
 		StartMenuPresent: smErr == nil,
 	}
+}
+
+// DefaultMaxInstallDir returns the standard per-machine install directory (%ProgramFiles%\Kestrel Max).
+func DefaultMaxInstallDir() string {
+	base := os.Getenv("ProgramFiles")
+	if strings.TrimSpace(base) == "" {
+		base = `C:\Program Files`
+	}
+	return filepath.Join(base, MaxAppName)
+}
+
+// QueryMaxStatus inspects Kestrel Max installation state from HKLM Uninstall registry and current binary path.
+func QueryMaxStatus(currentExe string) StatusSnapshot {
+	if strings.TrimSpace(currentExe) == "" {
+		currentExe, _ = os.Executable()
+	}
+	installDir := DefaultMaxInstallDir()
+	installed := false
+	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, MaxUninstallSubKey, registry.QUERY_VALUE); err == nil {
+		if loc, _, gerr := k.GetStringValue("InstallLocation"); gerr == nil && strings.TrimSpace(loc) != "" {
+			installDir = loc
+			absCur, _ := filepath.Abs(currentExe)
+			absLoc, _ := filepath.Abs(loc)
+			if strings.EqualFold(filepath.Dir(absCur), absLoc) {
+				installed = true
+			}
+		}
+		_ = k.Close()
+	}
+	if !installed && strings.TrimSpace(currentExe) != "" {
+		absCur, _ := filepath.Abs(currentExe)
+		absDef, _ := filepath.Abs(DefaultMaxInstallDir())
+		if strings.EqualFold(filepath.Dir(absCur), absDef) {
+			installed = true
+		}
+	}
+	smLink := filepath.Join(startMenuProgramsDir(), "Kestrel Max.lnk")
+	_, smErr := os.Stat(smLink)
+	if !installed {
+		if commonAppData := os.Getenv("ProgramData"); strings.TrimSpace(commonAppData) != "" {
+			if _, err := os.Stat(filepath.Join(commonAppData, "Microsoft", "Windows", "Start Menu", "Programs", "Kestrel Max.lnk")); err == nil {
+				smErr = nil
+			}
+		}
+	}
+	return StatusSnapshot{
+		Installed:        installed,
+		InstallDir:       installDir,
+		CurrentExe:       currentExe,
+		AutoStart:        IsAutoStartEnabledNamed(MaxRunValueName),
+		StartMenuPresent: smErr == nil,
+	}
+}
+
+// LaunchMaxSetupUpgrade invokes Kestrel-Max-Setup.exe with silent upgrade arguments via ShellExecuteW("runas").
+func LaunchMaxSetupUpgrade(setupExe, installDir string) error {
+	if _, err := os.Stat(setupExe); err != nil {
+		return err
+	}
+	args := "--silent --launch"
+	if strings.TrimSpace(installDir) != "" {
+		args = fmt.Sprintf(`--silent --dir "%s" --launch`, installDir)
+	}
+	pShellExecuteW := shell32.NewProc("ShellExecuteW")
+	if pShellExecuteW.Find() == nil {
+		ret, _, callErr := pShellExecuteW.Call(
+			0,
+			uintptr(unsafe.Pointer(u16("runas"))),
+			uintptr(unsafe.Pointer(u16(setupExe))),
+			uintptr(unsafe.Pointer(u16(args))),
+			uintptr(unsafe.Pointer(u16(filepath.Dir(setupExe)))),
+			1, // SW_SHOWNORMAL
+		)
+		if ret > 32 {
+			return nil
+		}
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return callErr
+		}
+		return fmt.Errorf("ShellExecuteW failed with code %d", ret)
+	}
+	cmd := exec.Command(setupExe, "--silent", "--dir", installDir, "--launch")
+	cmd.Dir = filepath.Dir(setupExe)
+	return cmd.Start()
 }
 
 func startMenuProgramsDir() string {
@@ -388,24 +478,40 @@ func RefreshInstalledMetadata(exePath, version string) {
 
 // IsAutoStartEnabled reports whether HKCU Run contains KestrelPro.
 func IsAutoStartEnabled() bool {
+	return IsAutoStartEnabledNamed(RunValueName)
+}
+
+// IsAutoStartEnabledNamed reports whether HKCU Run contains the given value name.
+func IsAutoStartEnabledNamed(valueName string) bool {
+	if strings.TrimSpace(valueName) == "" {
+		valueName = RunValueName
+	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, RunSubKey, registry.QUERY_VALUE)
 	if err != nil {
 		return false
 	}
 	defer k.Close()
-	val, _, err := k.GetStringValue(RunValueName)
+	val, _, err := k.GetStringValue(valueName)
 	return err == nil && strings.TrimSpace(val) != ""
 }
 
 // SetAutoStart enables or disables Kestrel Pro startup with Windows (minimized to tray).
 func SetAutoStart(exePath string, enabled bool) error {
+	return SetAutoStartNamed(RunValueName, exePath, enabled)
+}
+
+// SetAutoStartNamed enables or disables startup with Windows for the specified HKCU Run value name.
+func SetAutoStartNamed(valueName, exePath string, enabled bool) error {
+	if strings.TrimSpace(valueName) == "" {
+		valueName = RunValueName
+	}
 	if !enabled {
 		k, err := registry.OpenKey(registry.CURRENT_USER, RunSubKey, registry.SET_VALUE)
 		if err != nil {
 			return nil
 		}
 		defer k.Close()
-		err = k.DeleteValue(RunValueName)
+		err = k.DeleteValue(valueName)
 		if errors.Is(err, registry.ErrNotExist) {
 			return nil
 		}
@@ -420,7 +526,7 @@ func SetAutoStart(exePath string, enabled bool) error {
 		return err
 	}
 	defer k.Close()
-	return k.SetStringValue(RunValueName, fmt.Sprintf(`"%s" -tray`, absExe))
+	return k.SetStringValue(valueName, fmt.Sprintf(`"%s" -tray`, absExe))
 }
 
 // StopRunningInstances gracefully asks existing Kestrel Pro windows to quit and terminates any stubborn leftovers.

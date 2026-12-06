@@ -1,0 +1,871 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const WM_APP_REFRESH: u32 = 0x8004;
+pub const WM_APP_QUIT: u32 = 0x8005;
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct RuleStats {
+    #[serde(alias = "builtin_domains", deserialize_with = "null_as_default")]
+    pub domain_rules: usize,
+    #[serde(alias = "builtin_cidrs", deserialize_with = "null_as_default")]
+    pub cn_cidrs: usize,
+    #[serde(deserialize_with = "null_as_default")]
+    pub custom_rules: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct NodeSummary {
+    #[serde(deserialize_with = "null_as_default")]
+    pub index: usize,
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub host: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub port: u16,
+    #[serde(deserialize_with = "null_as_default")]
+    pub sni: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub verify: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub transport: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub hop_range: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct DrainingNodeInfo {
+    #[serde(deserialize_with = "null_as_default")]
+    pub id: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub node_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_streams: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ActiveStreamInfo {
+    #[serde(deserialize_with = "null_as_default")]
+    pub id: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub source: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub target: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub action: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub started_at: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub duration_s: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub up_bytes: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TopUploadStat {
+    #[serde(deserialize_with = "null_as_default")]
+    pub target: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub hits: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub up_bytes: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct LogEntry {
+    #[serde(deserialize_with = "null_as_default")]
+    pub time: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChainProxyConfig {
+    #[serde(deserialize_with = "null_as_default")]
+    pub enabled: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub protocol: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub host: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub port: u16,
+    #[serde(deserialize_with = "null_as_default")]
+    pub username: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub password: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub remark: String,
+    pub block_udp: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TunStats {
+    #[serde(deserialize_with = "null_as_default")]
+    pub active: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub mtu: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tcp_conns: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub udp_conns: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_tcp: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_udp: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub dns_queries: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub packets_in: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub packets_out: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub fakeip_entries: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TunStatus {
+    #[serde(deserialize_with = "null_as_default")]
+    pub supported: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub service_state: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub service_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_enabled: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_active: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub adapter_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub adapter_ip: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub physical_iface: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub physical_gateway: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub stack_mode: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub effective_stack: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub last_error: String,
+    pub stats: Option<TunStats>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AppInstallStatus {
+    #[serde(deserialize_with = "null_as_default")]
+    pub installed: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub install_dir: String,
+    #[serde(rename = "auto_start", deserialize_with = "null_as_default")]
+    pub autostart: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct UpdateState {
+    #[serde(deserialize_with = "null_as_default")]
+    pub status: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub downloaded: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub pct: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ToastState {
+    #[serde(deserialize_with = "null_as_default")]
+    pub text: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub err: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub success: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct StatusSnapshot {
+    #[serde(deserialize_with = "null_as_default")]
+    pub version: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub last_err: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_transport: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub transport_pref: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub route_mode: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub rule_stats: RuleStats,
+    #[serde(deserialize_with = "null_as_default")]
+    pub hop_range: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub up_mbps: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down_mbps: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_conns: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_streams: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub auto_failover: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ping_ms: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub up_bps: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down_bps: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total_up: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total_down: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub sys_proxy: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub enable_ipv6: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub close_to_tray: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub socks_addr: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub http_addr: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub node_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub node_host: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub node_port: u16,
+    #[serde(deserialize_with = "null_as_default")]
+    pub sni: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_node: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub nodes: Vec<NodeSummary>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub draining_nodes: Vec<DrainingNodeInfo>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub chain_proxy: ChainProxyConfig,
+    #[serde(deserialize_with = "null_as_default")]
+    pub live_streams: Vec<ActiveStreamInfo>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub top_uploads: Vec<TopUploadStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub custom_rules: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub logs: Vec<LogEntry>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_enabled: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_mtu: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_strict_route: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_stack: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_bypass_domains: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tun_exclude_cidrs: Vec<String>,
+    pub tun: Option<TunStatus>,
+    pub app_install: Option<AppInstallStatus>,
+    pub update_state: Option<UpdateState>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub update_available: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub latest_version: String,
+    pub toast: Option<ToastState>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct NodePingResult {
+    #[serde(deserialize_with = "null_as_default")]
+    pub index: usize,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub rtt_ms: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub error: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Handshake {
+    ok: bool,
+    #[serde(default)]
+    addr: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    error: String,
+}
+
+pub struct CoreProcess {
+    child: Child,
+    pub addr: String,
+    pub token: String,
+}
+
+impl CoreProcess {
+    pub fn spawn() -> Result<Self, String> {
+        let exe = find_core_binary()?;
+        let pid = std::process::id().to_string();
+        let mut cmd = Command::new(&exe);
+        cmd.arg("-parent-pid")
+            .arg(pid)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动核心进程 {} 失败: {}", exe.display(), e))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法读取核心进程输出管道".to_string())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    return Err("核心进程意外提前退出，未返回控制端地址".to_string());
+                }
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        if Instant::now() > deadline {
+                            return Err("等待核心进程握手超时".to_string());
+                        }
+                        continue;
+                    }
+                    let hs: Handshake = serde_json::from_str(trimmed)
+                        .map_err(|e| format!("解析核心握手 JSON 失败: {} ({})", e, trimmed))?;
+                    if !hs.ok {
+                        return Err(if hs.error.is_empty() {
+                            "核心进程初始化失败".to_string()
+                        } else {
+                            hs.error
+                        });
+                    }
+                    return Ok(Self {
+                        child,
+                        addr: hs.addr,
+                        token: hs.token,
+                    });
+                }
+                Err(e) => return Err(format!("读取核心握手失败: {}", e)),
+            }
+        }
+    }
+}
+
+impl Drop for CoreProcess {
+    fn drop(&mut self) {
+        let _ = ureq::post(&format!("http://{}/api/app/quit", self.addr))
+            .set("X-Kestrel-Token", &self.token)
+            .timeout(Duration::from_millis(600))
+            .call();
+        let _ = self.child.stdin.take();
+        for _ in 0..50 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn find_core_binary() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            cands.push(dir.join("kestrel-max-core.exe"));
+            if let Some(p1) = dir.parent() {
+                if let Some(p2) = p1.parent() {
+                    cands.push(p2.join("dist").join("kestrel-max-core.exe"));
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join("kestrel-max-core.exe"));
+        cands.push(cwd.join("dist").join("kestrel-max-core.exe"));
+    }
+    for p in &cands {
+        if p.is_file() {
+            return Ok(p.clone());
+        }
+    }
+    Err("未找到 kestrel-max-core.exe（请确保它与 Kestrel-Max.exe 位于同一目录）".to_string())
+}
+
+#[derive(Default)]
+pub struct SharedState {
+    pub status: StatusSnapshot,
+    pub active_tab: String,
+    pub up_history: VecDeque<f32>,
+    pub down_history: VecDeque<f32>,
+    pub node_latencies: HashMap<usize, NodePingResult>,
+    pub local_toast: Option<(String, bool, Instant)>,
+    pub last_toast_seq: u64,
+    pub parse_error: Option<String>,
+}
+
+impl SharedState {
+    pub fn push_toast(&mut self, msg: impl Into<String>, err: bool) {
+        self.local_toast = Some((msg.into(), err, Instant::now() + Duration::from_secs(3)));
+    }
+}
+
+pub enum CoreCmd {
+    Refresh,
+    Post {
+        path: String,
+        body: Option<serde_json::Value>,
+        ok_msg: Option<String>,
+    },
+    PingNow,
+    PingNode(usize),
+    PingAllNodes,
+    CopyDiagnostic,
+    CopyNodeURI(usize),
+    ApplyUpdate,
+}
+
+#[cfg(windows)]
+fn post_hwnd_msg(hwnd_raw: isize, msg: u32) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    unsafe {
+        let _ = PostMessageW(
+            HWND(hwnd_raw as *mut std::ffi::c_void),
+            msg,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn post_hwnd_msg(_hwnd_raw: isize, _msg: u32) {}
+
+fn notify_hwnd(hwnd_raw: isize) {
+    post_hwnd_msg(hwnd_raw, WM_APP_REFRESH);
+}
+
+pub struct CoreClient {
+    pub shared: Arc<Mutex<SharedState>>,
+    pub ui_visible: Arc<AtomicBool>,
+    cmd_tx: Sender<CoreCmd>,
+}
+
+impl CoreClient {
+    pub fn start(addr: String, token: String, hwnd_raw: isize) -> Self {
+        let mut init = SharedState::default();
+        init.active_tab = "overview".to_string();
+        init.up_history = VecDeque::from(vec![0.0; 60]);
+        init.down_history = VecDeque::from(vec![0.0; 60]);
+        let shared = Arc::new(Mutex::new(init));
+        let ui_visible = Arc::new(AtomicBool::new(true));
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<CoreCmd>();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+
+        // Poll loop
+        {
+            let shared = Arc::clone(&shared);
+            let ui_visible = Arc::clone(&ui_visible);
+            let addr = addr.clone();
+            let token = token.clone();
+            thread::spawn(move || {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(4))
+                    .build();
+                loop {
+                    let visible = ui_visible.load(Ordering::Relaxed);
+                    let tab = if visible {
+                        shared
+                            .lock()
+                            .map(|s| s.active_tab.clone())
+                            .unwrap_or_else(|_| "overview".to_string())
+                    } else {
+                        "overview".to_string()
+                    };
+                    let url = format!("http://{}/api/status?tab={}", addr, tab);
+                    if let Ok(resp) = agent.get(&url).set("X-Kestrel-Token", &token).call() {
+                        if let Ok(text) = resp.into_string() {
+                            match serde_json::from_str::<StatusSnapshot>(&text) {
+                                Ok(snap) => {
+                                    if let Ok(mut st) = shared.lock() {
+                                        st.parse_error = None;
+                                        if st.up_history.len() >= 60 {
+                                            st.up_history.pop_front();
+                                        }
+                                        if st.down_history.len() >= 60 {
+                                            st.down_history.pop_front();
+                                        }
+                                        st.up_history.push_back(snap.up_bps as f32);
+                                        st.down_history.push_back(snap.down_bps as f32);
+                                        if let Some(t) = &snap.toast {
+                                            if t.seq > st.last_toast_seq {
+                                                st.last_toast_seq = t.seq;
+                                                st.push_toast(t.text.clone(), t.err);
+                                            }
+                                        }
+                                        st.status = snap;
+                                    }
+                                    if ui_visible.load(Ordering::Relaxed) {
+                                        notify_hwnd(hwnd_raw);
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut st) = shared.lock() {
+                                        let msg = format!("状态解析异常: {}", e);
+                                        if st.parse_error.as_deref() != Some(&msg) {
+                                            st.parse_error = Some(msg.clone());
+                                            st.push_toast(msg, true);
+                                        }
+                                    }
+                                    if ui_visible.load(Ordering::Relaxed) {
+                                        notify_hwnd(hwnd_raw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let wait_ms = if ui_visible.load(Ordering::Relaxed) { 900 } else { 5000 };
+                    let _ = wake_rx.recv_timeout(Duration::from_millis(wait_ms));
+                    while wake_rx.try_recv().is_ok() {}
+                }
+            });
+        }
+
+        // Command worker
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                Self::run_cmd_loop(addr, token, shared, cmd_rx, wake_tx, hwnd_raw);
+            });
+        }
+
+        Self {
+            shared,
+            ui_visible,
+            cmd_tx,
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let prev = self.ui_visible.swap(visible, Ordering::Relaxed);
+        if visible && !prev {
+            self.send(CoreCmd::Refresh);
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.ui_visible.load(Ordering::Relaxed)
+    }
+
+    pub fn send(&self, cmd: CoreCmd) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn post_empty(&self, path: &str) {
+        self.send(CoreCmd::Post {
+            path: path.to_string(),
+            body: None,
+            ok_msg: None,
+        });
+    }
+
+    pub fn post_json(&self, path: &str, body: serde_json::Value) {
+        self.send(CoreCmd::Post {
+            path: path.to_string(),
+            body: Some(body),
+            ok_msg: None,
+        });
+    }
+
+    fn run_cmd_loop(
+        addr: String,
+        token: String,
+        shared: Arc<Mutex<SharedState>>,
+        rx: Receiver<CoreCmd>,
+        wake_tx: Sender<()>,
+        hwnd_raw: isize,
+    ) {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(12))
+            .build();
+
+        let parse_err =
+            |res: Result<ureq::Response, ureq::Error>| -> Result<serde_json::Value, String> {
+                match res {
+                    Ok(r) => r
+                        .into_json::<serde_json::Value>()
+                        .map_err(|e| e.to_string()),
+                    Err(ureq::Error::Status(_, r)) => {
+                        let v = r.into_json::<serde_json::Value>().unwrap_or_default();
+                        let msg = v
+                            .get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("请求失败")
+                            .to_string();
+                        Err(msg)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                CoreCmd::Refresh => {
+                    let _ = wake_tx.send(());
+                }
+                CoreCmd::Post { path, body, ok_msg } => {
+                    let url = format!("http://{}{}", addr, path);
+                    let req = agent.post(&url).set("X-Kestrel-Token", &token);
+                    let res = match body {
+                        Some(v) => req.send_json(v),
+                        None => req.call(),
+                    };
+                    match parse_err(res) {
+                        Ok(_) => {
+                            if let Some(m) = ok_msg {
+                                if let Ok(mut st) = shared.lock() {
+                                    st.push_toast(m, false);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = shared.lock() {
+                                st.push_toast(e, true);
+                            }
+                        }
+                    }
+                    let _ = wake_tx.send(());
+                    notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::PingNow => {
+                    let url = format!("http://{}/api/ping", addr);
+                    let res = parse_err(agent.post(&url).set("X-Kestrel-Token", &token).call());
+                    if let Ok(mut st) = shared.lock() {
+                        match res {
+                            Ok(v) => {
+                                let rtt = v.get("rtt_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+                                let tr = v
+                                    .get("transport")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("rtc");
+                                st.push_toast(format!("测速延迟: {} ms ({})", rtt, tr), false);
+                            }
+                            Err(e) => st.push_toast(e, true),
+                        }
+                    }
+                    let _ = wake_tx.send(());
+                    notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::PingNode(idx) => {
+                    let url = format!("http://{}/api/nodes/ping", addr);
+                    let res = parse_err(
+                        agent
+                            .post(&url)
+                            .set("X-Kestrel-Token", &token)
+                            .send_json(serde_json::json!({ "index": idx })),
+                    );
+                    if let Ok(v) = res {
+                        if let Ok(pr) = serde_json::from_value::<NodePingResult>(v) {
+                            if let Ok(mut st) = shared.lock() {
+                                st.node_latencies.insert(pr.index, pr);
+                            }
+                        }
+                    }
+                    notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::PingAllNodes => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.push_toast("正在并发测速全部节点...", false);
+                    }
+                    notify_hwnd(hwnd_raw);
+                    let url = format!("http://{}/api/nodes/ping-all", addr);
+                    if let Ok(v) = parse_err(agent.post(&url).set("X-Kestrel-Token", &token).call())
+                    {
+                        if let Some(arr) = v.get("results").and_then(|x| x.as_array()) {
+                            if let Ok(mut st) = shared.lock() {
+                                for item in arr {
+                                    if let Ok(pr) =
+                                        serde_json::from_value::<NodePingResult>(item.clone())
+                                    {
+                                        st.node_latencies.insert(pr.index, pr);
+                                    }
+                                }
+                                st.push_toast("全部节点测速完成", false);
+                            }
+                        }
+                    }
+                    notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::CopyDiagnostic => {
+                    let url = format!("http://{}/api/diagnostic", addr);
+                    if let Ok(v) = parse_err(agent.post(&url).set("X-Kestrel-Token", &token).call())
+                    {
+                        if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(txt.to_string());
+                            }
+                            if let Ok(mut st) = shared.lock() {
+                                st.push_toast("诊断报告已复制到剪贴板", false);
+                            }
+                        }
+                    }
+                    notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::CopyNodeURI(idx) => {
+                    let url = format!("http://{}/api/nodes/qr?index={}", addr, idx);
+                    if let Ok(v) = parse_err(agent.get(&url).set("X-Kestrel-Token", &token).call()) {
+                        if let Some(uri) = v.get("uri").and_then(|x| x.as_str()) {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(uri.to_string());
+                            }
+                            if let Ok(mut st) = shared.lock() {
+                                st.push_toast("节点链接已复制到剪贴板", false);
+                            }
+                        }
+                    }
+                    notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::ApplyUpdate => {
+                    let url = format!("http://{}/api/update/apply", addr);
+                    match parse_err(agent.post(&url).set("X-Kestrel-Token", &token).call()) {
+                        Ok(_) => {
+                            if let Ok(mut st) = shared.lock() {
+                                st.push_toast("正在后台下载并校验更新安装包...", false);
+                            }
+                            notify_hwnd(hwnd_raw);
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = shared.lock() {
+                                st.push_toast(e, true);
+                            }
+                            notify_hwnd(hwnd_raw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_snapshot_handles_go_null_slices_and_pro_nodes() {
+        let raw = r#"{
+            "version": "v4.2.18",
+            "state": "disconnected",
+            "route_mode": "rule",
+            "rule_stats": {"builtin_domains": 12450, "builtin_cidrs": 5210, "custom_rules": 3},
+            "transport_pref": "rtc",
+            "active_node": -1,
+            "nodes": [
+                {"index": 0, "name": "4837", "host": "154.29.146.149", "port": 443, "sni": "mirrors.mit.edu", "transport": "tcp"},
+                {"index": 1, "name": "GIA", "host": "38.105.30.170", "port": 443, "sni": "ftp.tsukuba.wide.ad.jp", "transport": "tcp"}
+            ],
+            "draining_nodes": null,
+            "live_streams": null,
+            "top_uploads": null,
+            "custom_rules": null,
+            "logs": null,
+            "tun_enabled": false,
+            "tun_mtu": 1500,
+            "tun_strict_route": true,
+            "tun_stack": "mixed",
+            "tun_bypass_domains": null,
+            "tun_exclude_cidrs": ["192.168.50.0/24"],
+            "app_install": {"installed": false, "auto_start": true},
+            "tun": {
+                "supported": true,
+                "service_state": "not_installed",
+                "tun_active": false,
+                "effective_stack": "mixed",
+                "stats": null
+            }
+        }"#;
+        let snap: StatusSnapshot = serde_json::from_str(raw).expect("parse snapshot with nulls");
+        assert_eq!(snap.active_node, -1);
+        assert_eq!(snap.rule_stats.domain_rules, 12450);
+        assert_eq!(snap.rule_stats.cn_cidrs, 5210);
+        assert_eq!(snap.rule_stats.custom_rules, 3);
+        assert_eq!(snap.nodes.len(), 2);
+        assert_eq!(snap.nodes[0].name, "4837");
+        assert_eq!(snap.nodes[1].name, "GIA");
+        assert_eq!(snap.tun_stack, "mixed");
+        assert_eq!(snap.tun_exclude_cidrs, vec!["192.168.50.0/24"]);
+        assert!(snap.app_install.as_ref().unwrap().autostart);
+        assert_eq!(snap.tun.as_ref().unwrap().effective_stack, "mixed");
+        assert!(snap.draining_nodes.is_empty());
+        assert!(snap.custom_rules.is_empty());
+    }
+}

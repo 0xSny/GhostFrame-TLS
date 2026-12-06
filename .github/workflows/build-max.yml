@@ -1,0 +1,95 @@
+name: Build Windows Client (Kestrel-Max)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    env:
+      KSL_NO_SYSPROXY: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Audit Tracked Files for Secrets & Artifacts
+        shell: bash
+        run: |
+          if git ls-files | grep -E '(^|/)(client\.json|server\.json|0ghost\.json|sysproxy_backup\.json|deploy_record\.json|\.local/|\.ios-dist/|dist/)|\.(exe|ipa|syso|log)$'; then
+            echo "ERROR: Forbidden runtime config, secret path, or binary tracked in repository!"
+            exit 1
+          fi
+
+      - name: Verify Kestrel-Max Core Never Links gVisor
+        shell: pwsh
+        run: |
+          if (go list -deps ./cmd/kestrel-max | Select-String "gvisor.dev/gvisor") {
+            Write-Error "ERROR: kestrel-max-core unexpectedly links gvisor.dev/gvisor!"
+            exit 1
+          }
+
+      - name: Vet and Test Go & Rust Packages
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go vet ./cmd/kestrel-max ./cmd/kestrel-max-svc ./internal/netbind ./internal/wintun ./internal/tunsvc ./internal/winui ./internal/wininstall ./internal/tunstack ./internal/client
+          go test -count=1 ./internal/netbind ./internal/wintun ./internal/tunsvc ./internal/winui ./internal/wininstall
+          go test -count=1 ./scripts/pack_max_installer.go ./scripts/pack_max_installer_test.go
+          cargo check --manifest-path desktop-max/Cargo.toml
+          cargo test --manifest-path desktop-max/Cargo.toml
+          cargo check --manifest-path desktop-max-installer/Cargo.toml
+          cargo test --manifest-path desktop-max-installer/Cargo.toml
+
+      - name: Build Kestrel-Max Native GPU Client + Core + Privileged Service
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $REL_VER = "v" + (Get-Content VERSION -Raw).Trim()
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go run scripts/fetch_wintun.go
+          go build -tags wintun_embed -trimpath -ldflags="-s -w -H=windowsgui" -o dist/kestrel-max-svc.exe ./cmd/kestrel-max-svc
+          go build -trimpath -ldflags="-s -w -H=windowsgui -X ghostframe/internal/client.Version=${REL_VER}" -o dist/kestrel-max-core.exe ./cmd/kestrel-max
+          cargo build --release --manifest-path desktop-max/Cargo.toml
+          Copy-Item -Force desktop-max/target/release/kestrel-max.exe dist/Kestrel-Max.exe
+          cargo build --release --manifest-path desktop-max-installer/Cargo.toml
+          go run scripts/pack_max_installer.go -out dist/Kestrel-Max-Setup.exe
+          Copy-Item -Force dist/Kestrel-Max-Setup.exe "dist/Kestrel-Max-Setup-${REL_VER}-amd64.exe"
+          $hashTargets = @(
+            "dist/Kestrel-Max-Setup.exe",
+            "dist/Kestrel-Max-Setup-${REL_VER}-amd64.exe",
+            "dist/Kestrel-Max.exe",
+            "dist/kestrel-max-core.exe",
+            "dist/kestrel-max-svc.exe"
+          )
+          $sumLines = foreach ($f in $hashTargets) {
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            "$h  $([System.IO.Path]::GetFileName($f))"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path dist).Path "checksums.txt"), $sumLines, [System.Text.UTF8Encoding]::new($false))
+          Get-ChildItem dist/Kestrel-Max.exe, dist/kestrel-max-core.exe, dist/kestrel-max-svc.exe, dist/Kestrel-Max-Setup.exe, dist/checksums.txt | Select-Object Name, Length
+
+      - name: Upload Kestrel-Max Windows Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kestrel-Max-windows-amd64
+          path: |
+            dist/Kestrel-Max.exe
+            dist/kestrel-max-core.exe
+            dist/kestrel-max-svc.exe
+            dist/Kestrel-Max-Setup.exe
+            dist/Kestrel-Max-Setup-*-amd64.exe
+            dist/checksums.txt
+          if-no-files-found: error

@@ -40,15 +40,47 @@ var (
 	preferredMu        sync.RWMutex
 	preferredIface     string
 	directBindEnabled  atomic.Bool
+	windowsBindActive  atomic.Bool
 	outboundMark       atomic.Int32
 	physicalFamiliesFn = defaultPhysicalInterfaceFamilies
 
 	protectorMu     sync.RWMutex
 	socketProtector SocketProtector
+
+	winIfChangeMu sync.RWMutex
+	winIfChangeCb func()
 )
 
 func init() {
 	directBindEnabled.Store(true)
+}
+
+// SetWindowsBindActive enables or disables Windows physical interface socket binding (IP_UNICAST_IF).
+// Disabled by default so Kestrel Pro remains unchanged; Kestrel Max enables it on startup.
+func SetWindowsBindActive(active bool) {
+	windowsBindActive.Store(active)
+}
+
+// WindowsBindActive reports whether Windows physical interface socket binding is enabled.
+func WindowsBindActive() bool {
+	return windowsBindActive.Load()
+}
+
+// SetWindowsInterfaceChangeCallback registers an optional callback invoked when the default
+// physical interface changes on Windows.
+func SetWindowsInterfaceChangeCallback(fn func()) {
+	winIfChangeMu.Lock()
+	winIfChangeCb = fn
+	winIfChangeMu.Unlock()
+}
+
+func notifyWindowsInterfaceChanged() {
+	winIfChangeMu.RLock()
+	fn := winIfChangeCb
+	winIfChangeMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // SetSocketProtector registers (or clears with nil) a platform VPN socket protector.
@@ -290,7 +322,7 @@ func interfaceHasRoutableFamily(iface *net.Interface, wantV4 bool) bool {
 		case *net.IPAddr:
 			ip = v.IP
 		}
-		if !isRoutableUnicastIP(ip) {
+		if !isRoutableUnicastIP(ip) || IsFakeIP(ip) {
 			continue
 		}
 		if wantV4 && ip.To4() != nil {

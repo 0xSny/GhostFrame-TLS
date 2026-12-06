@@ -24,7 +24,7 @@ import (
 
 const (
 	DefaultConfigPath = "/etc/kestrel/server.json"
-	ReleaseRepo       = "Spittingjiu/Ghost"
+	ReleaseRepo       = "0xSny/Ghost"
 	SysctlConfPath    = "/etc/sysctl.d/99-ksl-rtc.conf"
 )
 

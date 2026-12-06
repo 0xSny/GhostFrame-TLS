@@ -25,6 +25,7 @@ const (
 	cmdTransRTC   = 1202
 	cmdTransTCP   = 1203
 	cmdToggleIPv6 = 1301
+	cmdToggleTun  = 1302
 	cmdNodeBase   = 2000
 )
 
@@ -154,15 +155,22 @@ func clamp01(v float32) float32 {
 
 type trayManager struct {
 	hwnd      uintptr
+	appName   string
+	tunCtrl   TunController
 	added     bool
 	icons     map[client.ConnState]uintptr
 	lastState client.ConnState
 	lastTip   string
 }
 
-func newTrayManager(hwnd uintptr) *trayManager {
+func newTrayManager(hwnd uintptr, appName string, tunCtrl TunController) *trayManager {
+	if appName == "" {
+		appName = "Kestrel Pro"
+	}
 	tm := &trayManager{
-		hwnd: hwnd,
+		hwnd:    hwnd,
+		appName: appName,
+		tunCtrl: tunCtrl,
 		icons: map[client.ConnState]uintptr{
 			client.StateDisconnected: CreateVectorIcon(client.StateDisconnected),
 			client.StateConnecting:   CreateVectorIcon(client.StateConnecting),
@@ -170,7 +178,7 @@ func newTrayManager(hwnd uintptr) *trayManager {
 			client.StateError:        CreateVectorIcon(client.StateError),
 		},
 	}
-	tm.addOrModify(client.StateDisconnected, "Kestrel Pro | 未连接")
+	tm.addOrModify(client.StateDisconnected, appName+" | 未连接")
 	return tm
 }
 
@@ -229,16 +237,16 @@ func (tm *trayManager) update(st map[string]any) {
 	switch state {
 	case client.StateConnected:
 		if ping > 0 {
-			tip = fmt.Sprintf("Kestrel Pro | 已连接 (%s %dms)\n节点: %s", mode, ping, node)
+			tip = fmt.Sprintf("%s | 已连接 (%s %dms)\n节点: %s", tm.appName, mode, ping, node)
 		} else {
-			tip = fmt.Sprintf("Kestrel Pro | 已连接 (%s)\n节点: %s", mode, node)
+			tip = fmt.Sprintf("%s | 已连接 (%s)\n节点: %s", tm.appName, mode, node)
 		}
 	case client.StateConnecting:
-		tip = fmt.Sprintf("Kestrel Pro | 正在连接 %s...", node)
+		tip = fmt.Sprintf("%s | 正在连接 %s...", tm.appName, node)
 	case client.StateError:
-		tip = "Kestrel Pro | 连接异常（点击查看日志）"
+		tip = fmt.Sprintf("%s | 连接异常（点击查看日志）", tm.appName)
 	default:
-		tip = "Kestrel Pro | 未连接（待机中）"
+		tip = fmt.Sprintf("%s | 未连接（待机中）", tm.appName)
 	}
 	tm.addOrModify(state, tip)
 }
@@ -287,11 +295,18 @@ func (tm *trayManager) showContextMenu(eng *client.Engine, onOpen func(), onImpo
 		runtime.KeepAlive(txt)
 	}
 
-	appendItem(hMenu, mfString, cmdOpen, "打开 Kestrel Pro 控制台")
+	appendItem(hMenu, mfString, cmdOpen, "打开 "+tm.appName+" 控制台")
 	if state == client.StateConnected || state == client.StateConnecting {
 		appendItem(hMenu, mfString, cmdToggle, "断开安全隧道")
 	} else {
 		appendItem(hMenu, mfString, cmdToggle, "连接安全隧道")
+	}
+	if tm.tunCtrl != nil {
+		tunFlags := uint32(mfString)
+		if tunEnabled, _ := st["tun_enabled"].(bool); tunEnabled {
+			tunFlags |= mfChecked
+		}
+		appendItem(hMenu, tunFlags, cmdToggleTun, "TUN 全局虚拟网卡模式")
 	}
 	appendItem(hMenu, mfSeparator, 0, "")
 
@@ -361,7 +376,7 @@ func (tm *trayManager) showContextMenu(eng *client.Engine, onOpen func(), onImpo
 	appendItem(hMenu, mfPopup, hNodes, "切换节点")
 	appendItem(hMenu, mfString, cmdImport, "从剪贴板导入节点 (ksl4://)")
 	appendItem(hMenu, mfSeparator, 0, "")
-	appendItem(hMenu, mfString, cmdQuit, "彻底退出 Kestrel Pro")
+	appendItem(hMenu, mfString, cmdQuit, "彻底退出 "+tm.appName)
 
 	var pt point
 	_, _, _ = pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -378,6 +393,9 @@ func (tm *trayManager) showContextMenu(eng *client.Engine, onOpen func(), onImpo
 			go func() {
 				_ = eng.SetAutoConnect(false)
 				eng.Disconnect()
+				if tm.tunCtrl != nil {
+					tm.tunCtrl.SyncEngineState()
+				}
 				onToast("已断开安全隧道", false)
 				onRefresh()
 			}()
@@ -386,7 +404,25 @@ func (tm *trayManager) showContextMenu(eng *client.Engine, onOpen func(), onImpo
 				if err := eng.Connect(); err != nil {
 					onToast("连接失败: "+err.Error(), true)
 				} else {
+					if tm.tunCtrl != nil {
+						tm.tunCtrl.SyncEngineState()
+					}
 					onToast("安全隧道已建立", false)
+				}
+				onRefresh()
+			}()
+		}
+	case cmd == cmdToggleTun:
+		if tm.tunCtrl != nil {
+			go func() {
+				cur, _, _, _ := eng.TunConfig()
+				next := !cur
+				if err := tm.tunCtrl.SetEnabled(next); err != nil {
+					onToast("TUN 切换失败: "+err.Error(), true)
+				} else if next {
+					onToast("TUN 全局虚拟网卡模式已开启", false)
+				} else {
+					onToast("已关闭 TUN 模式", false)
 				}
 				onRefresh()
 			}()
@@ -427,8 +463,14 @@ func (tm *trayManager) showContextMenu(eng *client.Engine, onOpen func(), onImpo
 			if err := eng.SetEnableIPv6(next); err != nil {
 				onToast("切换 IPv6 失败: "+err.Error(), true)
 			} else if next {
+				if tm.tunCtrl != nil {
+					tm.tunCtrl.SyncEngineState()
+				}
 				onToast("IPv6 双栈分流已开启", false)
 			} else {
+				if tm.tunCtrl != nil {
+					tm.tunCtrl.SyncEngineState()
+				}
 				onToast("IPv6 已关闭 (仅 IPv4 / 防泄露)", false)
 			}
 			onRefresh()
@@ -450,6 +492,9 @@ func (tm *trayManager) showContextMenu(eng *client.Engine, onOpen func(), onImpo
 				}
 				onToast("切换节点失败: "+err.Error(), true)
 			} else if wasUp {
+				if tm.tunCtrl != nil {
+					tm.tunCtrl.SyncEngineState()
+				}
 				onToast("已无损切换节点", false)
 			} else {
 				onToast("已切换节点", false)

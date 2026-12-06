@@ -16,18 +16,25 @@ import (
 
 const timerRefreshID = 1
 
-// RunOptions configures Kestrel Pro desktop UI startup behavior.
+// RunOptions configures Kestrel Pro / Max desktop UI startup behavior.
 type RunOptions struct {
-	StartHidden bool
+	StartHidden  bool
+	AppName      string
+	WindowClass  string
+	DarkTitleBar bool
+	HTMLTemplate string
+	TunCtrl      TunController
 }
 
 type appUI struct {
-	eng   *client.Engine
-	hwnd  uintptr
-	tray  *trayManager
-	uiSrv *uiServer
-	wv    *webView2Host
+	eng     *client.Engine
+	tunCtrl TunController
+	hwnd    uintptr
+	tray    *trayManager
+	uiSrv   *uiServer
+	wv      *webView2Host
 
+	bgColorRef uintptr
 	dpi        int32
 	hIcon      uintptr
 	wvRestarts int
@@ -67,10 +74,25 @@ func RunWithOptions(eng *client.Engine, opts RunOptions) error {
 		appIconOwned = true
 	}
 
+	appName := strings.TrimSpace(opts.AppName)
+	if appName == "" {
+		appName = "Kestrel Pro"
+	}
+	clsName := strings.TrimSpace(opts.WindowClass)
+	if clsName == "" {
+		clsName = windowClassName
+	}
+	bgColorRef := uintptr(0x00F9F6F4) // #F4F6F9 in Win32 BGR COLORREF
+	if opts.DarkTitleBar {
+		bgColorRef = 0x0017110B // #0B1117 in Win32 BGR COLORREF
+	}
+
 	app := &appUI{
-		eng:   eng,
-		dpi:   96,
-		hIcon: appIcon,
+		eng:        eng,
+		tunCtrl:    opts.TunCtrl,
+		bgColorRef: bgColorRef,
+		dpi:        96,
+		hIcon:      appIcon,
 	}
 	if !appIconOwned {
 		app.hIcon = 0 // shared module resource icon does not require DestroyIcon
@@ -80,6 +102,8 @@ func RunWithOptions(eng *client.Engine, opts RunOptions) error {
 	if err != nil {
 		return err
 	}
+	uiSrv.SetHTMLTemplate(opts.HTMLTemplate)
+	uiSrv.SetTunCtrl(opts.TunCtrl)
 	app.uiSrv = uiSrv
 	defer uiSrv.Close()
 
@@ -92,8 +116,8 @@ func RunWithOptions(eng *client.Engine, opts RunOptions) error {
 		activeAppMu.Unlock()
 	}()
 
-	clsPtr := utf16Ptr(windowClassName)
-	bgBrush, _, _ := pCreateSolidBrush.Call(0x00F9F6F4) // #F4F6F9 in Win32 BGR COLORREF
+	clsPtr := utf16Ptr(clsName)
+	bgBrush, _, _ := pCreateSolidBrush.Call(bgColorRef)
 	wcx := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		Style:         csHRedraw | csVRedraw,
@@ -123,7 +147,7 @@ func RunWithOptions(eng *client.Engine, opts RunOptions) error {
 		posY = uintptr(int32(sh-uintptr(winH)) / 2)
 	}
 
-	titlePtr := utf16Ptr("Kestrel Pro " + client.Version)
+	titlePtr := utf16Ptr(appName + " " + client.Version)
 	hwnd, _, err := pCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(clsPtr)),
@@ -161,13 +185,13 @@ func RunWithOptions(eng *client.Engine, opts RunOptions) error {
 		_, _, _ = pSetWindowPos.Call(hwnd, 0, posX, posY, uintptr(scaledW), uintptr(scaledH), swpNoZOrder)
 	}
 
-	applyLightWindowChrome(hwnd)
+	applyWindowChrome(hwnd, opts.DarkTitleBar)
 	if appIcon != 0 {
 		_, _, _ = pSendMessageW.Call(hwnd, wmSetIcon, iconBig, appIcon)
 		_, _, _ = pSendMessageW.Call(hwnd, wmSetIcon, iconSmall, appIcon)
 	}
 
-	app.tray = newTrayManager(hwnd)
+	app.tray = newTrayManager(hwnd, appName, opts.TunCtrl)
 	app.mountWebView2()
 
 	if opts.StartHidden {
@@ -256,7 +280,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if a.wvFailed != "" {
 			var rc rect
 			_, _, _ = pGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-			brush, _, _ := pCreateSolidBrush.Call(0x00F9F6F4)
+			brush, _, _ := pCreateSolidBrush.Call(a.bgColorRef)
 			_, _, _ = pFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), brush)
 			_, _, _ = pDeleteObject.Call(brush)
 		}
@@ -317,6 +341,9 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmQueryEndSession:
+		if a.tunCtrl != nil {
+			a.tunCtrl.Close()
+		}
 		if a.eng != nil {
 			a.eng.RestoreSystemProxySync()
 		}
@@ -324,6 +351,9 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	case wmEndSession:
 		if wParam != 0 {
+			if a.tunCtrl != nil {
+				a.tunCtrl.Close()
+			}
 			if a.eng != nil {
 				a.eng.RestoreSystemProxySync()
 			}
@@ -433,6 +463,9 @@ func (a *appUI) cleanup() {
 		if a.hIcon != 0 {
 			_, _, _ = pDestroyIcon.Call(a.hIcon)
 			a.hIcon = 0
+		}
+		if a.tunCtrl != nil {
+			a.tunCtrl.Close()
 		}
 		if a.eng != nil {
 			a.eng.Close()

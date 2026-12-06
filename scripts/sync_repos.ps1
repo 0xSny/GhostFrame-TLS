@@ -87,7 +87,7 @@ Assert-NoForbiddenFiles $TlsWork $false
 
 $requiredWorkflows = @(
     ".github\workflows\ci.yml",
-    ".github\workflows\build-client.yml",
+    ".github\workflows\build-max.yml",
     ".github\workflows\build-0ghost.yml",
     ".github\workflows\ios-dual-ipa.yml",
     ".github\workflows\release-dist.yml"

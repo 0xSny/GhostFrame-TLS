@@ -49,8 +49,12 @@ type updateUIState struct {
 // uiServer serves the Porcelain & Slate Light WebView2 UI over a strictly authenticated
 // 127.0.0.1 loopback listener and dispatches all mutating Engine calls off the Win32 UI thread.
 type uiServer struct {
-	eng         *client.Engine
-	hwnd        uintptr
+	eng           *client.Engine
+	tunCtrl       TunController
+	htmlTemplate  string
+	autostartName string
+	autostartExe  string
+	hwnd          uintptr
 	token       string
 	listener    net.Listener
 	srv         *http.Server
@@ -81,6 +85,10 @@ func generateSessionToken() (string, error) {
 }
 
 func startUIServer(eng *client.Engine, hwnd uintptr, onTraySync func()) (*uiServer, error) {
+	return startUIServerWithName(eng, hwnd, onTraySync, "")
+}
+
+func startUIServerWithName(eng *client.Engine, hwnd uintptr, onTraySync func(), autostartName string) (*uiServer, error) {
 	tok, err := generateSessionToken()
 	if err != nil {
 		return nil, fmt.Errorf("generate UI session token: %w", err)
@@ -90,13 +98,14 @@ func startUIServer(eng *client.Engine, hwnd uintptr, onTraySync func()) (*uiServ
 		return nil, fmt.Errorf("listen UI loopback: %w", err)
 	}
 	s := &uiServer{
-		eng:        eng,
-		hwnd:       hwnd,
-		token:      tok,
-		listener:   ln,
-		addr:       ln.Addr().String(),
-		onTraySync: onTraySync,
-		updState:   updateUIState{Status: "idle"},
+		eng:           eng,
+		hwnd:          hwnd,
+		token:         tok,
+		listener:      ln,
+		addr:          ln.Addr().String(),
+		onTraySync:    onTraySync,
+		autostartName: autostartName,
+		updState:      updateUIState{Status: "idle"},
 	}
 	s.srv = &http.Server{
 		Handler:           s,
@@ -139,6 +148,40 @@ func (s *uiServer) Token() string {
 
 func (s *uiServer) SetHWND(hwnd uintptr) {
 	s.hwnd = hwnd
+}
+
+func (s *uiServer) SetHTMLTemplate(tpl string) {
+	s.htmlTemplate = tpl
+}
+
+// StartHeadlessAPIServer starts the loopback authenticated JSON API server without
+// launching WebView2 or any Win32 window (used by Kestrel-Max native Rust GUI).
+func StartHeadlessAPIServer(eng *client.Engine, tunCtrl TunController, onQuit func()) (addr, token string, closeFn func(), err error) {
+	s, err := startUIServerWithName(eng, 0, nil, wininstall.MaxRunValueName)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if exe, eerr := os.Executable(); eerr == nil && exe != "" {
+		cand := filepath.Join(filepath.Dir(exe), "Kestrel-Max.exe")
+		if fi, serr := os.Stat(cand); serr == nil && !fi.IsDir() {
+			s.autostartExe = cand
+		} else {
+			s.autostartExe = exe
+		}
+	}
+	s.SetTunCtrl(tunCtrl)
+	s.SetQuitFn(onQuit)
+	return s.addr, s.token, s.Close, nil
+}
+
+func (s *uiServer) SetTunCtrl(ctrl TunController) {
+	s.tunCtrl = ctrl
+}
+
+func (s *uiServer) syncTun() {
+	if s.tunCtrl != nil {
+		s.tunCtrl.SyncEngineState()
+	}
 }
 
 func (s *uiServer) Close() {
@@ -220,7 +263,11 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		html := strings.Replace(indexHTMLTemplate, "__KESTREL_TOKEN__", s.token, 1)
+		tpl := indexHTMLTemplate
+		if s.htmlTemplate != "" {
+			tpl = s.htmlTemplate
+		}
+		html := strings.Replace(tpl, "__KESTREL_TOKEN__", s.token, 1)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(html))
 		return
@@ -306,12 +353,30 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAppInfo(w, r)
 	case "/api/app/install-system":
 		s.requirePost(w, r, s.handleInstallSystem)
+	case "/api/app/quit":
+		s.requirePost(w, r, s.handleAppQuit)
+	case "/api/power/wake":
+		s.requirePost(w, r, s.handlePowerWake)
 	case "/api/settings/autostart":
 		s.requirePost(w, r, s.handleSetAutostart)
 	case "/api/update/check":
 		s.requirePost(w, r, s.handleUpdateCheck)
 	case "/api/update/apply":
 		s.requirePost(w, r, s.handleUpdateApply)
+	case "/api/tun/status":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleTunStatus(w, r)
+	case "/api/tun/toggle":
+		s.requirePost(w, r, s.handleTunToggle)
+	case "/api/tun/service/install":
+		s.requirePost(w, r, s.handleTunServiceInstall)
+	case "/api/tun/service/uninstall":
+		s.requirePost(w, r, s.handleTunServiceUninstall)
+	case "/api/tun/settings":
+		s.requirePost(w, r, s.handleTunSettings)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found")
 	}
@@ -356,11 +421,23 @@ func (s *uiServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		st["latest_version"] = tag
 	}
 	if tab == "settings" {
-		st["app_install"] = wininstall.QueryStatus("")
+		var stApp wininstall.StatusSnapshot
+		if s.autostartName == wininstall.MaxRunValueName {
+			stApp = wininstall.QueryMaxStatus(s.autostartExe)
+		} else {
+			stApp = wininstall.QueryStatus(s.autostartExe)
+			if s.autostartName != "" {
+				stApp.AutoStart = wininstall.IsAutoStartEnabledNamed(s.autostartName)
+			}
+		}
+		st["app_install"] = stApp
 		st["update_state"] = s.snapshotUpdateState()
 	}
 	if t := s.currentToast(); t != nil {
 		st["toast"] = t
+	}
+	if s.tunCtrl != nil {
+		st["tun"] = s.tunCtrl.Status()
 	}
 	writeJSON(w, http.StatusOK, st)
 }
@@ -377,6 +454,7 @@ func (s *uiServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 			if s.switchSeq.Load() != seq {
 				return
 			}
+			s.syncTun()
 			s.setToastSuccess("安全隧道已建立")
 		}
 		s.notifyTray()
@@ -389,6 +467,7 @@ func (s *uiServer) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		_ = s.eng.SetAutoConnect(false)
 		s.eng.Disconnect()
+		s.syncTun()
 		s.setToast("已断开安全隧道", false)
 		s.notifyTray()
 	}()
@@ -453,8 +532,10 @@ func (s *uiServer) switchNodeAsync(idx int, importedCount int) {
 				return
 			}
 			if importedCount > 0 {
+				s.syncTun()
 				s.setToastSuccess(fmt.Sprintf("已导入 %d 个节点并热切换生效", importedCount))
 			} else if wasLive && s.eng.IsConnected() {
+				s.syncTun()
 				s.setToastSuccess("已无损切换节点（连接不断开）")
 			} else {
 				s.setToastSuccess("已切换并保存节点")
@@ -619,6 +700,7 @@ func (s *uiServer) handleSetRouteMode(w http.ResponseWriter, r *http.Request) {
 		if err := s.eng.SetRouteMode(targetMode); err != nil {
 			s.setToast("切换运行模式失败: "+err.Error(), true)
 		} else {
+			s.syncTun()
 			s.setToastSuccess("运行模式已切换: " + label)
 		}
 		s.notifyTray()
@@ -670,8 +752,10 @@ func (s *uiServer) handleSetIPv6(w http.ResponseWriter, r *http.Request) {
 		if err := s.eng.SetEnableIPv6(req.Enabled); err != nil {
 			s.setToast("切换 IPv6 失败: "+err.Error(), true)
 		} else if req.Enabled {
+			s.syncTun()
 			s.setToastSuccess("已开启 IPv6 双栈分流")
 		} else {
+			s.syncTun()
 			s.setToast("已关闭 IPv6 (防泄露纯 IPv4 模式)", false)
 		}
 		s.notifyTray()
@@ -680,6 +764,10 @@ func (s *uiServer) handleSetIPv6(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *uiServer) handleRebindProxy(w http.ResponseWriter, r *http.Request) {
+	if s.eng.ExternalTunActive() {
+		writeJSONError(w, http.StatusConflict, "TUN 全局模式运行中，已自动暂停 WinINET 系统代理以防双重转发")
+		return
+	}
 	go func() {
 		if err := s.eng.RebindSystemProxy(); err != nil {
 			s.setToast("重绑系统代理失败: "+err.Error(), true)
@@ -692,6 +780,10 @@ func (s *uiServer) handleRebindProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *uiServer) handleToggleSysProxy(w http.ResponseWriter, r *http.Request) {
+	if s.eng.ExternalTunActive() {
+		writeJSONError(w, http.StatusConflict, "TUN 全局模式运行中，已自动暂停 WinINET 系统代理以防双重转发")
+		return
+	}
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
@@ -737,6 +829,7 @@ func (s *uiServer) handleSetPorts(w http.ResponseWriter, r *http.Request) {
 		if err := s.eng.SetProxyPorts(req.SocksPort, req.HTTPPort); err != nil {
 			s.setToast("端口切换失败: "+err.Error(), true)
 		} else {
+			s.syncTun()
 			s.setToastSuccess(fmt.Sprintf("本地端口已热切换: SOCKS5 :%d / HTTP :%d", req.SocksPort, req.HTTPPort))
 		}
 		s.notifyTray()
@@ -1065,8 +1158,12 @@ func (s *uiServer) runUpdateCheck(silent bool) (*client.ClientReleaseInfo, error
 	s.updState.Error = ""
 	s.updMu.Unlock()
 
+	var updOpts client.UpdateCheckOptions
+	if s.autostartName == wininstall.MaxRunValueName {
+		updOpts.AssetName = client.ClientMaxSetupAssetName
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	info, err := s.eng.CheckClientUpdate(ctx, client.UpdateCheckOptions{})
+	info, err := s.eng.CheckClientUpdate(ctx, updOpts)
 	cancel()
 
 	s.updMu.Lock()
@@ -1095,10 +1192,19 @@ func (s *uiServer) runUpdateCheck(silent bool) (*client.ClientReleaseInfo, error
 }
 
 func (s *uiServer) handleAppInfo(w http.ResponseWriter, r *http.Request) {
+	var stApp wininstall.StatusSnapshot
+	if s.autostartName == wininstall.MaxRunValueName {
+		stApp = wininstall.QueryMaxStatus(s.autostartExe)
+	} else {
+		stApp = wininstall.QueryStatus(s.autostartExe)
+		if s.autostartName != "" {
+			stApp.AutoStart = wininstall.IsAutoStartEnabledNamed(s.autostartName)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"version":      client.Version,
-		"app_install":  wininstall.QueryStatus(""),
+		"app_install":  stApp,
 		"update_state": s.snapshotUpdateState(),
 	})
 }
@@ -1111,11 +1217,15 @@ func (s *uiServer) handleSetAutostart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	exe, _ := os.Executable()
-	if wininstall.IsInstalledBinary(exe) {
-		exe = wininstall.InstalledExePath()
+	exe := s.autostartExe
+	if exe == "" {
+		exe, _ = os.Executable()
+		if wininstall.IsInstalledBinary(exe) {
+			exe = wininstall.InstalledExePath()
+		}
 	}
-	if err := wininstall.SetAutoStart(exe, req.Enabled); err != nil {
+	valName := s.autostartName
+	if err := wininstall.SetAutoStartNamed(valName, exe, req.Enabled); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1126,7 +1236,7 @@ func (s *uiServer) handleSetAutostart(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
-		"auto_start": wininstall.IsAutoStartEnabled(),
+		"auto_start": wininstall.IsAutoStartEnabledNamed(valName),
 	})
 }
 
@@ -1231,11 +1341,17 @@ func (s *uiServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	s.updState.Error = ""
 	s.updMu.Unlock()
 
+	isMax := s.autostartName == wininstall.MaxRunValueName
 	s.setToast("正在从 GitHub 拉取 "+info.TagName+"...", false)
 	go func(rel *client.ClientReleaseInfo, exePath string) {
 		staged := exePath + ".new"
+		var updOpts client.UpdateCheckOptions
+		if isMax {
+			staged = filepath.Join(os.TempDir(), "Kestrel-Max-Setup-update.exe")
+			updOpts.AssetName = client.ClientMaxSetupAssetName
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		err := s.eng.DownloadAndVerifyClientUpdate(ctx, rel, staged, client.UpdateCheckOptions{}, func(dl, tot int64) {
+		err := s.eng.DownloadAndVerifyClientUpdate(ctx, rel, staged, updOpts, func(dl, tot int64) {
 			pct := 0
 			if tot > 0 {
 				pct = int((dl * 100) / tot)
@@ -1265,6 +1381,23 @@ func (s *uiServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		s.updState.Pct = 100
 		s.updMu.Unlock()
 
+		if isMax {
+			installDir := filepath.Dir(exePath)
+			if strings.TrimSpace(s.autostartExe) != "" {
+				installDir = filepath.Dir(s.autostartExe)
+			}
+			if err := wininstall.LaunchMaxSetupUpgrade(staged, installDir); err != nil {
+				s.updMu.Lock()
+				s.updState.Status = "error"
+				s.updState.Error = "启动安装更新程序失败: " + err.Error()
+				s.updMu.Unlock()
+				s.setToast("启动安装更新失败: "+err.Error(), true)
+				return
+			}
+			s.setToastSuccess("已校验 " + rel.TagName + "，正在由安装程序自动升级...")
+			return
+		}
+
 		if err := wininstall.ScheduleSelfReplaceAndRestart(staged, exePath, rel.TagName, os.Getpid(), nil); err != nil {
 			s.updMu.Lock()
 			s.updState.Status = "error"
@@ -1280,4 +1413,141 @@ func (s *uiServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}(info, curExe)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
+}
+
+func (s *uiServer) handleTunStatus(w http.ResponseWriter, _ *http.Request) {
+	if s.tunCtrl == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"supported": false})
+		return
+	}
+	st := s.tunCtrl.Status()
+	if st == nil {
+		st = map[string]any{}
+	}
+	st["ok"] = true
+	st["supported"] = true
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *uiServer) handleTunToggle(w http.ResponseWriter, r *http.Request) {
+	if s.tunCtrl == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前版本未启用 TUN 服务控制器")
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	go func() {
+		if err := s.tunCtrl.SetEnabled(req.Enabled); err != nil {
+			s.setToast("TUN 切换失败: "+err.Error(), true)
+		} else if req.Enabled {
+			s.setToastSuccess("TUN 全局虚拟网卡模式已开启")
+		} else {
+			s.setToast("已关闭 TUN 模式", false)
+		}
+		s.notifyTray()
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
+}
+
+func (s *uiServer) handleTunServiceInstall(w http.ResponseWriter, r *http.Request) {
+	if s.tunCtrl == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前版本未启用 TUN 服务控制器")
+		return
+	}
+	var req struct {
+		AutoEnable bool `json:"auto_enable"`
+	}
+	_ = decodeJSON(r, &req)
+	go func() {
+		if err := s.tunCtrl.InstallService(); err != nil {
+			s.setToast("服务安装失败: "+err.Error(), true)
+		} else {
+			if req.AutoEnable {
+				if err := s.tunCtrl.SetEnabled(true); err != nil {
+					s.setToast("服务已安装，但启动 TUN 失败: "+err.Error(), true)
+					s.notifyTray()
+					return
+				}
+				s.setToastSuccess("TUN 守护服务已安装并开启虚拟网卡")
+			} else {
+				s.setToastSuccess("TUN 守护服务已安装就绪，后续可无感切换")
+			}
+		}
+		s.notifyTray()
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
+}
+
+func (s *uiServer) handleTunServiceUninstall(w http.ResponseWriter, _ *http.Request) {
+	if s.tunCtrl == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前版本未启用 TUN 服务控制器")
+		return
+	}
+	go func() {
+		if err := s.tunCtrl.UninstallService(); err != nil {
+			s.setToast("卸载 TUN 服务失败: "+err.Error(), true)
+		} else {
+			s.setToast("已卸载 TUN 守护服务", false)
+		}
+		s.notifyTray()
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
+}
+
+func (s *uiServer) handleTunSettings(w http.ResponseWriter, r *http.Request) {
+	if s.tunCtrl == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前版本未启用 TUN 服务控制器")
+		return
+	}
+	var req struct {
+		MTU           int      `json:"mtu"`
+		StrictRoute   bool     `json:"strict_route"`
+		Stack         string   `json:"stack"`
+		BypassDomains []string `json:"bypass_domains"`
+		ExcludeCIDRs  []string `json:"exclude_cidrs"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.MTU < 576 || req.MTU > 9000 {
+		writeJSONError(w, http.StatusBadRequest, "MTU 范围需在 576-9000 之间")
+		return
+	}
+	stack := strings.ToLower(strings.TrimSpace(req.Stack))
+	switch stack {
+	case "", "mixed", "gvisor", "system":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "TUN 协议栈仅支持 mixed / gvisor / system")
+		return
+	}
+	if err := s.tunCtrl.UpdateOptions(req.MTU, req.StrictRoute, stack, req.BypassDomains, req.ExcludeCIDRs); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.setToastSuccess("TUN 网络参数已保存并应用")
+	s.notifyTray()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handlePowerWake(w http.ResponseWriter, _ *http.Request) {
+	go func() {
+		s.eng.OnSystemWake()
+		s.syncTun()
+		s.notifyTray()
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handleAppQuit(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		s.triggerQuit()
+	}()
 }

@@ -6,7 +6,7 @@ set -eu
 # verifies Ed25519 signature, version, arch, byte size, SHA-256, and tar entries
 # BEFORE extracting or stopping the running router service.
 
-DIST_REPO="${DIST_REPO:-Spittingjiu/Ghost}"
+DIST_REPO="${DIST_REPO:-0xSny/Ghost}"
 TAG="latest"
 MIRROR_PREFIX="${MIRROR_PREFIX:-}"
 PUBKEY_FILE="${KBOX_PUBKEY_FILE:-}"

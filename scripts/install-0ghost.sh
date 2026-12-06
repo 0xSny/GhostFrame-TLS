@@ -9,7 +9,7 @@ if [ -f "$BASE_DIR/install-kbox.sh" ]; then
 	exec sh "$BASE_DIR/install-kbox.sh" "$@"
 fi
 
-DIST_REPO="${DIST_REPO:-Spittingjiu/Ghost}"
+DIST_REPO="${DIST_REPO:-0xSny/Ghost}"
 MIRROR_PREFIX="${MIRROR_PREFIX:-}"
 for arg in "$@"; do
 	:

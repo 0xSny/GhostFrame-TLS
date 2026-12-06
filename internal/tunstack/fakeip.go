@@ -48,11 +48,331 @@ type FakeIPPool struct {
 	ring6     []uint64
 	ring6Pos  int
 
-	ipv6Enabled atomic.Bool
-	cachePath   string
-	dirty       bool
-	stopCh      chan struct{}
-	closeOnce   sync.Once
+	ipv6Enabled    atomic.Bool
+	bypassSuffixes []string
+	realIPToHost   map[string]realIPEntry
+	cachePath      string
+	dirty          bool
+	stopCh         chan struct{}
+	closeOnce      sync.Once
+}
+
+type realIPEntry struct {
+	domain    string
+	expiresAt time.Time
+}
+
+const (
+	realIPCacheTTL = 300 * time.Second
+	realIPCacheCap = 2048
+)
+
+var defaultDesktopBypassPatterns = []string{
+	// Windows NCSI (Network Connectivity Status Indicator)
+	"msftconnecttest.com",
+	"*.msftconnecttest.com",
+	"msftncsi.com",
+	"*.msftncsi.com",
+	"dns.msftncsi.com",
+
+	// NTP / Time Sync
+	"time.*.com",
+	"time.*.gov",
+	"time.*.edu.cn",
+	"time.*.apple.com",
+	"time-ios.apple.com",
+	"ntp.*.com",
+	"*.ntp.org.cn",
+	"pool.ntp.org",
+	"*.pool.ntp.org",
+	"time.windows.com",
+	"time.nist.gov",
+	"time.cloudflare.com",
+	"time.android.com",
+	"time.asia.apple.com",
+
+	// STUN / Voice / Gaming / P2P
+	"stun.*",
+	"stun.*.*",
+	"*.stun.*.*",
+	"*.stun.*.*.*",
+	"*.turn.*",
+	"localhost.ptlogin2.qq.com",
+	"localhost.sec.qq.com",
+	"*.srv.nintendo.net",
+	"*.stun.playstation.net",
+	"xbox.*.microsoft.com",
+	"*.xboxlive.com",
+	"*.battlenet.com.cn",
+	"*.wotgame.cn",
+	"*.wggames.cn",
+	"*.wowsgame.cn",
+	"*.wargaming.net",
+
+	// LAN / Local
+	"localhost",
+	"*.localhost",
+	"*.local",
+	"*.lan",
+	"*.home.arpa",
+	"*.internal",
+	"*.corp",
+	"*.intranet",
+	"*.localdomain",
+	"router.asus.com",
+	"miwifi.com",
+	"*.miwifi.com",
+}
+
+// SetBypassSuffixes configures domain patterns/suffixes (plus single-label hostnames) that should
+// bypass Fake-IP allocation and resolve via physical DNS when HandleDNSQueryWithBypass is used.
+func (p *FakeIPPool) SetBypassSuffixes(suffixes []string) {
+	clean := make([]string, 0, len(defaultDesktopBypassPatterns)+len(suffixes))
+	seen := make(map[string]struct{})
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.TrimSuffix(s, ".")
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		clean = append(clean, s)
+	}
+	for _, s := range defaultDesktopBypassPatterns {
+		add(s)
+	}
+	for _, s := range suffixes {
+		add(s)
+	}
+	p.mu.Lock()
+	p.bypassSuffixes = clean
+	p.mu.Unlock()
+}
+
+// matchDomainPattern matches host against a domain pattern supporting `*` glob wildcards,
+// leading-dot suffix patterns (e.g. `.local`), or exact/subdomain match.
+func matchDomainPattern(host, pattern string) bool {
+	if pattern == "" || host == "" {
+		return false
+	}
+	if strings.ContainsRune(pattern, '*') {
+		return wildcardMatch(pattern, host)
+	}
+	if strings.HasPrefix(pattern, ".") {
+		trimmed := strings.TrimPrefix(pattern, ".")
+		return host == trimmed || strings.HasSuffix(host, pattern)
+	}
+	return host == pattern || strings.HasSuffix(host, "."+pattern)
+}
+
+func wildcardMatch(pattern, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && pattern[pi] == s[si] {
+			pi++
+			si++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+// ShouldBypass reports whether domain is a local/LAN/NCSI/NTP/STUN/custom-bypass name that should not receive a Fake-IP.
+func (p *FakeIPPool) ShouldBypass(domain string) bool {
+	host := normalizeDomain(domain)
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || !strings.Contains(host, ".") {
+		return true
+	}
+	p.mu.RLock()
+	patterns := p.bypassSuffixes
+	p.mu.RUnlock()
+	if len(patterns) == 0 {
+		patterns = defaultDesktopBypassPatterns
+	}
+	for _, pat := range patterns {
+		if matchDomainPattern(host, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleDNSQueryWithBypass checks if the queried domain matches ShouldBypass; if so and upstreamResolver
+// is provided, it forwards the raw DNS query to upstreamResolver (real physical DNS) instead of allocating Fake-IP.
+func (p *FakeIPPool) HandleDNSQueryWithBypass(query []byte, upstreamResolver func([]byte) ([]byte, error)) ([]byte, bool) {
+	return p.HandleDNSQueryWithBypassCallback(query, upstreamResolver, nil)
+}
+
+// HandleDNSQueryWithBypassCallback extends HandleDNSQueryWithBypass by recording realIP -> domain
+// mappings from the physical DNS response and invoking onBypassIPs with any newly resolved
+// public routable unicast IPs so the TUN service can add host bypass routes.
+func (p *FakeIPPool) HandleDNSQueryWithBypassCallback(query []byte, upstreamResolver func([]byte) ([]byte, error), onBypassIPs func([]string)) ([]byte, bool) {
+	if len(query) < 12 {
+		return nil, false
+	}
+	if upstreamResolver != nil && binary.BigEndian.Uint16(query[4:6]) > 0 {
+		if name, nextOff, ok := parseDNSName(query, 12); ok && nextOff+4 <= len(query) {
+			if p.ShouldBypass(name) {
+				if resp, err := upstreamResolver(query); err == nil && len(resp) >= 12 {
+					ips := parseDNSAnswerIPs(resp)
+					if len(ips) > 0 {
+						p.RecordBypassIPs(name, ips)
+						if onBypassIPs != nil {
+							var pubIPs []string
+							for _, ip := range ips {
+								if isPublicBypassHostIP(ip) {
+									pubIPs = append(pubIPs, ip.String())
+								}
+							}
+							if len(pubIPs) > 0 {
+								onBypassIPs(pubIPs)
+							}
+						}
+					}
+					return resp, true
+				}
+			}
+		}
+	}
+	return p.HandleDNSQuery(query)
+}
+
+func isPublicBypassHostIP(ip net.IP) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
+		return false
+	}
+	return !IsFakeIP(ip)
+}
+
+// RecordBypassIPs records realIP -> domain reverse mappings with a 300s TTL (capped at 2048 entries).
+func (p *FakeIPPool) RecordBypassIPs(domain string, ips []net.IP) {
+	host := normalizeDomain(domain)
+	if host == "" || len(ips) == 0 {
+		return
+	}
+	now := time.Now()
+	exp := now.Add(realIPCacheTTL)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.realIPToHost == nil {
+		p.realIPToHost = make(map[string]realIPEntry, 128)
+	}
+	for _, ip := range ips {
+		if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || IsFakeIP(ip) {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		key := ip.String()
+		if _, exists := p.realIPToHost[key]; !exists && len(p.realIPToHost) >= realIPCacheCap {
+			for k, ent := range p.realIPToHost {
+				if now.After(ent.expiresAt) {
+					delete(p.realIPToHost, k)
+				}
+			}
+			for len(p.realIPToHost) >= realIPCacheCap {
+				for k := range p.realIPToHost {
+					delete(p.realIPToHost, k)
+					break
+				}
+			}
+		}
+		p.realIPToHost[key] = realIPEntry{
+			domain:    host,
+			expiresAt: exp,
+		}
+	}
+}
+
+// LookupRealIP resolves a previously recorded bypass real IP back to its domain name.
+func (p *FakeIPPool) LookupRealIP(ip net.IP) (string, bool) {
+	if ip == nil {
+		return "", false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	key := ip.String()
+	now := time.Now()
+	p.mu.RLock()
+	ent, ok := p.realIPToHost[key]
+	p.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if now.After(ent.expiresAt) {
+		p.mu.Lock()
+		if cur, exists := p.realIPToHost[key]; exists && now.After(cur.expiresAt) {
+			delete(p.realIPToHost, key)
+		}
+		p.mu.Unlock()
+		return "", false
+	}
+	return ent.domain, true
+}
+
+func parseDNSAnswerIPs(msg []byte) []net.IP {
+	if len(msg) < 12 {
+		return nil
+	}
+	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
+	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+	if anCount == 0 {
+		return nil
+	}
+	off := 12
+	for i := 0; i < qdCount; i++ {
+		_, nextOff, ok := parseDNSName(msg, off)
+		if !ok || nextOff+4 > len(msg) {
+			return nil
+		}
+		off = nextOff + 4
+	}
+	var ips []net.IP
+	for i := 0; i < anCount && off < len(msg); i++ {
+		_, nextOff, ok := parseDNSName(msg, off)
+		if !ok || nextOff+10 > len(msg) {
+			break
+		}
+		rrType := binary.BigEndian.Uint16(msg[nextOff : nextOff+2])
+		rdLen := int(binary.BigEndian.Uint16(msg[nextOff+8 : nextOff+10]))
+		rdataOff := nextOff + 10
+		if rdataOff+rdLen > len(msg) {
+			break
+		}
+		if rrType == 1 && rdLen == 4 {
+			ip := make(net.IP, 4)
+			copy(ip, msg[rdataOff:rdataOff+4])
+			ips = append(ips, ip)
+		} else if rrType == 28 && rdLen == 16 {
+			ip := make(net.IP, 16)
+			copy(ip, msg[rdataOff:rdataOff+16])
+			ips = append(ips, ip)
+		}
+		off = rdataOff + rdLen
+	}
+	return ips
 }
 
 // NewFakeIPPool constructs an in-memory bounded Fake-IP pool (safe for iOS 50MB NetworkExtension cap).

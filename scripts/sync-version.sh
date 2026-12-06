@@ -94,5 +94,14 @@ if android_gradle.exists():
         raise RuntimeError("failed to update Android versions in android/app/build.gradle.kts")
     android_gradle.write_text(gtext, encoding="utf-8", newline="\n")
 
+for rel in ("desktop-max/Cargo.toml", "desktop-max-installer/Cargo.toml"):
+    p = root / rel
+    if p.exists():
+        ctext = p.read_text(encoding="utf-8")
+        ctext, cc = re.subn(r'(?m)^(version\s*=\s*")[^"]*(")', rf'\g<1>{ver}\2', ctext, count=1)
+        if cc != 1:
+            raise RuntimeError(f"failed to update version in {rel}")
+        p.write_text(ctext, encoding="utf-8", newline="\n")
+
 print(f"Synced version -> VER={ver} BUILD={build_num} TAG={tag_ver}")
 PY

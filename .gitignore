@@ -6,6 +6,9 @@
 *.dylib
 *.syso
 *.payload.zlib
+internal/wintun/wintun_*.zlib
+desktop-max/target/
+desktop-max-installer/target/
 *-linux-*
 *.tar.gz
 /gft-client-gui

@@ -24,7 +24,7 @@ import (
 
 const (
 	// DefaultRuleBundleURL points to the public pure-binary distribution release artifact.
-	DefaultRuleBundleURL = "https://github.com/Spittingjiu/Ghost/releases/latest/download/rules_bundle.zlib"
+	DefaultRuleBundleURL = "https://github.com/0xSny/Ghost/releases/latest/download/rules_bundle.zlib"
 
 	ruleBundleMagic      = "KSLR"
 	ruleBundleVersion    = uint32(1)

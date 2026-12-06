@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	// DefaultClientReleaseRepo hosts pure-binary releases (redirected to 0xSny/Ghost on GitHub).
-	DefaultClientReleaseRepo = "Spittingjiu/Ghost"
+	// DefaultClientReleaseRepo hosts pure-binary releases (0xSny/Ghost on GitHub).
+	DefaultClientReleaseRepo = "0xSny/Ghost"
 	ClientWindowsAssetName   = "Kestrel-Pro-windows-amd64.exe"
+	ClientMaxSetupAssetName  = "Kestrel-Max-Setup.exe"
 	defaultGitHubAPIBase     = "https://api.github.com"
 	defaultGitHubWebBase     = "https://github.com"
 	maxClientBinaryBytes     = 64 << 20 // 64 MiB safety cap
@@ -177,14 +178,19 @@ func payloadToReleaseInfo(p githubReleasePayload, opts UpdateCheckOptions) (*Cli
 	if p.Draft || p.Prerelease || strings.TrimSpace(p.TagName) == "" {
 		return nil, false
 	}
-	var binURL, sumURL string
+	var binURL, sumURL, matchedName string
 	var binSize int64
 	for _, a := range p.Assets {
-		switch a.Name {
-		case opts.AssetName:
+		switch {
+		case a.Name == opts.AssetName:
 			binURL = a.URL
 			binSize = a.Size
-		case "checksums.txt":
+			matchedName = a.Name
+		case opts.AssetName == ClientMaxSetupAssetName && strings.HasPrefix(a.Name, "Kestrel-Max-Setup-") && strings.HasSuffix(a.Name, "-amd64.exe") && binURL == "":
+			binURL = a.URL
+			binSize = a.Size
+			matchedName = a.Name
+		case a.Name == "checksums.txt":
 			sumURL = a.URL
 		}
 	}
@@ -201,7 +207,7 @@ func payloadToReleaseInfo(p githubReleasePayload, opts UpdateCheckOptions) (*Cli
 		TagName:      tag,
 		Current:      opts.CurrentVersion,
 		HasUpdate:    CompareVersions(tag, opts.CurrentVersion) > 0,
-		AssetName:    opts.AssetName,
+		AssetName:    matchedName,
 		AssetSize:    binSize,
 		BinaryURL:    applyMirrorURL(opts.MirrorPrefix, binURL),
 		ChecksumURL:  applyMirrorURL(opts.MirrorPrefix, sumURL),
