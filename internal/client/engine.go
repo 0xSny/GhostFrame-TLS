@@ -23,7 +23,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.19"
+var Version = "v4.2.20"
 
 type ConnState string
 
@@ -1842,6 +1842,29 @@ func (e *Engine) dialDirectTrackedStream(resolvedDial, metricTarget string, firs
 	}, uint64(len(first))), ActionDirect, nil
 }
 
+// dialDirectWithPinnedFallback dials resolvedDial; when smart routing replaced a hostname dialTarget
+// with a cached CN CDN IP (pinned for up to smartRouteDirectCacheTTL) and that IP is unreachable,
+// it drops the stale smart-route entry and re-dials the hostname so fresh direct DNS picks a live edge.
+func (e *Engine) dialDirectWithPinnedFallback(resolvedDial, dialTarget, routeTarget, metricTarget string, first []byte) (gft.DataStream, RouteAction, error) {
+	st, act, err := e.dialDirectTrackedStream(resolvedDial, metricTarget, first)
+	if err == nil || act != ActionDirect || resolvedDial == dialTarget {
+		return st, act, err
+	}
+	dialHost, _ := splitHostPortSafe(dialTarget)
+	if dialHost == "" || net.ParseIP(dialHost) != nil {
+		return st, act, err
+	}
+	routeHost, _ := splitHostPortSafe(routeTarget)
+	if routeHost == "" {
+		routeHost = dialHost
+	}
+	if e.smartCache != nil {
+		e.smartCache.Delete(strings.ToLower(strings.TrimSuffix(routeHost, ".")))
+	}
+	e.Logf("[Route] Direct pinned IP %s unreachable (%v); re-resolving %s", resolvedDial, err, dialTarget)
+	return e.dialDirectTrackedStream(dialTarget, metricTarget, first)
+}
+
 // OpenTargetStreamWithRoute classifies routing using routeTarget (e.g. sniffed TLS SNI)
 // while opening the connection to dialTarget without local DNS leakage on known overseas hosts.
 func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first []byte) (gft.DataStream, RouteAction, error) {
@@ -1906,7 +1929,7 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 		return nil, ActionReject, errRouteRejected
 	}
 	if act == ActionDirect {
-		return e.dialDirectTrackedStream(resolvedDial, metricTarget, first)
+		return e.dialDirectWithPinnedFallback(resolvedDial, dialTarget, routeTarget, metricTarget, first)
 	}
 	proxyDial := selectProxyDialTarget(dialTarget, routeTarget)
 	var st gft.DataStream

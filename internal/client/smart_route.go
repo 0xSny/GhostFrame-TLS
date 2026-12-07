@@ -220,6 +220,16 @@ func (c *smartRouteCache) Clear() {
 	c.mu.Unlock()
 }
 
+// Delete drops the cached decision for host so the next lookup re-probes it.
+func (c *smartRouteCache) Delete(host string) {
+	c.mu.Lock()
+	if el, ok := c.entries[host]; ok {
+		c.lru.Remove(el)
+		delete(c.entries, host)
+	}
+	c.mu.Unlock()
+}
+
 var poisonedIPv4CIDRs = func() []*net.IPNet {
 	// Known GFW / Fake-IP / non-public ranges never valid as direct CN answers.
 	cidrs := []string{
