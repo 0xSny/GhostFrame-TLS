@@ -981,3 +981,132 @@ func TestRefreshPublicHostUpdatesChangedIPAndPreservesDomain(t *testing.T) {
 		t.Fatalf("domain PublicHost was altered: %q (err=%v)", c3.PublicHost, err)
 	}
 }
+
+type failReplySink struct {
+	done chan struct{}
+}
+
+func (f *failReplySink) SendUDPReply(uint16, string, []byte) error {
+	return gft.ErrSessionClosed
+}
+
+func (f *failReplySink) SessionDone() <-chan struct{} {
+	return f.done
+}
+
+func TestUDPManagerSweepAndClosedRefusal(t *testing.T) {
+	AllowPrivateTargets = true
+	defer func() { AllowPrivateTargets = false }()
+
+	dir := t.TempDir()
+	_, err := InitWithOptions(InitOptions{
+		ConfDir:      filepath.Join(dir, "conf"),
+		StateDir:     filepath.Join(dir, "state"),
+		Host:         "127.0.0.1",
+		Listen:       "127.0.0.1:0",
+		SNI:          "ftp.jaist.ac.jp",
+		CertMode:     "self_signed_90d",
+		FallbackMode: "builtin_blog",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(filepath.Join(dir, "conf", "server.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.closeAllSessions()
+
+	cid := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	sink := &failReplySink{done: make(chan struct{})}
+	mgr1, shared := srv.getOrCreateUDPManager(cid, sink)
+	if !shared || mgr1 == nil {
+		t.Fatalf("expected shared udpManager, got shared=%v mgr=%v", shared, mgr1)
+	}
+
+	// Sweep after a brief idle pause -> mgr1 must be closed and removed.
+	time.Sleep(15 * time.Millisecond)
+	srv.sweepUDPMgrs(5 * time.Millisecond)
+	if !mgr1.isClosed() {
+		t.Fatal("expected swept udpManager to be marked closed")
+	}
+
+	// Calling handleDatagramSink on the closed mgr1 must NOT allocate any UDP socket.
+	mgr1.handleDatagramSink(sink, 1, "127.0.0.1:53", []byte("ping"))
+	mgr1.mu.Lock()
+	leaked := len(mgr1.assocs)
+	mgr1.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("closed udpManager created %d sockets on late datagram", leaked)
+	}
+
+	// Subsequent getOrCreateUDPManager for the same cid must return a fresh active manager.
+	mgr2, _ := srv.getOrCreateUDPManager(cid, sink)
+	if mgr2 == nil || mgr2 == mgr1 || mgr2.isClosed() {
+		t.Fatalf("expected fresh active udpManager after sweep, got %v (closed=%v)", mgr2, mgr2 != nil && mgr2.isClosed())
+	}
+	mgr2.closeAll()
+}
+
+func TestReleaseBondSessionGraceChecksNumSessions(t *testing.T) {
+	dir := t.TempDir()
+	_, err := InitWithOptions(InitOptions{
+		ConfDir:      filepath.Join(dir, "conf"),
+		StateDir:     filepath.Join(dir, "state"),
+		Host:         "127.0.0.1",
+		Listen:       "127.0.0.1:0",
+		SNI:          "ftp.jaist.ac.jp",
+		CertMode:     "self_signed_90d",
+		FallbackMode: "builtin_blog",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(filepath.Join(dir, "conf", "server.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.closeAllSessions()
+
+	cid := [8]byte{9, 8, 7, 6, 5, 4, 3, 2}
+	ps := gft.NewParamStore(gft.DefaultParams())
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	sess1 := gft.NewSession(s1, false, ps, nil)
+	defer sess1.Close()
+
+	bg := srv.attachBondSession(cid, sess1)
+	if bg == nil || bg.NumSessions() != 1 {
+		t.Fatalf("expected 1 session in BondGroup, got %d", bg.NumSessions())
+	}
+
+	// Attach a second session, then release sess1: BondGroup must remain open with 1 session.
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	sess2 := gft.NewSession(s2, false, ps, nil)
+	defer sess2.Close()
+	bg2 := srv.attachBondSession(cid, sess2)
+	if bg2 != bg || bg.NumSessions() != 2 {
+		t.Fatalf("expected shared BondGroup with 2 sessions, got %d", bg.NumSessions())
+	}
+	srv.releaseBondSession(context.Background(), cid, bg, sess1)
+	if bg.IsClosed() || bg.NumSessions() != 1 {
+		t.Fatalf("expected BondGroup alive with 1 session after sess1 release, closed=%v num=%d", bg.IsClosed(), bg.NumSessions())
+	}
+
+	// Release sess2 with 0 streams: BondGroup must close immediately and be removed.
+	srv.releaseBondSession(context.Background(), cid, bg, sess2)
+	if !bg.IsClosed() {
+		t.Fatal("expected BondGroup to close immediately when last session releases with 0 streams")
+	}
+}

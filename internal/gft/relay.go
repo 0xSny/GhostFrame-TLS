@@ -123,6 +123,9 @@ func relayWithGrace(st DataStream, c net.Conn, idle, halfCloseGrace time.Duratio
 			})
 		} else {
 			_ = c.Close()
+			if err != nil {
+				_ = st.Close()
+			}
 		}
 	}()
 	go func() { // conn -> stream
@@ -139,6 +142,7 @@ func relayWithGrace(st DataStream, c net.Conn, idle, halfCloseGrace time.Duratio
 			})
 		} else {
 			_ = st.Close()
+			_ = c.Close()
 		}
 	}()
 	wg.Wait()

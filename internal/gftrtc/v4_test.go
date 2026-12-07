@@ -1666,3 +1666,21 @@ func TestEffectiveUDPSocketBufferPlatformDefaults(t *testing.T) {
 		t.Fatalf("EffectiveUDPSocketBuffer() in LowMemMode = %d, want %d", got, LowMemSocketBufSize)
 	}
 }
+
+func TestSmartBrutalCCBurstCapBelowFQFlowLimit(t *testing.T) {
+	now := time.Now()
+	srvCC := NewSmartBrutalCCForRole(0, false)
+	for round := 1; round <= 12; round++ {
+		ts := now.Add(time.Duration(round) * 60 * time.Millisecond)
+		srvCC.OnFeedback(5_000_000, 0.0, 40*time.Millisecond, 40*time.Millisecond, 0, ts)
+	}
+	srvCC.mu.Lock()
+	srvCC.refillTokensLocked(now.Add(800 * time.Millisecond))
+	budget := srvCC.tokenBudget
+	srvCC.mu.Unlock()
+
+	maxAllowed := float64(ccMaxBurstPackets * MaxUDPPayload)
+	if budget > maxAllowed+1.0 {
+		t.Fatalf("tokenBudget %.0f exceeds ccMaxBurstPackets*MaxUDPPayload (%.0f)", budget, maxAllowed)
+	}
+}

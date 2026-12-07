@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-max-installer"
-version = "4.2.20"
+version = "4.2.21"
 dependencies = [
  "flate2",
  "sha2",

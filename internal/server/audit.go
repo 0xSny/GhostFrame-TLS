@@ -110,6 +110,18 @@ func (a *Audit) SetBan(ip string, ban bool) bool {
 	return true
 }
 
+func (a *Audit) Count() int {
+	a.mu.Lock()
+	n := len(a.entries)
+	for ip := range a.banned {
+		if _, ok := a.entries[ip]; !ok {
+			n++
+		}
+	}
+	a.mu.Unlock()
+	return n
+}
+
 func (a *Audit) List() []AuditEntry {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -13,6 +13,7 @@ const (
 	ccClientMaxAutoBps     = 60_000_000.0 / 8.0  // 60 Mbps client Auto-Probe uplink cap (prevents broadband policing amplification)
 	ccMaxAutoBps           = 600_000_000.0 / 8.0 // 600 Mbps server downlink Auto-Probe sanity cap
 	ccPolicingLossWall     = 0.10                // >10% loss under client Auto-Probe signals physical uplink policing ceiling
+	ccMaxBurstPackets      = 48                  // strictly below Linux fq default flow_limit (100p)
 )
 
 type ccState uint8
@@ -49,6 +50,7 @@ type SmartBrutalCC struct {
 	// 60fps micro-burst pacer state
 	sliceDur      time.Duration
 	sliceNextAt   time.Time
+	lastTokenAt   time.Time
 	tokenBudget   float64
 	maxBurstCap   float64
 	frameOuterCap int
@@ -76,6 +78,7 @@ func NewSmartBrutalCCForRole(targetMbps int, isClient bool) *SmartBrutalCC {
 		roundStart:  now,
 		sliceDur:    randomFrameSlice(),
 		sliceNextAt: now,
+		lastTokenAt: now,
 	}
 	c.SetTargetMbps(targetMbps)
 	c.refillFrameSliceLocked(now)
@@ -368,25 +371,57 @@ func (c *SmartBrutalCC) effectiveRateLocked() float64 {
 	return rate
 }
 
+func (c *SmartBrutalCC) burstCapLocked(rate float64) float64 {
+	capBytes := rate * (16 * time.Millisecond).Seconds()
+	minCap := float64(MaxUDPPayload * 4)
+	maxCap := float64(MaxUDPPayload * ccMaxBurstPackets)
+	if capBytes < minCap {
+		capBytes = minCap
+	}
+	if capBytes > maxCap {
+		capBytes = maxCap
+	}
+	return capBytes
+}
+
 func (c *SmartBrutalCC) refillFrameSliceLocked(now time.Time) {
 	rate := c.effectiveRateLocked()
 	slice := randomFrameSlice()
-	// Recover tiny OS timer wakeup jitter (1-4ms) during continuous saturation without granting idle burst debt.
-	effSlice := slice
-	if !c.sliceNextAt.IsZero() {
-		if late := now.Sub(c.sliceNextAt); late > 0 && late <= slice {
-			effSlice += late
-		}
-	}
 	c.sliceDur = slice
 	c.sliceNextAt = now.Add(slice)
+	c.lastTokenAt = now
 	c.frameOuterCap = MinUDPPayloadJitter + mrand.IntN(MaxUDPPayload-MinUDPPayloadJitter+1)
-	grant := rate * effSlice.Seconds()
-	if grant < float64(MaxUDPPayload*2) {
-		grant = float64(MaxUDPPayload * 2)
+	c.maxBurstCap = c.burstCapLocked(rate)
+	if c.tokenBudget < c.maxBurstCap {
+		c.tokenBudget = c.maxBurstCap
 	}
-	c.maxBurstCap = grant * 2.0
-	c.tokenBudget += grant
+}
+
+func (c *SmartBrutalCC) refillTokensLocked(now time.Time) {
+	if c.sliceNextAt.IsZero() || now.After(c.sliceNextAt) || now.Equal(c.sliceNextAt) {
+		c.sliceDur = randomFrameSlice()
+		c.sliceNextAt = now.Add(c.sliceDur)
+		c.frameOuterCap = MinUDPPayloadJitter + mrand.IntN(MaxUDPPayload-MinUDPPayloadJitter+1)
+	}
+	if c.lastTokenAt.IsZero() {
+		c.lastTokenAt = now
+		c.maxBurstCap = c.burstCapLocked(c.effectiveRateLocked())
+		if c.tokenBudget < c.maxBurstCap {
+			c.tokenBudget = c.maxBurstCap
+		}
+		return
+	}
+	dt := now.Sub(c.lastTokenAt)
+	if dt <= 0 {
+		return
+	}
+	if dt > 32*time.Millisecond {
+		dt = 32 * time.Millisecond
+	}
+	c.lastTokenAt = now
+	rate := c.effectiveRateLocked()
+	c.maxBurstCap = c.burstCapLocked(rate)
+	c.tokenBudget += rate * dt.Seconds()
 	if c.tokenBudget > c.maxBurstCap {
 		c.tokenBudget = c.maxBurstCap
 	}
@@ -474,9 +509,7 @@ func (c *SmartBrutalCC) CanSend(inFlightBytes int, srtt time.Duration, now time.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if now.After(c.sliceNextAt) || now.Equal(c.sliceNextAt) {
-		c.refillFrameSliceLocked(now)
-	}
+	c.refillTokensLocked(now)
 	rate := c.effectiveRateLocked()
 	minRTTWin := srtt
 	if minRTTWin < 150*time.Millisecond {
@@ -492,9 +525,12 @@ func (c *SmartBrutalCC) CanSend(inFlightBytes int, srtt time.Duration, now time.
 	if c.tokenBudget >= float64(MaxUDPPayload) || c.tokenBudget > 0 {
 		return true, 0
 	}
-	w := c.sliceNextAt.Sub(now)
+	need := float64(MaxUDPPayload) - c.tokenBudget
+	w := time.Duration((need / rate) * float64(time.Second))
 	if w < time.Millisecond {
 		w = time.Millisecond
+	} else if w > 12*time.Millisecond {
+		w = 12 * time.Millisecond
 	}
 	return false, w
 }
@@ -514,9 +550,7 @@ func (c *SmartBrutalCC) AcquireSendSlot(inFlightBytes, pktBytes int, srtt time.D
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if now.After(c.sliceNextAt) || now.Equal(c.sliceNextAt) {
-		c.refillFrameSliceLocked(now)
-	}
+	c.refillTokensLocked(now)
 
 	rate := c.effectiveRateLocked()
 	minRTTWin := srtt
@@ -537,9 +571,12 @@ func (c *SmartBrutalCC) AcquireSendSlot(inFlightBytes, pktBytes int, srtt time.D
 		return true, c.tokenBudget < float64(MaxUDPPayload), 0
 	}
 
-	w := c.sliceNextAt.Sub(now)
+	deficit := need - c.tokenBudget
+	w := time.Duration((deficit / rate) * float64(time.Second))
 	if w < time.Millisecond {
 		w = time.Millisecond
+	} else if w > 12*time.Millisecond {
+		w = 12 * time.Millisecond
 	}
 	return false, false, w
 }

@@ -24,6 +24,8 @@ const (
 	bondTailCheckInterval = 1500 * time.Millisecond
 	bondTailMaxRetries    = 3
 	bondTailWatchMaxAge   = 20 * time.Second
+	bondNackMaxGapAge     = 12 * time.Second
+	bondNackMaxShift      = 4
 )
 
 var bondChunkPool = sync.Pool{
@@ -84,6 +86,7 @@ type BondOpenHandler func(s DataStream, target string, first []byte)
 // 32KB chunks across non-stalled TCP sockets to bypass single-flow CWND limits.
 type BondGroup struct {
 	mu             sync.Mutex
+	closed         bool
 	sessions       []*Session
 	streams        map[uint64]*BondedStream
 	linger         map[uint64]*BondedStream
@@ -110,6 +113,10 @@ func (g *BondGroup) AddSession(s *Session) {
 	}
 	s.SetBondHandler(g.HandleFrame)
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
 	for _, cur := range g.sessions {
 		if cur == s {
 			g.mu.Unlock()
@@ -118,6 +125,32 @@ func (g *BondGroup) AddSession(s *Session) {
 	}
 	g.sessions = append(g.sessions, s)
 	g.mu.Unlock()
+}
+
+// NumSessions returns the number of active carrier sessions in this BondGroup.
+func (g *BondGroup) NumSessions() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	n := len(g.sessions)
+	g.mu.Unlock()
+	return n
+}
+
+// IsClosed reports whether CloseAll has been called on this BondGroup.
+func (g *BondGroup) IsClosed() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	c := g.closed
+	g.mu.Unlock()
+	return c
+}
+
+func (g *BondGroup) isClosed() bool {
+	return g.IsClosed()
 }
 
 // RemoveSession removes s from active carriers and returns the remaining count.
@@ -282,9 +315,14 @@ func (g *BondGroup) CloseAll(err error) {
 		err = ErrSessionClosed
 	}
 	g.mu.Lock()
+	g.closed = true
 	toAbort := make([]*BondedStream, 0, len(g.streams)+len(g.linger))
 	for id, bs := range g.streams {
 		delete(g.streams, id)
+		if bs.orphanTimer != nil {
+			bs.orphanTimer.Stop()
+			bs.orphanTimer = nil
+		}
 		toAbort = append(toAbort, bs)
 	}
 	for id, bs := range g.linger {
@@ -449,25 +487,12 @@ func (g *BondGroup) finishLinger(bondID uint64, expect *BondedStream) {
 	expect.stopTailTimerLocked()
 	expect.freeSentLocked()
 	expect.mu.Unlock()
-	g.removeStream(bondID)
+	g.removeStreamIf(bondID, expect)
 }
 
-func (g *BondGroup) removeStream(bondID uint64) {
-	g.mu.Lock()
-	bs := g.streams[bondID]
-	delete(g.streams, bondID)
-	if lbs, ok := g.linger[bondID]; ok {
-		delete(g.linger, bondID)
-		if bs == nil {
-			bs = lbs
-		}
-	}
-	if bs != nil && bs.orphanTimer != nil {
-		bs.orphanTimer.Stop()
-		bs.orphanTimer = nil
-	}
+func (g *BondGroup) recordClosedLocked(bondID uint64) {
 	if _, exists := g.recentlyClosed[bondID]; !exists {
-		if len(g.closedRing) >= 512 {
+		if len(g.closedRing) >= 4096 {
 			evict := g.closedRing[0]
 			g.closedRing = g.closedRing[1:]
 			delete(g.recentlyClosed, evict)
@@ -475,7 +500,34 @@ func (g *BondGroup) removeStream(bondID uint64) {
 		g.closedRing = append(g.closedRing, bondID)
 		g.recentlyClosed[bondID] = struct{}{}
 	}
+}
+
+func (g *BondGroup) removeStream(bondID uint64) {
+	g.removeStreamIf(bondID, nil)
+}
+
+func (g *BondGroup) removeStreamIf(bondID uint64, expect *BondedStream) {
+	var abortOrphan *BondedStream
+	g.mu.Lock()
+	cur := g.streams[bondID]
+	if cur != nil && (expect == nil || cur == expect) {
+		delete(g.streams, bondID)
+		if cur.orphanTimer != nil {
+			cur.orphanTimer.Stop()
+			cur.orphanTimer = nil
+		}
+		if !cur.opened {
+			abortOrphan = cur
+		}
+	}
+	if lbs, ok := g.linger[bondID]; ok && (expect == nil || lbs == expect) {
+		delete(g.linger, bondID)
+	}
+	g.recordClosedLocked(bondID)
 	g.mu.Unlock()
+	if abortOrphan != nil {
+		abortOrphan.abort(ErrSessionClosed)
+	}
 }
 
 // getOrPrecreateForEarlyFrame returns an existing stream or pre-allocates an unopened
@@ -483,10 +535,18 @@ func (g *BondGroup) removeStream(bondID uint64) {
 // across distinct pooled TCP connections.
 func (g *BondGroup) getOrPrecreateForEarlyFrame(bondID uint64) *BondedStream {
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return nil
+	}
 	bs := g.streams[bondID]
 	if bs != nil || g.onOpen == nil {
 		g.mu.Unlock()
 		return bs
+	}
+	if _, lingering := g.linger[bondID]; lingering {
+		g.mu.Unlock()
+		return nil
 	}
 	if _, closed := g.recentlyClosed[bondID]; closed || len(g.streams) >= 4096 {
 		g.mu.Unlock()
@@ -583,6 +643,18 @@ func (g *BondGroup) HandleFrame(s *Session, cmd, flags byte, pl []byte) error {
 			return nil
 		}
 		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			return nil
+		}
+		if _, lingering := g.linger[bondID]; lingering {
+			g.mu.Unlock()
+			return nil
+		}
+		if _, closed := g.recentlyClosed[bondID]; closed {
+			g.mu.Unlock()
+			return nil
+		}
 		bs := g.streams[bondID]
 		if bs != nil && bs.opened {
 			g.mu.Unlock()
@@ -653,6 +725,8 @@ func (g *BondGroup) HandleFrame(s *Session, cmd, flags byte, pl []byte) error {
 		count := binary.BigEndian.Uint32(pl[12:16])
 		if bs := g.getStream(bondID); bs != nil {
 			bs.handleNack(seqStart, count)
+		} else if !g.isClosed() && s != nil {
+			_ = g.sendControl(s, CmdBondClose, CloseRST, bondID, 0)
 		}
 
 	case CmdBondClose:
@@ -661,13 +735,15 @@ func (g *BondGroup) HandleFrame(s *Session, cmd, flags byte, pl []byte) error {
 		}
 		bondID := binary.BigEndian.Uint64(pl[:8])
 		finalSeq := binary.BigEndian.Uint32(pl[8:12])
-		if bs := g.getOrPrecreateForEarlyFrame(bondID); bs != nil {
-			if flags == CloseRST {
+		if flags == CloseRST {
+			if bs := g.getStream(bondID); bs != nil {
 				bs.abort(ErrStreamReset)
 				g.removeStream(bondID)
-			} else {
-				bs.remoteClose(finalSeq)
 			}
+			return nil
+		}
+		if bs := g.getOrPrecreateForEarlyFrame(bondID); bs != nil {
+			bs.remoteClose(finalSeq)
 		}
 	}
 	return nil
@@ -752,6 +828,7 @@ type BondedStream struct {
 	ackTimer       *time.Timer
 	gapSinceNs     int64
 	lastNackSeq    uint32
+	nackAttempts   uint8
 	lastNackSentNs int64
 	nackTimer      *time.Timer
 	finKnown       bool
@@ -1038,24 +1115,57 @@ func (bs *BondedStream) onNackTimer() {
 	hasGap := len(bs.reorder) > 0 || (bs.finKnown && bs.recvNextSeq < bs.finSeq)
 	if !hasGap {
 		bs.gapSinceNs = 0
+		bs.nackAttempts = 0
 		bs.stopNackTimerLocked()
 		bs.mu.Unlock()
 		return
 	}
 	nowNs := time.Now().UnixNano()
+	if bs.gapSinceNs > 0 && nowNs-bs.gapSinceNs >= int64(bondNackMaxGapAge) {
+		bs.stopNackTimerLocked()
+		bs.mu.Unlock()
+		bs.abort(ErrStreamReset)
+		bs.g.removeStreamIf(bs.id, bs)
+		return
+	}
 	if bs.lastNackSeq == bs.recvNextSeq && nowNs-bs.lastNackSentNs < bondNackMinCooldownNs {
 		bs.armNackTimerLocked(bondGapTimerBackoff)
 		bs.mu.Unlock()
 		return
 	}
+	if bs.lastNackSeq != bs.recvNextSeq {
+		bs.nackAttempts = 0
+	}
+	shift := bs.nackAttempts
+	if shift > bondNackMaxShift {
+		shift = bondNackMaxShift
+	}
+	nextDelay := bondGapTimerBackoff << shift
+	if bs.nackAttempts < 255 {
+		bs.nackAttempts++
+	}
 	seqStart := bs.recvNextSeq
 	count := bs.missingRunLocked()
 	bs.lastNackSeq = seqStart
 	bs.lastNackSentNs = nowNs
-	bs.armNackTimerLocked(bondGapTimerBackoff)
 	bs.mu.Unlock()
 
-	_ = bs.g.sendBondNack(bs.id, seqStart, count)
+	err := bs.g.sendBondNack(bs.id, seqStart, count)
+	if err == ErrSessionClosed {
+		if bs.g.isClosed() {
+			bs.abort(ErrSessionClosed)
+			return
+		}
+		nextDelay = 500 * time.Millisecond
+	}
+
+	bs.mu.Lock()
+	if bs.aborted == nil && !bs.rEOF && (len(bs.reorder) > 0 || (bs.finKnown && bs.recvNextSeq < bs.finSeq)) {
+		bs.armNackTimerLocked(nextDelay)
+	} else {
+		bs.stopNackTimerLocked()
+	}
+	bs.mu.Unlock()
 }
 
 func (bs *BondedStream) pushChunk(seq uint32, data []byte) error {
@@ -1112,6 +1222,7 @@ func (bs *BondedStream) pushChunk(seq uint32, data []byte) error {
 		}
 	} else if headReady && len(bs.reorder) == 1 {
 		bs.gapSinceNs = 0
+		bs.nackAttempts = 0
 		bs.stopNackTimerLocked()
 	}
 
@@ -1297,9 +1408,11 @@ func (bs *BondedStream) Read(p []byte) (int, error) {
 			bs.buffered -= len(ent.b)
 			if len(bs.reorder) == 0 && !(bs.finKnown && bs.recvNextSeq < bs.finSeq) {
 				bs.gapSinceNs = 0
+				bs.nackAttempts = 0
 				bs.stopNackTimerLocked()
 			} else if _, nextOK := bs.reorder[bs.recvNextSeq]; !nextOK {
 				bs.gapSinceNs = time.Now().UnixNano()
+				bs.nackAttempts = 0
 				bs.armNackTimerLocked(bondGapTimerInit)
 			}
 			break

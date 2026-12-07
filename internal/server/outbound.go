@@ -416,9 +416,17 @@ type udpManager struct {
 	outbound    *FastOutbound
 	logger      *log.Logger
 	mu          sync.Mutex
+	closed      bool
 	assocs      map[uint16]*udpAssoc
 	lastUsed    atomic.Int64
 	done        chan struct{}
+}
+
+func (m *udpManager) isClosed() bool {
+	m.mu.Lock()
+	c := m.closed
+	m.mu.Unlock()
+	return c
 }
 
 func newUDPManager(defaultSink gft.UDPReplySink, perConn bool, outbound *FastOutbound, logger *log.Logger) *udpManager {
@@ -452,6 +460,10 @@ func (m *udpManager) handleDatagramSink(sink gft.UDPReplySink, id uint16, target
 	m.lastUsed.Store(now)
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	var evicted []*udpAssoc
 	assoc, ok := m.assocs[id]
 	if !ok {
@@ -528,16 +540,18 @@ func (m *udpManager) readLoop(a *udpAssoc) {
 			a.close()
 			return
 		}
-		now := time.Now().UnixNano()
-		a.lastSeen.Store(now)
-		m.lastUsed.Store(now)
 		rt := a.reply.Load()
 		if rt == nil || rt.sink == nil {
 			continue
 		}
 		// Do not exit readLoop on transient SendUDPReply error (e.g., mid port-hop or failover):
 		// keeping the outbound NAT socket alive preserves source IP:port across migrations.
-		_ = rt.sink.SendUDPReply(rt.id, addr.String(), buf[:n])
+		// Only refresh idle timers when a reply is actually accepted by a live session.
+		if rt.sink.SendUDPReply(rt.id, addr.String(), buf[:n]) == nil {
+			now := time.Now().UnixNano()
+			a.lastSeen.Store(now)
+			m.lastUsed.Store(now)
+		}
 	}
 }
 
@@ -588,12 +602,11 @@ func (m *udpManager) reclaimLoop() {
 }
 
 func (m *udpManager) closeAll() {
-	select {
-	case <-m.done:
-	default:
+	m.mu.Lock()
+	if !m.closed {
+		m.closed = true
 		close(m.done)
 	}
-	m.mu.Lock()
 	for id, a := range m.assocs {
 		delete(m.assocs, id)
 		a.close()

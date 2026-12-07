@@ -921,3 +921,151 @@ func TestBondVisionAdaptivePaddingPhases(t *testing.T) {
 		}
 	}
 }
+
+func TestBondLateDataDuringLingerDoesNotLeakPhantomNackTimer(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	srvGrp := NewBondGroup(func(st DataStream, target string, first []byte) {
+		_ = st.Close()
+	})
+	c0, s0 := net.Pipe()
+	srv0 := NewSession(s0, false, ps, nil)
+	cli0 := NewSession(c0, true, ps, nil)
+	srvGrp.AddSession(srv0)
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+	defer func() {
+		srvGrp.CloseAll(ErrSessionClosed)
+		cli0.Close()
+		srv0.Close()
+	}()
+
+	const bondID = uint64(9001)
+	bs := newBondedStream(srvGrp, bondID, "linger-test.example:443")
+	bs.opened = true
+	bs.wClosed = true
+	bs.rEOF = true
+	bs.sendSeq = 1
+	bs.ackedSeq = 0
+	bs.sentChunks[0] = sentBondChunk{b: []byte("unacked"), sess: srv0, sentAtNs: time.Now().UnixNano()}
+
+	srvGrp.mu.Lock()
+	srvGrp.streams[bondID] = bs
+	srvGrp.mu.Unlock()
+
+	// Move stream into linger (waiting for final ACK of seq 0).
+	srvGrp.retireOrLingerStream(bs)
+
+	// Late out-of-order CmdBondData(seq=1) arrives while bs is lingering:
+	// MUST NOT create a phantom stream or arm onNackTimer.
+	var pl [16]byte
+	binary.BigEndian.PutUint64(pl[:8], bondID)
+	binary.BigEndian.PutUint32(pl[8:12], 1)
+	copy(pl[12:], []byte("late"))
+	if err := srvGrp.HandleFrame(srv0, CmdBondData, 0, pl[:]); err != nil {
+		t.Fatalf("HandleFrame failed: %v", err)
+	}
+
+	srvGrp.mu.Lock()
+	_, inStreams := srvGrp.streams[bondID]
+	srvGrp.mu.Unlock()
+	if inStreams {
+		t.Fatal("late CmdBondData during linger recreated phantom stream in BondGroup.streams")
+	}
+
+	// Finish linger and verify stream is recorded in recentlyClosed and remains absent.
+	srvGrp.finishLinger(bondID, bs)
+	if err := srvGrp.HandleFrame(srv0, CmdBondData, 0, pl[:]); err != nil {
+		t.Fatalf("HandleFrame after finishLinger failed: %v", err)
+	}
+	srvGrp.mu.Lock()
+	_, inStreamsAfter := srvGrp.streams[bondID]
+	_, inClosed := srvGrp.recentlyClosed[bondID]
+	srvGrp.mu.Unlock()
+	if inStreamsAfter {
+		t.Fatal("late CmdBondData after finishLinger recreated phantom stream")
+	}
+	if !inClosed {
+		t.Fatal("expected bondID to be recorded in recentlyClosed")
+	}
+}
+
+func TestBondNackStopsOnClosedGroupAndGapTTL(t *testing.T) {
+	// 1. Closed BondGroup stops onNackTimer immediately instead of looping forever.
+	grp := NewBondGroup(nil)
+	bs := newBondedStream(grp, 9002, "nack-fuse.example:443")
+	bs.reorder[1] = bondBufEntry{b: []byte("oob")}
+	bs.gapSinceNs = time.Now().UnixNano()
+	grp.CloseAll(ErrSessionClosed)
+
+	bs.onNackTimer()
+	bs.mu.Lock()
+	aborted := bs.aborted
+	timerNil := bs.nackTimer == nil
+	bs.mu.Unlock()
+	if aborted == nil || !timerNil {
+		t.Fatalf("expected onNackTimer on closed BondGroup to abort stream and stop timer, aborted=%v timerNil=%v", aborted, timerNil)
+	}
+
+	// 2. Gap older than bondNackMaxGapAge aborts and removes stream.
+	grp2 := NewBondGroup(nil)
+	bs2 := newBondedStream(grp2, 9003, "nack-ttl.example:443")
+	grp2.mu.Lock()
+	grp2.streams[9003] = bs2
+	grp2.mu.Unlock()
+	bs2.reorder[1] = bondBufEntry{b: []byte("oob")}
+	bs2.gapSinceNs = time.Now().Add(-(bondNackMaxGapAge + time.Second)).UnixNano()
+
+	bs2.onNackTimer()
+	bs2.mu.Lock()
+	aborted2 := bs2.aborted
+	timerNil2 := bs2.nackTimer == nil
+	bs2.mu.Unlock()
+	if aborted2 != ErrStreamReset || !timerNil2 {
+		t.Fatalf("expected expired gap to abort with ErrStreamReset and clear timer, got err=%v timerNil=%v", aborted2, timerNil2)
+	}
+	if grp2.getStream(9003) != nil {
+		t.Fatal("expected expired stream to be removed from BondGroup")
+	}
+}
+
+func TestBondUnknownNackRepliesRST(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	c0, s0 := net.Pipe()
+	srv0 := NewSession(s0, false, ps, nil)
+	cli0 := NewSession(c0, true, ps, nil)
+	srvGrp := NewBondGroup(nil)
+	srvGrp.AddSession(srv0)
+
+	rstCh := make(chan uint64, 1)
+	cli0.SetBondHandler(func(_ *Session, cmd, flags byte, pl []byte) error {
+		if cmd == CmdBondClose && flags == CloseRST && len(pl) >= 8 {
+			rstCh <- binary.BigEndian.Uint64(pl[:8])
+		}
+		return nil
+	})
+
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+	defer func() {
+		srvGrp.CloseAll(ErrSessionClosed)
+		cli0.Close()
+		srv0.Close()
+	}()
+
+	var nackPl [16]byte
+	binary.BigEndian.PutUint64(nackPl[:8], 999999)
+	binary.BigEndian.PutUint32(nackPl[8:12], 0)
+	binary.BigEndian.PutUint32(nackPl[12:16], 1)
+	if err := cli0.writeFrame(CmdBondNack, 0, 0, nackPl[:], 0); err != nil {
+		t.Fatalf("writeFrame CmdBondNack failed: %v", err)
+	}
+
+	select {
+	case gotID := <-rstCh:
+		if gotID != 999999 {
+			t.Fatalf("expected CloseRST for bondID 999999, got %d", gotID)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for CmdBondClose(CloseRST) reply to unknown CmdBondNack")
+	}
+}

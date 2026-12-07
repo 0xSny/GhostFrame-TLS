@@ -31,7 +31,7 @@ import (
 )
 
 // Version is the canonical server build identifier (overridable via -ldflags -X).
-var Version = "v4.2.20"
+var Version = "v4.2.21"
 
 const (
 	MaxUDPAssocPerClient = 256
@@ -217,8 +217,8 @@ func (s *Server) writeRuntimeSnapshot() {
 		TotalDown:    st.DownTotal,
 		UpBps:        st.UpRate,
 		DownBps:      st.DownRate,
-		Sessions:     sc,
-		BlockedCount: len(s.audit.List()),
+		Sessions:     sc + int(s.rtcActive.Load()),
+		BlockedCount: s.audit.Count(),
 	}
 	b, _ := json.Marshal(snap)
 	_ = os.WriteFile(filepath.Join(s.cfg.StateDir, "stats.json"), b, 0o600)
@@ -561,18 +561,33 @@ func (s *Server) serveRTC(ctx context.Context, rs *gftrtc.RTCSession) {
 	defer s.rtcActive.Add(-1)
 	cid := rs.ClientID()
 	s.logger.Printf("rtc session opened ssrc=%08x cipher=%s", rs.SSRC(), rs.Stats().Cipher)
+	defer s.logger.Printf("rtc session closed ssrc=%08x", rs.SSRC())
 	rs.SetOnBytes(s.stats.Add)
-	mgr, shared := s.getOrCreateUDPManager(cid, rs)
+	var localMgr *udpManager
+	if cid == ([8]byte{}) {
+		localMgr = newUDPManager(rs, true, s.outbound, s.logger)
+		defer localMgr.closeAll()
+	}
 
 	rs.SetHandlers(
 		func(st *gftrtc.RTCStream, target string, first []byte) {
 			s.handleDataStream(st, target, first)
 		},
 		func(sink gft.UDPReplySink, id uint16, target string, data []byte) {
+			mgr := localMgr
+			if mgr == nil {
+				mgr, _ = s.getOrCreateUDPManager(cid, sink)
+			}
 			mgr.handleDatagramSink(sink, id, target, data)
 		},
 		func(_ gft.UDPReplySink, id uint16) {
-			mgr.handleClose(id)
+			mgr := localMgr
+			if mgr == nil {
+				mgr = s.getUDPManager(cid)
+			}
+			if mgr != nil {
+				mgr.handleClose(id)
+			}
 		},
 	)
 
@@ -581,9 +596,20 @@ func (s *Server) serveRTC(ctx context.Context, rs *gftrtc.RTCSession) {
 	case <-ctx.Done():
 		rs.Close()
 	}
-	if !shared {
-		mgr.closeAll()
+}
+
+func (s *Server) getUDPManager(clientID [8]byte) *udpManager {
+	if clientID == ([8]byte{}) {
+		return nil
 	}
+	s.udpMgrMu.Lock()
+	m := s.udpMgrs[clientID]
+	if m != nil && m.isClosed() {
+		delete(s.udpMgrs, clientID)
+		m = nil
+	}
+	s.udpMgrMu.Unlock()
+	return m
 }
 
 func (s *Server) getOrCreateUDPManager(clientID [8]byte, fallbackSink gft.UDPReplySink) (*udpManager, bool) {
@@ -593,7 +619,7 @@ func (s *Server) getOrCreateUDPManager(clientID [8]byte, fallbackSink gft.UDPRep
 	s.udpMgrMu.Lock()
 	defer s.udpMgrMu.Unlock()
 	m, ok := s.udpMgrs[clientID]
-	if !ok {
+	if !ok || m.isClosed() {
 		m = newUDPManager(fallbackSink, false, s.outbound, s.logger)
 		s.udpMgrs[clientID] = m
 	} else {
@@ -648,7 +674,7 @@ func (s *Server) attachBondSession(clientID [8]byte, sess *gft.Session) *gft.Bon
 		delete(s.bondGrace, clientID)
 	}
 	bg, ok := s.bondMgrs[clientID]
-	if !ok {
+	if !ok || bg.IsClosed() {
 		bg = gft.NewBondGroup(func(st gft.DataStream, target string, first []byte) {
 			s.handleDataStream(st, target, first)
 		})
@@ -663,16 +689,18 @@ func (s *Server) releaseBondSession(ctx context.Context, clientID [8]byte, bg *g
 	if bg == nil || sess == nil {
 		return
 	}
-	// Detach without immediately aborting active streams so transient client reconnects
-	// sharing the same clientID can attach within a brief 4s grace window.
+	// Hold bondMgrMu across RemoveSession so attachBondSession cannot attach a peer
+	// onto a BondGroup that is concurrently being retired and closed.
+	s.bondMgrMu.Lock()
 	rem := bg.RemoveSession(sess, false)
 	if rem != 0 {
+		s.bondMgrMu.Unlock()
 		return
 	}
-	s.bondMgrMu.Lock()
 	cur := s.bondMgrs[clientID]
 	if cur != bg {
 		s.bondMgrMu.Unlock()
+		bg.CloseAll(gft.ErrSessionClosed)
 		return
 	}
 	if bg.NumStreams() == 0 || ctx.Err() != nil {
@@ -688,10 +716,15 @@ func (s *Server) releaseBondSession(ctx context.Context, clientID [8]byte, bg *g
 	if prev, ok := s.bondGrace[clientID]; ok {
 		prev.Stop()
 	}
-	s.bondGrace[clientID] = time.AfterFunc(4*time.Second, func() {
+	var graceTimer *time.Timer
+	graceTimer = time.AfterFunc(4*time.Second, func() {
 		s.bondMgrMu.Lock()
+		if s.bondGrace[clientID] != graceTimer {
+			s.bondMgrMu.Unlock()
+			return
+		}
 		delete(s.bondGrace, clientID)
-		if s.bondMgrs[clientID] == bg && bg.NumStreams() >= 0 {
+		if s.bondMgrs[clientID] == bg && bg.NumSessions() == 0 {
 			delete(s.bondMgrs, clientID)
 			s.bondMgrMu.Unlock()
 			bg.CloseAll(gft.ErrSessionClosed)
@@ -699,6 +732,7 @@ func (s *Server) releaseBondSession(ctx context.Context, clientID [8]byte, bg *g
 		}
 		s.bondMgrMu.Unlock()
 	})
+	s.bondGrace[clientID] = graceTimer
 	s.bondMgrMu.Unlock()
 }
 
@@ -866,11 +900,24 @@ func (s *Server) serveTCPSession(ctx context.Context, conn net.Conn, ip string, 
 	})
 	sess.OnBytes = s.stats.Add
 
-	udpMgr, shared := s.getOrCreateUDPManager(clientID, sess)
+	var localMgr *udpManager
+	if clientID == ([8]byte{}) {
+		localMgr = newUDPManager(sess, true, s.outbound, s.logger)
+	}
 	sess.SetUDPHandler(func(_ *gft.Session, id uint16, target string, data []byte) {
-		udpMgr.handleDatagramSink(sess, id, target, data)
+		mgr := localMgr
+		if mgr == nil {
+			mgr, _ = s.getOrCreateUDPManager(clientID, sess)
+		}
+		mgr.handleDatagramSink(sess, id, target, data)
 	}, func(_ *gft.Session, id uint16) {
-		udpMgr.handleClose(id)
+		mgr := localMgr
+		if mgr == nil {
+			mgr = s.getUDPManager(clientID)
+		}
+		if mgr != nil {
+			mgr.handleClose(id)
+		}
 	})
 	if bondGrp := s.attachBondSession(clientID, sess); bondGrp != nil {
 		defer s.releaseBondSession(ctx, clientID, bondGrp, sess)
@@ -883,8 +930,8 @@ func (s *Server) serveTCPSession(ctx context.Context, conn net.Conn, ip string, 
 	s.smu.Unlock()
 	s.logger.Printf("tcp session %d opened from %s", id, ip)
 	runErr := sess.Run()
-	if !shared {
-		udpMgr.closeAll()
+	if localMgr != nil {
+		localMgr.closeAll()
 	}
 	sess.Close()
 	s.smu.Lock()
