@@ -490,3 +490,90 @@ func TestFakeIPBypassDNSReverseMapAndCallback(t *testing.T) {
 		t.Fatalf("expected callback with [13.107.4.52], got %v", gotBypass)
 	}
 }
+
+func TestFakeIPBlockStunBypass(t *testing.T) {
+	fp := NewFakeIPPool(64)
+
+	stunDomains := []string{
+		"stun.cloudflare.com",
+		"stun.l.google.com",
+		"global.stun.twilio.com",
+		"relay.turn.example.com",
+	}
+	reservedDomains := []string{
+		"msftconnecttest.com",
+		"www.msftconnecttest.com",
+		"localhost",
+		"printer.local",
+		"time.windows.com",
+		"foo.xboxlive.com",
+		"localhost.ptlogin2.qq.com",
+	}
+
+	// Default blockStunBypass = false: both STUN and reserved domains bypass.
+	for _, dom := range stunDomains {
+		if !fp.ShouldBypass(dom) {
+			t.Fatalf("default mode: expected %q to bypass Fake-IP", dom)
+		}
+	}
+	for _, dom := range reservedDomains {
+		if !fp.ShouldBypass(dom) {
+			t.Fatalf("default mode: expected reserved %q to bypass Fake-IP", dom)
+		}
+	}
+
+	// Record realIP mappings before enabling blockStunBypass.
+	fp.RecordBypassIPs("stun.cloudflare.com", []net.IP{net.IPv4(162, 159, 136, 1)})
+	fp.RecordBypassIPs("www.msftconnecttest.com", []net.IP{net.IPv4(13, 107, 4, 52)})
+
+	// Enable blockStunBypass = true (also verify custom suffixes are preserved).
+	fp.SetBypassSuffixes([]string{".corp.example"})
+	evicted := fp.SetBlockStunBypass(true)
+	if len(evicted) != 1 || evicted[0] != "162.159.136.1" {
+		t.Fatalf("expected evicted [162.159.136.1], got %v", evicted)
+	}
+	if _, ok := fp.LookupRealIP(net.IPv4(162, 159, 136, 1)); ok {
+		t.Fatal("expected STUN realIP mapping to be evicted")
+	}
+	if dom, ok := fp.LookupRealIP(net.IPv4(13, 107, 4, 52)); !ok || dom != "www.msftconnecttest.com" {
+		t.Fatalf("expected reserved realIP mapping preserved, got %q ok=%v", dom, ok)
+	}
+
+	for _, dom := range stunDomains {
+		if fp.ShouldBypass(dom) {
+			t.Fatalf("blockStunBypass=true: did not expect %q to bypass Fake-IP", dom)
+		}
+	}
+	for _, dom := range append(reservedDomains, "git.corp.example") {
+		if !fp.ShouldBypass(dom) {
+			t.Fatalf("blockStunBypass=true: expected %q to still bypass Fake-IP", dom)
+		}
+	}
+
+	// DNS query for stun.cloudflare.com must allocate Fake-IP (198.18.x.x) without calling physical DNS.
+	upstreamCalled := false
+	q := buildTestDNSQuery("stun.cloudflare.com", 1)
+	resp, ok := fp.HandleDNSQueryWithBypassDomainCallback(q, func(raw []byte) ([]byte, error) {
+		upstreamCalled = true
+		return raw, nil
+	}, nil)
+	if !ok || upstreamCalled || len(resp) < len(q)+16 {
+		t.Fatalf("expected Fake-IP response without physical DNS (ok=%v upstreamCalled=%v len=%d)", ok, upstreamCalled, len(resp))
+	}
+	ansIP := net.IP(resp[len(resp)-4:])
+	if !IsFakeIP(ansIP) {
+		t.Fatalf("expected 198.18.x.x Fake-IP for stun.cloudflare.com, got %s", ansIP)
+	}
+
+	// Verify SetBypassSuffixes after SetBlockStunBypass(true) keeps blockStunBypass=true effective.
+	fp.SetBypassSuffixes([]string{".corp.example", "dev.internal.net"})
+	if fp.ShouldBypass("stun.cloudflare.com") {
+		t.Fatal("expected SetBypassSuffixes to preserve blockStunBypass=true")
+	}
+
+	// Restore blockStunBypass = false.
+	fp.SetBlockStunBypass(false)
+	if !fp.ShouldBypass("stun.cloudflare.com") {
+		t.Fatal("expected SetBlockStunBypass(false) to restore STUN bypass")
+	}
+}

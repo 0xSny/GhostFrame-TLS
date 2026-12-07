@@ -392,3 +392,77 @@ func TestEnsureWebView2BrowserArgsAndTabScopedStatus(t *testing.T) {
 		t.Fatalf("/api/app/info returned %d", infoResp.StatusCode)
 	}
 }
+
+func TestUIServerNodeGroupsAndResidentialEndpoints(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
+	eng, err := client.NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	uri := (&gft.Link{
+		V: 4, Host: "edge.example.com", Port: 443, SNI: "edge.example.com",
+		PSK: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", Verify: "ca", Remark: "US-Front",
+	}).Encode()
+	if _, err := eng.ImportLink(uri, true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := startUIServer(eng, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	base := "http://" + srv.addr
+
+	post := func(path string, body any) map[string]any {
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(raw))
+		req.Header.Set("X-Kestrel-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s returned status %d", path, resp.StatusCode)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+
+	post("/api/nodes/groups/add", map[string]any{"name": "美国"})
+	post("/api/nodes/group", map[string]any{"index": 0, "group": "美国"})
+
+	imp := post("/api/residential/import", map[string]any{
+		"text":           "https://res.example.com:7161#Brea-Home",
+		"front_node_idx": 0,
+	})
+	nodeMap, _ := imp["node"].(map[string]any)
+	resID, _ := nodeMap["id"].(string)
+	if resID == "" {
+		t.Fatalf("expected residential id, got %+v", imp)
+	}
+
+	post("/api/residential/front", map[string]any{"id": resID, "front_node_idx": 0})
+	post("/api/residential/activate", map[string]any{"id": resID})
+
+	req, _ := http.NewRequest(http.MethodGet, base+"/api/status?tab=nodes", nil)
+	req.Header.Set("X-Kestrel-Token", srv.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	_ = resp.Body.Close()
+	if st["active_residential"] != resID {
+		t.Fatalf("expected active_residential=%q, got %v", resID, st["active_residential"])
+	}
+
+	post("/api/residential/delete", map[string]any{"id": resID})
+	post("/api/nodes/groups/delete", map[string]any{"name": "美国"})
+}

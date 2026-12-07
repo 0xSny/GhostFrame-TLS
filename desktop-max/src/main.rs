@@ -27,7 +27,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_F5,
+    VK_CONTROL, VK_ESCAPE, VK_F5,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -287,7 +287,7 @@ impl AppWindow {
     }
 
     fn paint(&mut self) {
-        let (st, up_hist, down_hist, lat_map, toast) = {
+        let (st, up_hist, down_hist, lat_map, res_lat_map, res_check_map, toast) = {
             let mut g = self.client.shared.lock().unwrap();
             let toast = if let Some((m, e, until)) = &g.local_toast {
                 if Instant::now() < *until {
@@ -304,6 +304,8 @@ impl AppWindow {
                 g.up_history.clone(),
                 g.down_history.clone(),
                 g.node_latencies.clone(),
+                g.res_latencies.clone(),
+                g.res_checks.clone(),
                 toast,
             )
         };
@@ -318,6 +320,8 @@ impl AppWindow {
             &up_hist,
             &down_hist,
             &lat_map,
+            &res_lat_map,
+            &res_check_map,
             toast.as_ref(),
         );
     }
@@ -525,6 +529,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let vk = wparam.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                if vk == VK_ESCAPE.0 && app.ui.res_check_modal.is_some() {
+                    app.ui.res_check_modal = None;
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
                 if vk == VK_F5.0 {
                     app.client.send(CoreCmd::Refresh);
                     return LRESULT(0);

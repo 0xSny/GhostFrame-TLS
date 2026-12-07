@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -57,5 +58,59 @@ func TestEmbeddedWintunPayloadHashIfPresent(t *testing.T) {
 	got := hex.EncodeToString(sum[:])
 	if !strings.EqualFold(got, ExpectedWintunAMD64SHA256) {
 		t.Fatalf("wintun sha256 mismatch: got %s want %s", got, ExpectedWintunAMD64SHA256)
+	}
+}
+
+func TestRemoveDynamicBypassRoutesByDomain(t *testing.T) {
+	origAdd := addRouteFn
+	origDel := deleteRouteFn
+	origSave := saveTunStateFn
+	defer func() {
+		addRouteFn = origAdd
+		deleteRouteFn = origDel
+		saveTunStateFn = origSave
+	}()
+
+	var deletedCIDRs []string
+	addRouteFn = func(uint64, *net.IPNet, net.IP, uint32) error { return nil }
+	deleteRouteFn = func(_ uint64, dst *net.IPNet, _ net.IP) error {
+		deletedCIDRs = append(deletedCIDRs, dst.String())
+		return nil
+	}
+	saveTunStateFn = func(*persistedTunState) {}
+
+	st := &persistedTunState{
+		PhysLUID: 12345,
+		PhysGW4:  "192.168.1.1",
+	}
+
+	// Static routes (LAN + proxy server + exclude CIDR), including 1.1.1.1 which a STUN domain might also resolve to.
+	AddBypassRoutes(st, []string{"192.168.0.0/16", "1.1.1.1", "8.8.8.8/32"})
+	// Pure STUN dynamic IP -> must be removed.
+	AddDynamicBypassRoutesForDomain(st, "stun.cloudflare.com", []string{"162.159.136.1"})
+	// STUN resolving to static proxy IP -> must NOT be removed.
+	AddDynamicBypassRoutesForDomain(st, "stun.l.google.com", []string{"1.1.1.1"})
+	// Shared IP between STUN and non-STUN domain -> must NOT be removed.
+	AddDynamicBypassRoutesForDomain(st, "www.msftconnecttest.com", []string{"13.107.4.52"})
+	AddDynamicBypassRoutesForDomain(st, "stun.shared.example", []string{"13.107.4.52"})
+
+	removed := RemoveDynamicBypassRoutesByDomain(st, func(dom string) bool {
+		return strings.HasPrefix(dom, "stun.")
+	})
+	if removed != 1 {
+		t.Fatalf("expected 1 removed route, got %d (deleted=%v)", removed, deletedCIDRs)
+	}
+	if len(deletedCIDRs) != 1 || deletedCIDRs[0] != "162.159.136.1/32" {
+		t.Fatalf("expected deleted [162.159.136.1/32], got %v", deletedCIDRs)
+	}
+
+	joined := strings.Join(st.BypassRoutes, ",")
+	for _, keep := range []string{"192.168.0.0/16", "1.1.1.1/32", "8.8.8.8/32", "13.107.4.52/32"} {
+		if !strings.Contains(joined, keep) {
+			t.Fatalf("expected %s to be preserved in BypassRoutes=%v", keep, st.BypassRoutes)
+		}
+	}
+	if strings.Contains(joined, "162.159.136.1/32") {
+		t.Fatalf("expected 162.159.136.1/32 removed from BypassRoutes=%v", st.BypassRoutes)
 	}
 }

@@ -60,7 +60,53 @@ type Router struct {
 	proxyHits       atomic.Uint64
 	rejectHits      atomic.Uint64
 	enableIPv6      atomic.Bool
+	blockStunBypass atomic.Bool
 	nodeBypassHosts atomic.Pointer[map[string]struct{}]
+}
+
+var stunRulePatterns = []string{
+	"stun.*",
+	"stun.*.*",
+	"*.stun.*.*",
+	"*.stun.*.*.*",
+	"*.turn.*",
+}
+
+func wildcardMatchHost(pattern, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && pattern[pi] == s[si] {
+			pi++
+			si++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+func isStunBypassHost(hostLower string) bool {
+	if hostLower == "" {
+		return false
+	}
+	for _, pat := range stunRulePatterns {
+		if wildcardMatchHost(pat, hostLower) {
+			return true
+		}
+	}
+	return false
 }
 
 var privateIPv4CIDRs = []string{
@@ -196,6 +242,16 @@ func (r *Router) SetEnableIPv6(on bool) {
 // IPv6Enabled reports whether IPv6 routing is currently enabled.
 func (r *Router) IPv6Enabled() bool {
 	return r.enableIPv6.Load()
+}
+
+// SetBlockStunBypass toggles whether WebRTC/STUN/TURN domains are forced through the proxy in Rule mode.
+func (r *Router) SetBlockStunBypass(on bool) {
+	r.blockStunBypass.Store(on)
+}
+
+// BlockStunBypass reports whether STUN/TURN domains are forced through the proxy in Rule mode.
+func (r *Router) BlockStunBypass() bool {
+	return r.blockStunBypass.Load()
 }
 
 // SetCompactBundle atomically swaps the zero-pointer 64-bit hash rule index at runtime.
@@ -428,6 +484,9 @@ func (r *Router) evaluateStatic(mode RouteMode, hostport string) (act RouteActio
 
 		if tag, ok := lookupSuffixMap(hostLower, r.lanSuffixMap); ok {
 			return ActionDirect, tag, false
+		}
+		if r.BlockStunBypass() && isStunBypassHost(hostLower) {
+			return ActionProxy, "proxy:block-stun", false
 		}
 		// Evaluate curated Proxy & Direct overrides before 100K compact hash tables.
 		if tag, ok := lookupSuffixMap(hostLower, r.proxySuffixMap); ok {

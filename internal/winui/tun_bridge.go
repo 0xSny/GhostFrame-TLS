@@ -11,5 +11,6 @@ type TunController interface {
 	SetEnabled(enabled bool) error
 	UpdateOptions(mtu int, strictRoute bool, stackMode string, bypassDomains, excludeCIDRs []string) error
 	SyncEngineState()
+	SyncEngineStateStrict() error
 	Close()
 }

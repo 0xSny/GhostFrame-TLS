@@ -1,4 +1,4 @@
-use crate::core_bridge::{CoreClient, CoreCmd, NodePingResult, StatusSnapshot};
+use crate::core_bridge::{CoreClient, CoreCmd, NodePingResult, ResidentialCheckResult, ResidentialNode, ResidentialPingResult, StatusSnapshot};
 use crate::d2d::{AlignH, D2DRenderer, FRect, NavIcon, TextKind};
 use crate::theme::{fmt_bytes, Palette};
 use std::collections::{HashMap, VecDeque};
@@ -31,6 +31,13 @@ pub enum SubRoute {
     Logs,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum NodeGroupFilter {
+    All,
+    Residential,
+    Custom(String),
+}
+
 #[derive(Clone)]
 pub enum Action {
     SwitchTab(Tab),
@@ -61,6 +68,22 @@ pub enum Action {
     CopyNode(usize),
     RenameNode(usize, String),
     DeleteNode(usize),
+    SelectNodeGroup(NodeGroupFilter),
+    AddGroupModal,
+    DeleteGroup(String),
+    AssignNodeGroup(usize),
+    ImportResidentialClip,
+    AddResidentialModal,
+    ActivateResidential(String),
+    SelectResidentialFront(String),
+    CheckResidential(String),
+    OpenResCheckModal(String),
+    CloseResCheckModal,
+    CopyResCheckReport(String),
+    Noop,
+    EditResidentialModal(String),
+    CopyResidential(String),
+    DeleteResidential(String),
     SetSubRoute(SubRoute),
     UpdateRules,
     EditRulesModal,
@@ -69,8 +92,6 @@ pub enum Action {
     CopyDiag,
     EditPortsModal,
     EditParamsModal,
-    EditChainModal,
-    ToggleChain,
     ToggleFailover,
     ToggleAutostart,
     SetCloseToTray(bool),
@@ -98,6 +119,10 @@ pub struct UIState {
     pub scrollbar_drag: Option<(f32, f32)>,
     pub scrollbar_view_h: f32,
     pub confirm_delete: Option<(usize, Instant)>,
+    pub node_filter: NodeGroupFilter,
+    pub confirm_delete_group: Option<(String, Instant)>,
+    pub confirm_delete_res: Option<(String, Instant)>,
+    pub res_check_modal: Option<String>,
 }
 
 impl UIState {
@@ -117,6 +142,10 @@ impl UIState {
             scrollbar_drag: None,
             scrollbar_view_h: 300.0,
             confirm_delete: None,
+            node_filter: NodeGroupFilter::All,
+            confirm_delete_group: None,
+            confirm_delete_res: None,
+            res_check_modal: None,
         }
     }
 
@@ -185,6 +214,8 @@ pub fn render_ui(
     up_hist: &VecDeque<f32>,
     down_hist: &VecDeque<f32>,
     lat_map: &HashMap<usize, NodePingResult>,
+    res_lat_map: &HashMap<String, ResidentialPingResult>,
+    res_check_map: &HashMap<String, ResidentialCheckResult>,
     toast: Option<&(String, bool)>,
 ) {
     let scale = dpi / 96.0;
@@ -199,6 +230,16 @@ pub fn render_ui(
     if let Some((_, until)) = ui.confirm_delete {
         if Instant::now() >= until {
             ui.confirm_delete = None;
+        }
+    }
+    if let Some((_, until)) = &ui.confirm_delete_group {
+        if Instant::now() >= *until {
+            ui.confirm_delete_group = None;
+        }
+    }
+    if let Some((_, until)) = &ui.confirm_delete_res {
+        if Instant::now() >= *until {
+            ui.confirm_delete_res = None;
         }
     }
 
@@ -280,8 +321,20 @@ pub fn render_ui(
     d2d.fill_rounded(status_dock, 11.0, p.surface);
     d2d.stroke_rounded(status_dock, 11.0, 1.0, p.border);
 
+    let active_res_name = if st.chain_proxy.enabled && !st.active_residential.is_empty() {
+        st.residential_nodes
+            .iter()
+            .find(|r| r.id == st.active_residential)
+            .map(|r| r.name.as_str())
+    } else {
+        None
+    };
     let dock_node = if st.state == "connected" && !st.node_name.is_empty() {
-        format!("已连接 · {}", st.node_name)
+        if let Some(rn) = active_res_name {
+            format!("{} → {}", st.node_name, rn)
+        } else {
+            format!("已连接 · {}", st.node_name)
+        }
     } else if st.state == "connecting" {
         "正在握手连接...".to_string()
     } else if !st.node_name.is_empty() {
@@ -362,7 +415,7 @@ pub fn render_ui(
             render_overview(d2d, ui, cx, cw, dip_h, st, up_hist, down_hist);
         }
         Tab::Nodes => {
-            render_nodes(d2d, ui, cx, cw, dip_h, st, lat_map);
+            render_nodes(d2d, ui, cx, cw, dip_h, st, lat_map, res_lat_map, res_check_map);
         }
         Tab::Routes => {
             render_routes(d2d, ui, cx, cw, dip_h, st);
@@ -370,6 +423,11 @@ pub fn render_ui(
         Tab::Settings => {
             render_settings(d2d, ui, cx, cw, dip_h, st);
         }
+    }
+
+    if let Some(modal_id) = ui.res_check_modal.clone() {
+        ui.hits.clear();
+        render_res_check_modal(d2d, ui, dip_w, dip_h, st, res_check_map, &modal_id);
     }
 
     // Toast overlay
@@ -385,6 +443,401 @@ pub fn render_ui(
     }
 
     d2d.end();
+}
+
+fn render_res_check_modal(
+    d2d: &mut D2DRenderer,
+    ui: &mut UIState,
+    dip_w: f32,
+    dip_h: f32,
+    st: &StatusSnapshot,
+    res_check_map: &HashMap<String, ResidentialCheckResult>,
+    modal_id: &str,
+) {
+    use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+    let p = ui.palette;
+
+    let backdrop = FRect::new(0.0, 0.0, dip_w, dip_h);
+    d2d.fill_rect(
+        backdrop,
+        D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: 0.36,
+        },
+    );
+    ui.add_hit(backdrop, Action::CloseResCheckModal);
+
+    let mw = (dip_w - 64.0).clamp(560.0, 740.0);
+    let mh = (dip_h - 48.0).clamp(440.0, 540.0);
+    let mx = (dip_w - mw) * 0.5;
+    let my = (dip_h - mh) * 0.5;
+    let modal_r = FRect::new(mx, my, mw, mh);
+
+    d2d.fill_rounded(FRect::new(mx, my + 4.0, mw, mh), 14.0, p.shadow);
+    d2d.fill_rounded(modal_r, 14.0, p.surface);
+    d2d.stroke_rounded(modal_r, 14.0, 1.0, p.border_hi);
+    ui.add_hit(modal_r, Action::Noop);
+
+    let res_node = st.residential_nodes.iter().find(|r| r.id == modal_id);
+    let node_title = res_node
+        .map(|r| {
+            if r.name.is_empty() {
+                format!("{}:{}", r.host, r.port)
+            } else {
+                format!("{} ({}://{}:{})", r.name, r.protocol, r.host, r.port)
+            }
+        })
+        .unwrap_or_else(|| modal_id.to_string());
+
+    // Header
+    d2d.draw_text(
+        "家宽 IP 深度体检报告",
+        FRect::new(mx + 20.0, my + 14.0, 260.0, 24.0),
+        TextKind::H2,
+        p.text,
+        AlignH::Left,
+        false,
+    );
+    d2d.draw_text(
+        &node_title,
+        FRect::new(mx + 20.0, my + 38.0, mw - 120.0, 18.0),
+        TextKind::Small,
+        p.text_sub,
+        AlignH::Left,
+        true,
+    );
+    let close_top = FRect::new(mx + mw - 76.0, my + 16.0, 56.0, 26.0);
+    ui.draw_btn(d2d, close_top, "关闭", false, false, Action::CloseResCheckModal);
+    d2d.draw_line(mx + 16.0, my + 62.0, mx + mw - 16.0, my + 62.0, 1.0, p.border_soft);
+
+    let chk = res_check_map.get(modal_id);
+    match chk {
+        None => {
+            d2d.draw_text(
+                "暂无体检数据，请点击下方「开始体检」",
+                FRect::new(mx + 24.0, my + 180.0, mw - 48.0, 24.0),
+                TextKind::Body,
+                p.text_sub,
+                AlignH::Center,
+                true,
+            );
+            let b_go = FRect::new(mx + mw * 0.5 - 50.0, my + 224.0, 100.0, 30.0);
+            ui.draw_btn(d2d, b_go, "开始体检", true, false, Action::CheckResidential(modal_id.to_string()));
+        }
+        Some(c) if c.checking => {
+            d2d.draw_text(
+                "正在经 Kestrel 隧道并发请求 5 大 IP 情报库...",
+                FRect::new(mx + 24.0, my + 168.0, mw - 48.0, 26.0),
+                TextKind::CardTitle,
+                p.brand,
+                AlignH::Center,
+                true,
+            );
+            d2d.draw_text(
+                "Scamalytics  ·  ip-api  ·  ipquery  ·  proxycheck  ·  ipinfo",
+                FRect::new(mx + 24.0, my + 202.0, mw - 48.0, 22.0),
+                TextKind::Mono,
+                p.text_sub,
+                AlignH::Center,
+                true,
+            );
+            d2d.draw_text(
+                "将同时检测实时出口 IP、ISP/机房/代理归属、rDNS 住宅特征、共享设备与黑名单",
+                FRect::new(mx + 24.0, my + 234.0, mw - 48.0, 20.0),
+                TextKind::Small,
+                p.text_muted,
+                AlignH::Center,
+                true,
+            );
+            let b_can = FRect::new(mx + mw - 104.0, my + mh - 42.0, 84.0, 28.0);
+            ui.draw_btn(d2d, b_can, "后台运行", false, false, Action::CloseResCheckModal);
+        }
+        Some(c) if !c.ok => {
+            d2d.draw_text(
+                "体检失败",
+                FRect::new(mx + 24.0, my + 150.0, mw - 48.0, 24.0),
+                TextKind::CardTitle,
+                p.red,
+                AlignH::Center,
+                true,
+            );
+            d2d.draw_text(
+                if c.error.is_empty() { "未知错误" } else { &c.error },
+                FRect::new(mx + 32.0, my + 186.0, mw - 64.0, 48.0),
+                TextKind::Body,
+                p.text_sub,
+                AlignH::Center,
+                true,
+            );
+            let b_retry = FRect::new(mx + mw * 0.5 - 96.0, my + 248.0, 90.0, 28.0);
+            ui.draw_btn(d2d, b_retry, "重试体检", true, false, Action::CheckResidential(modal_id.to_string()));
+            let b_cls = FRect::new(mx + mw * 0.5 + 6.0, my + 248.0, 90.0, 28.0);
+            ui.draw_btn(d2d, b_cls, "关闭", false, false, Action::CloseResCheckModal);
+        }
+        Some(c) => {
+            let disp_score = if c.composite_score >= 0 { c.composite_score } else { c.fraud_score.max(0) };
+            let (sc_fg, sc_bg) = if c.hosting || disp_score > 50 || c.public_proxy == "Yes" {
+                (p.red, p.red_tint)
+            } else if c.proxy || c.vpn || c.tor || disp_score > 15 {
+                (p.amber, p.amber_tint)
+            } else {
+                (p.green, p.green_tint)
+            };
+
+            // 1. Hero Score Banner
+            let hero = FRect::new(mx + 18.0, my + 72.0, mw - 36.0, 74.0);
+            d2d.fill_rounded(hero, 10.0, p.surface_sub);
+            d2d.stroke_rounded(hero, 10.0, 1.0, p.border);
+
+            let sc_box = FRect::new(hero.x + 12.0, hero.y + 10.0, 78.0, 54.0);
+            d2d.fill_rounded(sc_box, 9.0, sc_bg);
+            let sc_lbl = if c.composite_score >= 0 {
+                format!("{}", c.composite_score)
+            } else if c.fraud_score >= 0 {
+                format!("{}", c.fraud_score)
+            } else {
+                "--".to_string()
+            };
+            d2d.draw_text(&sc_lbl, FRect::new(sc_box.x, sc_box.y + 4.0, sc_box.w, 30.0), TextKind::H1, sc_fg, AlignH::Center, true);
+            d2d.draw_text("综合风险分", FRect::new(sc_box.x, sc_box.y + 34.0, sc_box.w, 16.0), TextKind::Small, sc_fg, AlignH::Center, true);
+
+            let v_str = if !c.verdict.is_empty() {
+                c.verdict.as_str()
+            } else if !c.ip_type.is_empty() {
+                c.ip_type.as_str()
+            } else {
+                "体检完成"
+            };
+            d2d.draw_text(v_str, FRect::new(hero.x + 102.0, hero.y + 10.0, 220.0, 22.0), TextKind::CardTitle, sc_fg, AlignH::Left, true);
+
+            // Risk progress bar (0..100)
+            let bar_x = hero.x + 102.0;
+            let bar_y = hero.y + 38.0;
+            let bar_w = 180.0_f32;
+            d2d.fill_rounded(FRect::new(bar_x, bar_y, bar_w, 6.0), 3.0, p.border);
+            let fill_ratio = (disp_score as f32 / 100.0).clamp(0.05, 1.0);
+            d2d.fill_rounded(FRect::new(bar_x, bar_y, bar_w * fill_ratio, 6.0), 3.0, sc_fg);
+            d2d.draw_text(
+                &format!("0 (极净) ── {} / 100 ── 100 (高危)", disp_score),
+                FRect::new(bar_x, bar_y + 9.0, 220.0, 16.0),
+                TextKind::Small,
+                p.text_muted,
+                AlignH::Left,
+                true,
+            );
+
+            // Right side of Hero: Exit IP, RTT, Consensus, Geo consistency
+            let rx = hero.x + 318.0;
+            let rw = (hero.x + hero.w - rx - 12.0).max(160.0);
+            d2d.draw_text(
+                &format!("出口 IP: {}   ({} ms)", c.exit_ip, c.rtt_ms),
+                FRect::new(rx, hero.y + 11.0, rw, 20.0),
+                TextKind::MonoBold,
+                p.text,
+                AlignH::Right,
+                true,
+            );
+            let geo_lbl = if c.geo_consistent {
+                format!("原生一致 ({})", if c.geo_countries.is_empty() { &c.country_code } else { &c.geo_countries[0] })
+            } else {
+                format!("存在漂移 ({})", c.geo_countries.join("/"))
+            };
+            d2d.draw_text(
+                &format!("多源共识: {}/{} 源纯净 · 地理: {}", c.clean_source_count, c.total_risk_sources, geo_lbl),
+                FRect::new(rx, hero.y + 34.0, rw, 18.0),
+                TextKind::Small,
+                p.text_sub,
+                AlignH::Right,
+                true,
+            );
+            d2d.draw_text(
+                &format!("检测时间: {}", if c.checked_at.is_empty() { "-" } else { &c.checked_at }),
+                FRect::new(rx, hero.y + 52.0, rw, 16.0),
+                TextKind::Small,
+                p.text_muted,
+                AlignH::Right,
+                true,
+            );
+
+            // 2. Two-column Info Cards
+            let col_gap = 12.0_f32;
+            let col_w = (mw - 36.0 - col_gap) * 0.5;
+            let card_y = hero.y + hero.h + 10.0;
+            let card_h = 112.0_f32;
+
+            // Left Card: Geo, ISP, ASN, rDNS
+            let lc = FRect::new(mx + 18.0, card_y, col_w, card_h);
+            d2d.fill_rounded(lc, 10.0, p.surface);
+            d2d.stroke_rounded(lc, 10.0, 1.0, p.border);
+            d2d.draw_text("归属与网络画像", FRect::new(lc.x + 12.0, lc.y + 8.0, 160.0, 18.0), TextKind::SmallBold, p.text, AlignH::Left, false);
+            if !c.rdns_type.is_empty() {
+                let (rfg, rbg) = if c.rdns_type == "住宅 rDNS" {
+                    (p.green, p.green_tint)
+                } else if c.rdns_type == "静态/机房 rDNS" {
+                    (p.red, p.red_tint)
+                } else {
+                    (p.text_sub, p.surface_sub)
+                };
+                let (rw2, _) = d2d.measure_text(&c.rdns_type, TextKind::SmallBold, 110.0);
+                d2d.draw_pill(lc.x + lc.w - rw2 - 28.0, lc.y + 6.0, &c.rdns_type, rfg, rbg, None);
+            }
+            let loc_line = format!(
+                "地区: {} / {} / {} ({})",
+                if c.country_code.is_empty() { "-" } else { &c.country_code },
+                if c.region.is_empty() { "-" } else { &c.region },
+                if c.city.is_empty() { "-" } else { &c.city },
+                if c.timezone.is_empty() { "-" } else { &c.timezone }
+            );
+            let isp_line = format!(
+                "运营商: {} · 组织: {}",
+                if c.isp.is_empty() { "-" } else { &c.isp },
+                if c.org.is_empty() { "-" } else { &c.org }
+            );
+            let asn_line = if c.ip_range.is_empty() {
+                format!("ASN: {}", if c.as_info.is_empty() { "-" } else { &c.as_info })
+            } else {
+                format!("ASN: {} · 网段 {}", if c.as_info.is_empty() { "-" } else { &c.as_info }, c.ip_range)
+            };
+            let rdns_line = format!("rDNS: {}", if c.hostname.is_empty() { "(无)" } else { &c.hostname });
+            d2d.draw_text(&loc_line, FRect::new(lc.x + 12.0, lc.y + 30.0, lc.w - 24.0, 18.0), TextKind::Small, p.text_sub, AlignH::Left, true);
+            d2d.draw_text(&isp_line, FRect::new(lc.x + 12.0, lc.y + 49.0, lc.w - 24.0, 18.0), TextKind::Small, p.text_sub, AlignH::Left, true);
+            d2d.draw_text(&asn_line, FRect::new(lc.x + 12.0, lc.y + 68.0, lc.w - 24.0, 18.0), TextKind::Small, p.text_sub, AlignH::Left, true);
+            d2d.draw_text(&rdns_line, FRect::new(lc.x + 12.0, lc.y + 87.0, lc.w - 24.0, 18.0), TextKind::Mono, p.text, AlignH::Left, true);
+
+            // Right Card: Risk Flags, Shared Devices, Blacklists
+            let rc = FRect::new(lc.x + col_w + col_gap, card_y, col_w, card_h);
+            d2d.fill_rounded(rc, 10.0, p.surface);
+            d2d.stroke_rounded(rc, 10.0, 1.0, p.border);
+            d2d.draw_text("风险因子与黑名单", FRect::new(rc.x + 12.0, rc.y + 8.0, 180.0, 18.0), TextKind::SmallBold, p.text, AlignH::Left, false);
+
+            let flags = [
+                ("机房", c.hosting, true),
+                ("代理", c.proxy, true),
+                ("VPN", c.vpn, true),
+                ("Tor", c.tor, true),
+                ("移动", c.mobile, false),
+                ("漂移", !c.geo_consistent, true),
+            ];
+            let mut fx = rc.x + 12.0;
+            let fy = rc.y + 32.0;
+            for (lbl, active, bad_if_true) in flags {
+                let txt = if active { format!("{}:是", lbl) } else { format!("{}:否", lbl) };
+                let (fg, bg) = if active {
+                    if bad_if_true { (p.red, p.red_tint) } else { (p.brand, p.brand_tint) }
+                } else {
+                    (p.green, p.green_tint)
+                };
+                let (fw, _) = d2d.measure_text(&txt, TextKind::SmallBold, 70.0);
+                let pw = fw + 12.0;
+                if fx + pw <= rc.x + rc.w - 10.0 {
+                    d2d.draw_pill(fx, fy, &txt, fg, bg, None);
+                    fx += pw + 5.0;
+                }
+            }
+
+            let dev_txt = if c.shared_devices_ip >= 0 {
+                format!("共享设备 (proxycheck): 同 IP {} 台 · 同 C 段 {} 台", c.shared_devices_ip, c.shared_devices_subnet.max(0))
+            } else {
+                "共享设备: 暂无数据".to_string()
+            };
+            d2d.draw_text(&dev_txt, FRect::new(rc.x + 12.0, rc.y + 64.0, rc.w - 24.0, 18.0), TextKind::Small, p.text_sub, AlignH::Left, true);
+
+            let (bl_txt, bl_col) = if c.blacklists_checked == 0 {
+                ("黑名单库: 未获取到结果".to_string(), p.text_muted)
+            } else if c.blacklists_hit.is_empty() {
+                (format!("黑名单库: {}/{} 全部通过 (0 命中)", c.blacklists_checked, c.blacklists_checked), p.green)
+            } else {
+                (format!("黑名单命中 ({}/{}): {}", c.blacklists_hit.len(), c.blacklists_checked, c.blacklists_hit.join(", ")), p.red)
+            };
+            d2d.draw_text(&bl_txt, FRect::new(rc.x + 12.0, rc.y + 85.0, rc.w - 24.0, 18.0), TextKind::SmallBold, bl_col, AlignH::Left, true);
+
+            // 3. 5-API Parallel Breakdown Table
+            let tbl_y = card_y + card_h + 10.0;
+            let tbl_h = (my + mh - 50.0 - tbl_y).max(130.0);
+            let tbl = FRect::new(mx + 18.0, tbl_y, mw - 36.0, tbl_h);
+            d2d.fill_rounded(tbl, 10.0, p.surface);
+            d2d.stroke_rounded(tbl, 10.0, 1.0, p.border);
+
+            let th = FRect::new(tbl.x + 8.0, tbl.y + 6.0, tbl.w - 16.0, 22.0);
+            d2d.fill_rounded(th, 6.0, p.surface_sub);
+            d2d.draw_text("情报源", FRect::new(th.x + 8.0, th.y, 90.0, 22.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+            d2d.draw_text("耗时", FRect::new(th.x + 100.0, th.y, 58.0, 22.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+            d2d.draw_text("风险分", FRect::new(th.x + 166.0, th.y, 56.0, 22.0), TextKind::SmallBold, p.text_sub, AlignH::Center, true);
+            d2d.draw_text("判定", FRect::new(th.x + 228.0, th.y, 68.0, 22.0), TextKind::SmallBold, p.text_sub, AlignH::Center, true);
+            d2d.draw_text("详情摘要", FRect::new(th.x + 304.0, th.y, th.w - 312.0, 22.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+
+            let row_h = 24.0_f32;
+            for (idx, src) in c.sources.iter().take(5).enumerate() {
+                let ry = tbl.y + 32.0 + (idx as f32) * row_h;
+                if ry + row_h > tbl.y + tbl.h - 4.0 {
+                    break;
+                }
+                if idx % 2 == 1 {
+                    d2d.fill_rounded(FRect::new(tbl.x + 8.0, ry, tbl.w - 16.0, row_h), 5.0, p.surface_sub);
+                }
+                d2d.draw_text(&src.source, FRect::new(th.x + 8.0, ry, 90.0, row_h), TextKind::BodyBold, p.text, AlignH::Left, true);
+                let lat_s = if src.latency_ms > 0 { format!("{} ms", src.latency_ms) } else { "-".to_string() };
+                d2d.draw_text(&lat_s, FRect::new(th.x + 100.0, ry, 58.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
+
+                let sc_s = if !src.ok {
+                    "-".to_string()
+                } else if src.risk_score >= 0 {
+                    format!("{}", src.risk_score)
+                } else {
+                    "N/A".to_string()
+                };
+                d2d.draw_text(&sc_s, FRect::new(th.x + 166.0, ry, 56.0, row_h), TextKind::MonoBold, p.text, AlignH::Center, true);
+
+                let is_bad = src.is_hosting.unwrap_or(false)
+                    || src.is_proxy.unwrap_or(false)
+                    || src.is_vpn.unwrap_or(false)
+                    || src.is_tor.unwrap_or(false)
+                    || src.risk_score > 50;
+                let (st_txt, st_col) = if !src.ok {
+                    ("失败", p.red)
+                } else if is_bad {
+                    ("高危", p.red)
+                } else if src.risk_score > 15 {
+                    ("注意", p.amber)
+                } else {
+                    ("纯净", p.green)
+                };
+                d2d.draw_text(st_txt, FRect::new(th.x + 228.0, ry, 68.0, row_h), TextKind::SmallBold, st_col, AlignH::Center, true);
+
+                let sum_txt = if src.ok {
+                    if src.summary.is_empty() {
+                        format!("{} / {}", src.country_code, src.isp)
+                    } else {
+                        src.summary.clone()
+                    }
+                } else {
+                    src.error.clone()
+                };
+                d2d.draw_text(&sum_txt, FRect::new(th.x + 304.0, ry, th.w - 312.0, row_h), TextKind::Small, p.text_sub, AlignH::Left, true);
+            }
+
+            // 4. Footer
+            let fy_foot = my + mh - 40.0;
+            d2d.draw_text(
+                "以上 5 个 API 均经当前 Kestrel 安全隧道并发查询，不消耗家宽流量",
+                FRect::new(mx + 20.0, fy_foot, mw - 290.0, 26.0),
+                TextKind::Small,
+                p.text_muted,
+                AlignH::Left,
+                true,
+            );
+            let b_cls = FRect::new(mx + mw - 76.0, fy_foot, 58.0, 26.0);
+            ui.draw_btn(d2d, b_cls, "关闭", false, false, Action::CloseResCheckModal);
+
+            let b_re = FRect::new(b_cls.x - 86.0, fy_foot, 78.0, 26.0);
+            ui.draw_btn(d2d, b_re, "重新体检", true, false, Action::CheckResidential(modal_id.to_string()));
+
+            let b_cp = FRect::new(b_re.x - 86.0, fy_foot, 78.0, 26.0);
+            ui.draw_btn(d2d, b_cp, "复制报告", false, false, Action::CopyResCheckReport(modal_id.to_string()));
+        }
+    }
 }
 
 fn draw_segmented_left_to_right(
@@ -548,6 +1001,34 @@ fn render_overview(
             AlignH::Left,
             true,
         );
+    } else if !st.sni.is_empty() {
+        let (st_w, _) = d2d.measure_text(st_label, TextKind::H2, 220.0);
+        let sni_x = hero_r.x + 92.0 + st_w + 10.0;
+        let avail = route_x - sni_x - 10.0;
+        let (fg, bg, brd) = if st.sni_rtt_ms <= 0 {
+            (p.text_sub, p.surface_sub, Some(p.border))
+        } else if st.sni_rtt_ms <= 20 {
+            (p.green, p.green_tint, None)
+        } else if st.sni_rtt_ms <= 50 {
+            (p.amber, p.amber_tint, None)
+        } else {
+            (p.red, p.red_tint, None)
+        };
+        let full_lbl = if st.sni_rtt_ms > 0 {
+            format!("SNI {} ({}ms)", st.sni, st.sni_rtt_ms)
+        } else {
+            format!("SNI {}", st.sni)
+        };
+        let (fw, _) = d2d.measure_text(&full_lbl, TextKind::SmallBold, 260.0);
+        if fw + 18.0 <= avail {
+            d2d.draw_pill(sni_x, hero_r.y + 17.0, &full_lbl, fg, bg, brd);
+        } else if st.sni_rtt_ms > 0 {
+            let short_lbl = format!("SNI {}ms", st.sni_rtt_ms);
+            let (sw, _) = d2d.measure_text(&short_lbl, TextKind::SmallBold, 120.0);
+            if sw + 18.0 <= avail {
+                d2d.draw_pill(sni_x, hero_r.y + 17.0, &short_lbl, fg, bg, brd);
+            }
+        }
     }
 
     // Inline Quick Node Switcher in Hero Card
@@ -759,7 +1240,26 @@ fn render_overview(
         false,
     );
     let rtt_txt = if st.ping_ms > 0 { format!("{} ms", st.ping_ms) } else { "-- ms".to_string() };
-    d2d.draw_pill(tel_card.x + tel_card.w - 82.0, tel_card.y + 13.0, &rtt_txt, p.brand, p.brand_tint, None);
+    let (rw, _) = d2d.measure_text(&rtt_txt, TextKind::SmallBold, 90.0);
+    let rtt_pw = (rw + 18.0).max(58.0);
+    let rtt_x = tel_card.x + tel_card.w - rtt_pw - 14.0;
+    d2d.draw_pill(rtt_x, tel_card.y + 13.0, &rtt_txt, p.brand, p.brand_tint, None);
+    if st.sni_rtt_ms > 0 {
+        let sni_pill = format!("SNI {} ms", st.sni_rtt_ms);
+        let (sw, _) = d2d.measure_text(&sni_pill, TextKind::SmallBold, 120.0);
+        let sni_pw = sw + 18.0;
+        let sni_px = rtt_x - sni_pw - 6.0;
+        if sni_px >= tel_card.x + 124.0 {
+            let (sfg, sbg) = if st.sni_rtt_ms <= 20 {
+                (p.green, p.green_tint)
+            } else if st.sni_rtt_ms <= 50 {
+                (p.amber, p.amber_tint)
+            } else {
+                (p.red, p.red_tint)
+            };
+            d2d.draw_pill(sni_px, tel_card.y + 13.0, &sni_pill, sfg, sbg, None);
+        }
+    }
 
     // Compact 1x4 Metric Strip
     let m4_gap = 8.0_f32;
@@ -847,6 +1347,21 @@ fn render_overview(
     }
 }
 
+fn format_res_uri(r: &ResidentialNode) -> String {
+    let proto = if r.protocol.is_empty() { "socks5" } else { r.protocol.as_str() };
+    let auth = if !r.username.is_empty() || !r.password.is_empty() {
+        format!("{}:{}@", r.username, r.password)
+    } else {
+        String::new()
+    };
+    let frag = if !r.name.is_empty() {
+        format!("#{}", r.name)
+    } else {
+        String::new()
+    };
+    format!("{}://{}{}:{}{}", proto, auth, r.host, r.port, frag)
+}
+
 fn render_nodes(
     d2d: &mut D2DRenderer,
     ui: &mut UIState,
@@ -855,28 +1370,149 @@ fn render_nodes(
     dip_h: f32,
     st: &StatusSnapshot,
     lat_map: &HashMap<usize, NodePingResult>,
+    res_lat_map: &HashMap<String, ResidentialPingResult>,
+    res_check_map: &HashMap<String, ResidentialCheckResult>,
 ) {
     let p = ui.palette;
+
+    if let NodeGroupFilter::Custom(ref g) = ui.node_filter {
+        if !st.node_groups.contains(g) {
+            ui.node_filter = NodeGroupFilter::All;
+        }
+    }
+
+    let is_residential = matches!(ui.node_filter, NodeGroupFilter::Residential);
+    let filtered_nodes: Vec<&crate::core_bridge::NodeSummary> = match &ui.node_filter {
+        NodeGroupFilter::All => st.nodes.iter().collect(),
+        NodeGroupFilter::Custom(g) => st.nodes.iter().filter(|n| &n.group == g).collect(),
+        NodeGroupFilter::Residential => Vec::new(),
+    };
+
     d2d.draw_text("节点矩阵", FRect::new(cx, 16.0, 200.0, 26.0), TextKind::H1, p.text, AlignH::Left, false);
-    d2d.draw_text(
-        &format!("已加载 {} 个节点 · 点击卡片直接切换 · 支持 ksl4:// / gft3://", st.nodes.len()),
-        FRect::new(cx, 44.0, 440.0, 18.0),
-        TextKind::Small,
-        p.text_sub,
-        AlignH::Left,
+    let sub_txt = match &ui.node_filter {
+        NodeGroupFilter::Residential => format!(
+            "已保存 {} 个家宽节点 · 经前置节点隧道出口 · 支持 socks5:// / http:// / https://",
+            st.residential_nodes.len()
+        ),
+        NodeGroupFilter::Custom(g) => format!("分组「{}」共 {} 个节点 · 点击卡片直接切换", g, filtered_nodes.len()),
+        NodeGroupFilter::All => format!("已加载 {} 个节点 · 点击卡片直接切换 · 支持 ksl4:// / gft3://", st.nodes.len()),
+    };
+    d2d.draw_text(&sub_txt, FRect::new(cx, 44.0, (cw - 310.0).max(200.0), 18.0), TextKind::Small, p.text_sub, AlignH::Left, true);
+
+    if is_residential {
+        let b_add = FRect::new(cx + cw - 86.0, 22.0, 86.0, 28.0);
+        ui.draw_btn(d2d, b_add, "添加家宽", true, false, Action::AddResidentialModal);
+
+        let b_clip = FRect::new(b_add.x - 98.0, 22.0, 90.0, 28.0);
+        ui.draw_btn(d2d, b_clip, "剪贴板导入", false, false, Action::ImportResidentialClip);
+
+        if !st.active_residential.is_empty() {
+            let b_off = FRect::new(b_clip.x - 90.0, 22.0, 82.0, 28.0);
+            ui.draw_btn(d2d, b_off, "停用家宽", false, true, Action::ActivateResidential(String::new()));
+        }
+    } else {
+        let b_imp = FRect::new(cx + cw - 86.0, 22.0, 86.0, 28.0);
+        ui.draw_btn(d2d, b_imp, "手动导入", true, false, Action::ImportModal);
+
+        let b_clip = FRect::new(b_imp.x - 98.0, 22.0, 90.0, 28.0);
+        ui.draw_btn(d2d, b_clip, "剪贴板导入", false, false, Action::ImportClip);
+
+        let b_ping = FRect::new(b_clip.x - 90.0, 22.0, 82.0, 28.0);
+        ui.draw_btn(d2d, b_ping, "全部测速", false, false, Action::PingAll);
+    }
+
+    // Group Tab Bar (All | 家宽 (fixed) | custom groups... | + 分组 | 删分组)
+    let mut bar_x = cx;
+    let mut bar_y = 70.0_f32;
+    let pill_h = 26.0_f32;
+    let pill_gap = 8.0_f32;
+    let max_x = cx + cw;
+
+    let mut draw_group_tab = |ui: &mut UIState, label: &str, active: bool, green_dot: bool, danger: bool, action: Action| {
+        let (tw, _) = d2d.measure_text(label, TextKind::SmallBold, 220.0);
+        let extra = if green_dot { 12.0 } else { 0.0 };
+        let pw = (tw + 20.0 + extra).max(52.0);
+        if bar_x + pw > max_x && bar_x > cx {
+            bar_x = cx;
+            bar_y += pill_h + 6.0;
+        }
+        let r = FRect::new(bar_x, bar_y, pw, pill_h);
+        let hov = ui.is_hovered(r);
+        let (bg, fg, brd) = if active {
+            (p.brand, p.white, p.brand)
+        } else if danger {
+            (if hov { p.red_tint } else { p.surface }, p.red, p.border)
+        } else if hov {
+            (p.surface_hover, p.text, p.border_hi)
+        } else {
+            (p.surface, p.text_sub, p.border)
+        };
+        d2d.fill_rounded(r, 8.0, bg);
+        d2d.stroke_rounded(r, 8.0, 1.0, brd);
+        if green_dot {
+            let dot_col = if active { p.white } else { p.green };
+            d2d.draw_circle_dot(r.x + 11.0, r.y + r.h * 0.5, 3.2, dot_col);
+            d2d.draw_text(
+                label,
+                FRect::new(r.x + 18.0, r.y, r.w - 22.0, r.h),
+                TextKind::SmallBold,
+                fg,
+                AlignH::Left,
+                true,
+            );
+        } else {
+            d2d.draw_text(label, r, TextKind::SmallBold, fg, AlignH::Center, true);
+        }
+        ui.add_hit(r, action);
+        bar_x += pw + pill_gap;
+    };
+
+    let all_lbl = format!("全部 ({})", st.nodes.len());
+    draw_group_tab(
+        ui,
+        &all_lbl,
+        matches!(ui.node_filter, NodeGroupFilter::All),
         false,
+        false,
+        Action::SelectNodeGroup(NodeGroupFilter::All),
     );
 
-    let b_imp = FRect::new(cx + cw - 86.0, 22.0, 86.0, 28.0);
-    ui.draw_btn(d2d, b_imp, "手动导入", true, false, Action::ImportModal);
+    let res_lbl = format!("家宽 ({})", st.residential_nodes.len());
+    draw_group_tab(
+        ui,
+        &res_lbl,
+        is_residential,
+        !st.active_residential.is_empty(),
+        false,
+        Action::SelectNodeGroup(NodeGroupFilter::Residential),
+    );
 
-    let b_clip = FRect::new(b_imp.x - 98.0, 22.0, 90.0, 28.0);
-    ui.draw_btn(d2d, b_clip, "剪贴板导入", false, false, Action::ImportClip);
+    for g in &st.node_groups {
+        let cnt = st.nodes.iter().filter(|n| &n.group == g).count();
+        let lbl = format!("{} ({})", g, cnt);
+        let act = matches!(&ui.node_filter, NodeGroupFilter::Custom(cur) if cur == g);
+        draw_group_tab(ui, &lbl, act, false, false, Action::SelectNodeGroup(NodeGroupFilter::Custom(g.clone())));
+    }
 
-    let b_ping = FRect::new(b_clip.x - 90.0, 22.0, 82.0, 28.0);
-    ui.draw_btn(d2d, b_ping, "全部测速", false, false, Action::PingAll);
+    draw_group_tab(ui, "+ 分组", false, false, false, Action::AddGroupModal);
 
-    let mut top_y = 74.0_f32;
+    if let NodeGroupFilter::Custom(ref cur_g) = ui.node_filter {
+        let confirming_g = ui
+            .confirm_delete_group
+            .as_ref()
+            .map(|(gn, until)| gn == cur_g && Instant::now() < *until)
+            .unwrap_or(false);
+        draw_group_tab(
+            ui,
+            if confirming_g { "确认删除?" } else { "删分组" },
+            false,
+            false,
+            true,
+            Action::DeleteGroup(cur_g.clone()),
+        );
+    }
+
+    let mut top_y = bar_y + pill_h + 12.0;
     if !st.draining_nodes.is_empty() {
         let dr = FRect::new(cx, top_y, cw, 38.0);
         d2d.draw_card(dr, &p, false);
@@ -892,11 +1528,264 @@ fn render_nodes(
         top_y += 48.0;
     }
 
-    if st.nodes.is_empty() {
+    if is_residential {
+        if st.residential_nodes.is_empty() {
+            let empty_r = FRect::new(cx, top_y, cw, 168.0);
+            d2d.draw_card(empty_r, &p, false);
+            d2d.draw_text(
+                "暂无家宽节点，点击右上角「添加家宽」或「剪贴板导入」添加 socks5:// / http:// / https:// 代理",
+                empty_r,
+                TextKind::Body,
+                p.text_sub,
+                AlignH::Center,
+                true,
+            );
+            ui.max_scroll = 0.0;
+            return;
+        }
+
+        let sb_reserve = 12.0_f32;
+        let gap = 14.0_f32;
+        let grid_w = cw - sb_reserve;
+        let card_w = (grid_w - gap) * 0.5;
+        let card_h = 148.0_f32;
+        let rows = (st.residential_nodes.len() + 1) / 2;
+        let total_h = (rows as f32) * (card_h + gap) - gap;
+        let view_h = (dip_h - top_y - 14.0).max(200.0);
+        ui.max_scroll = (total_h - view_h).max(0.0);
+        ui.scroll_y = ui.scroll_y.clamp(0.0, ui.max_scroll);
+        ui.scrollbar_view_h = view_h;
+
+        let clip = FRect::new(cx - 4.0, top_y - 2.0, grid_w + 8.0, view_h + 4.0);
+        d2d.push_clip(clip);
+        ui.clip_rect = Some(clip);
+
+        for (i, res) in st.residential_nodes.iter().enumerate() {
+            let r = i / 2;
+            let c = i % 2;
+            let x = cx + (c as f32) * (card_w + gap);
+            let y = top_y + (r as f32) * (card_h + gap) - ui.scroll_y;
+            if y + card_h < top_y - 10.0 || y > dip_h {
+                continue;
+            }
+            let cr = FRect::new(x, y, card_w, card_h);
+            let is_act = res.id == st.active_residential;
+            d2d.draw_card(cr, &p, is_act);
+            if is_act {
+                d2d.fill_rounded(FRect::new(cr.x + 1.0, cr.y + 8.0, 3.5, cr.h - 16.0), 2.0, p.green);
+            } else if ui.is_hovered(cr) {
+                d2d.stroke_rounded(cr, 12.0, 1.0, p.border_hi);
+            }
+
+            let title = if res.name.is_empty() {
+                format!("{}:{}", res.host, res.port)
+            } else {
+                res.name.clone()
+            };
+
+            let chk = res_check_map.get(&res.id);
+            let mut right_x = cr.x + cr.w - 14.0;
+            if let Some(lat) = res_lat_map.get(&res.id) {
+                let (ltxt, lfg, lbg) = if lat.ok {
+                    let (fg, bg) = if lat.rtt_ms < 250 {
+                        (p.green, p.green_tint)
+                    } else if lat.rtt_ms < 600 {
+                        (p.amber, p.amber_tint)
+                    } else {
+                        (p.red, p.red_tint)
+                    };
+                    (format!("{} ms", lat.rtt_ms), fg, bg)
+                } else {
+                    ("超时".to_string(), p.red, p.red_tint)
+                };
+                let (lw, _) = d2d.measure_text(&ltxt, TextKind::SmallBold, 100.0);
+                let pill_w = lw + 18.0;
+                right_x -= pill_w;
+                d2d.draw_pill(right_x, cr.y + 12.0, &ltxt, lfg, lbg, None);
+                right_x -= 6.0;
+            }
+
+            if let Some(cinfo) = chk {
+                if cinfo.ok {
+                    let kind = if cinfo.ip_type.is_empty() { "ISP" } else { cinfo.ip_type.as_str() };
+                    let disp_score = if cinfo.composite_score >= 0 { cinfo.composite_score } else { cinfo.fraud_score };
+                    let badge_txt = if disp_score >= 0 {
+                        format!("{} · {}分", kind, disp_score)
+                    } else {
+                        kind.to_string()
+                    };
+                    let (bfg, bbg) = if cinfo.hosting || disp_score > 50 || cinfo.public_proxy == "Yes" {
+                        (p.red, p.red_tint)
+                    } else if cinfo.proxy || disp_score > 15 {
+                        (p.amber, p.amber_tint)
+                    } else {
+                        (p.green, p.green_tint)
+                    };
+                    let (bw, _) = d2d.measure_text(&badge_txt, TextKind::SmallBold, 140.0);
+                    let bpill_w = bw + 16.0;
+                    right_x -= bpill_w;
+                    d2d.draw_pill(right_x, cr.y + 12.0, &badge_txt, bfg, bbg, None);
+                    right_x -= 6.0;
+                }
+            }
+
+            let proto = if res.protocol.is_empty() { "SOCKS5".to_string() } else { res.protocol.to_uppercase() };
+            let (tw, _) = d2d.measure_text(&proto, TextKind::SmallBold, 90.0);
+            let tpill_w = tw + 18.0;
+            right_x -= tpill_w;
+            d2d.draw_pill(right_x, cr.y + 12.0, &proto, p.text_sub, p.surface_sub, Some(p.border));
+
+            d2d.draw_text(
+                &title,
+                FRect::new(cr.x + 16.0, cr.y + 12.0, (right_x - cr.x - 22.0).max(70.0), 22.0),
+                TextKind::CardTitle,
+                if is_act { p.green } else { p.text },
+                AlignH::Left,
+                true,
+            );
+
+            let addr_sub = if res.username.is_empty() {
+                format!("{}://{}:{}", res.protocol, res.host, res.port)
+            } else {
+                format!("{}://{}:{} · 用户 {}", res.protocol, res.host, res.port, res.username)
+            };
+            d2d.draw_text(
+                &addr_sub,
+                FRect::new(cr.x + 16.0, cr.y + 38.0, cr.w - 32.0, 18.0),
+                TextKind::Mono,
+                p.text_sub,
+                AlignH::Left,
+                true,
+            );
+
+            let (front_txt, front_col) = if res.front_node_idx >= 0 {
+                if let Some(fn_node) = st.nodes.iter().find(|n| n.index as i32 == res.front_node_idx) {
+                    let fname = if fn_node.name.is_empty() {
+                        format!("{}:{}", fn_node.host, fn_node.port)
+                    } else {
+                        fn_node.name.clone()
+                    };
+                    (format!("前置节点: {} ({}:{})", fname, fn_node.host, fn_node.port), p.brand)
+                } else {
+                    ("前置节点: 跟随当前节点 (自动)".to_string(), p.text_sub)
+                }
+            } else {
+                let cur_nm = if st.node_name.is_empty() { "未选" } else { st.node_name.as_str() };
+                (format!("前置节点: 跟随当前节点 ({})", cur_nm), p.text_sub)
+            };
+            d2d.draw_text(
+                &front_txt,
+                FRect::new(cr.x + 16.0, cr.y + 58.0, cr.w - 32.0, 18.0),
+                TextKind::Small,
+                front_col,
+                AlignH::Left,
+                true,
+            );
+
+            let (chk_txt, chk_col, can_open) = match chk {
+                Some(cinfo) if cinfo.checking => ("正在经隧道并发体检 5 个情报源...".to_string(), p.brand, true),
+                Some(cinfo) if cinfo.ok => {
+                    let loc = if !cinfo.city.is_empty() {
+                        format!("{}/{}", cinfo.country_code, cinfo.city)
+                    } else if !cinfo.country_code.is_empty() {
+                        cinfo.country_code.clone()
+                    } else {
+                        "--".to_string()
+                    };
+                    let isp_str = if cinfo.isp.is_empty() { "-" } else { cinfo.isp.as_str() };
+                    let v_str = if !cinfo.verdict.is_empty() {
+                        cinfo.verdict.as_str()
+                    } else if !cinfo.ip_type.is_empty() {
+                        cinfo.ip_type.as_str()
+                    } else {
+                        "未知"
+                    };
+                    let disp_score = if cinfo.composite_score >= 0 { cinfo.composite_score } else { cinfo.fraud_score };
+                    let s = if disp_score >= 0 {
+                        format!("出口 {} · {} · {} · {} ({}分) · 点击看详情", cinfo.exit_ip, loc, isp_str, v_str, disp_score)
+                    } else {
+                        format!("出口 {} · {} · {} · {} · 点击看详情", cinfo.exit_ip, loc, isp_str, v_str)
+                    };
+                    let col = if cinfo.hosting || disp_score > 50 || cinfo.public_proxy == "Yes" {
+                        p.red
+                    } else if cinfo.proxy || disp_score > 15 {
+                        p.amber
+                    } else {
+                        p.green
+                    };
+                    (s, col, true)
+                }
+                Some(cinfo) if !cinfo.error.is_empty() => (format!("体检失败: {} · 点击重试", cinfo.error), p.red, true),
+                _ => ("点击「体检」并发检测 5 大情报源与综合风险分".to_string(), p.text_muted, false),
+            };
+            let chk_rect = FRect::new(cr.x + 16.0, cr.y + 79.0, cr.w - 32.0, 18.0);
+            d2d.draw_text(
+                &chk_txt,
+                chk_rect,
+                TextKind::Small,
+                chk_col,
+                AlignH::Left,
+                true,
+            );
+            if can_open {
+                ui.add_hit(chk_rect, Action::OpenResCheckModal(res.id.clone()));
+            }
+
+            let by = cr.y + 108.0;
+            let b_act = FRect::new(cr.x + 14.0, by, 42.0, 26.0);
+            ui.draw_btn(
+                d2d,
+                b_act,
+                if is_act { "停用" } else { "启用" },
+                is_act,
+                false,
+                Action::ActivateResidential(if is_act { String::new() } else { res.id.clone() }),
+            );
+
+            let b_fr = FRect::new(b_act.x + 46.0, by, 60.0, 26.0);
+            ui.draw_btn(d2d, b_fr, "选择前置", false, false, Action::SelectResidentialFront(res.id.clone()));
+
+            let b_p = FRect::new(b_fr.x + 64.0, by, 40.0, 26.0);
+            ui.draw_btn(d2d, b_p, "体检", false, false, Action::CheckResidential(res.id.clone()));
+
+            let b_e = FRect::new(b_p.x + 44.0, by, 36.0, 26.0);
+            ui.draw_btn(d2d, b_e, "编辑", false, false, Action::EditResidentialModal(res.id.clone()));
+
+            let b_c = FRect::new(b_e.x + 40.0, by, 36.0, 26.0);
+            ui.draw_btn(d2d, b_c, "复制", false, false, Action::CopyResidential(res.id.clone()));
+
+            let confirming = ui
+                .confirm_delete_res
+                .as_ref()
+                .map(|(di, until)| di == &res.id && Instant::now() < *until)
+                .unwrap_or(false);
+            let del_w = if confirming { 60.0 } else { 38.0 };
+            let b_d = FRect::new(cr.x + cr.w - del_w - 14.0, by, del_w, 26.0);
+            ui.draw_btn(d2d, b_d, if confirming { "确认?" } else { "删除" }, false, true, Action::DeleteResidential(res.id.clone()));
+        }
+
+        ui.clip_rect = None;
+        d2d.pop_clip();
+
+        if ui.max_scroll > 0.5 {
+            let track = FRect::new(cx + cw - 6.0, top_y, 6.0, view_h);
+            let hov = ui.hover_pos.map(|(mx, my)| track.contains(mx, my)).unwrap_or(false);
+            let drag = ui.scrollbar_drag.is_some();
+            ui.scrollbar_track = Some(track);
+            ui.scrollbar_thumb = d2d.draw_scrollbar(track, ui.scroll_y, ui.max_scroll, view_h, hov, drag, &p);
+        }
+        return;
+    }
+
+    if filtered_nodes.is_empty() {
         let empty_r = FRect::new(cx, top_y, cw, 160.0);
         d2d.draw_card(empty_r, &p, false);
+        let empty_msg = match &ui.node_filter {
+            NodeGroupFilter::Custom(g) => format!("分组「{}」暂无节点，可在「全部」中点击节点卡片的「分组」按钮移入，或直接导入", g),
+            _ => "暂无节点，点击右上角「剪贴板导入」或「手动导入」添加节点".to_string(),
+        };
         d2d.draw_text(
-            "暂无节点，点击右上角「剪贴板导入」或「手动导入」添加节点",
+            &empty_msg,
             empty_r,
             TextKind::Body,
             p.text_sub,
@@ -912,7 +1801,7 @@ fn render_nodes(
     let grid_w = cw - sb_reserve;
     let card_w = (grid_w - gap) * 0.5;
     let card_h = 110.0_f32;
-    let rows = (st.nodes.len() + 1) / 2;
+    let rows = (filtered_nodes.len() + 1) / 2;
     let total_h = (rows as f32) * (card_h + gap) - gap;
     let view_h = (dip_h - top_y - 14.0).max(200.0);
     ui.max_scroll = (total_h - view_h).max(0.0);
@@ -923,7 +1812,7 @@ fn render_nodes(
     d2d.push_clip(clip);
     ui.clip_rect = Some(clip);
 
-    for (i, node) in st.nodes.iter().enumerate() {
+    for (i, node) in filtered_nodes.iter().enumerate() {
         let r = i / 2;
         let c = i % 2;
         let x = cx + (c as f32) * (card_w + gap);
@@ -949,7 +1838,7 @@ fn render_nodes(
             node.name.clone()
         };
 
-        // Top-right: BOTH Protocol badge AND Latency badge side-by-side
+        // Top-right: Latency badge, Protocol badge, and optional Group badge
         let mut right_x = cr.x + cr.w - 14.0;
         if let Some(lat) = lat_map.get(&node.index) {
             let (ltxt, lfg, lbg) = if lat.ok {
@@ -977,6 +1866,14 @@ fn render_nodes(
         right_x -= tpill_w;
         d2d.draw_pill(right_x, cr.y + 12.0, &tr, p.text_sub, p.surface_sub, Some(p.border));
 
+        if matches!(ui.node_filter, NodeGroupFilter::All) && !node.group.is_empty() {
+            right_x -= 6.0;
+            let (gw, _) = d2d.measure_text(&node.group, TextKind::SmallBold, 90.0);
+            let gpill_w = (gw + 16.0).min(90.0);
+            right_x -= gpill_w;
+            d2d.draw_pill(right_x, cr.y + 12.0, &node.group, p.brand, p.brand_tint, None);
+        }
+
         d2d.draw_text(
             &title,
             FRect::new(cr.x + 16.0, cr.y + 12.0, (right_x - cr.x - 22.0).max(80.0), 22.0),
@@ -997,7 +1894,7 @@ fn render_nodes(
         );
 
         let by = cr.y + 70.0;
-        let b_sel = FRect::new(cr.x + 16.0, by, 76.0, 26.0);
+        let b_sel = FRect::new(cr.x + 14.0, by, 66.0, 26.0);
         let sel_hov = ui.is_hovered(b_sel);
         let sel_prs = sel_hov && ui.is_pressed(b_sel);
         d2d.draw_button_ex(b_sel, if is_act { "当前节点" } else { "切换使用" }, is_act, false, sel_hov, sel_prs, &p);
@@ -1005,22 +1902,25 @@ fn render_nodes(
             ui.add_hit(b_sel, Action::SelectNode(node.index));
         }
 
-        let b_p = FRect::new(b_sel.x + 82.0, by, 46.0, 26.0);
+        let b_p = FRect::new(b_sel.x + 70.0, by, 38.0, 26.0);
         ui.draw_btn(d2d, b_p, "测速", false, false, Action::PingNode(node.index));
 
-        let b_r = FRect::new(b_p.x + 52.0, by, 46.0, 26.0);
+        let b_g = FRect::new(b_p.x + 42.0, by, 38.0, 26.0);
+        ui.draw_btn(d2d, b_g, "分组", false, false, Action::AssignNodeGroup(node.index));
+
+        let b_r = FRect::new(b_g.x + 42.0, by, 38.0, 26.0);
         ui.draw_btn(d2d, b_r, "改名", false, false, Action::RenameNode(node.index, title));
 
-        let b_c = FRect::new(b_r.x + 52.0, by, 46.0, 26.0);
+        let b_c = FRect::new(b_r.x + 42.0, by, 38.0, 26.0);
         ui.draw_btn(d2d, b_c, "复制", false, false, Action::CopyNode(node.index));
 
         let confirming = ui
             .confirm_delete
             .map(|(di, until)| di == node.index && Instant::now() < until)
             .unwrap_or(false);
-        let del_w = if confirming { 72.0 } else { 46.0 };
+        let del_w = if confirming { 64.0 } else { 38.0 };
         let b_d = FRect::new(cr.x + cr.w - del_w - 14.0, by, del_w, 26.0);
-        ui.draw_btn(d2d, b_d, if confirming { "确认删除?" } else { "删除" }, false, true, Action::DeleteNode(node.index));
+        ui.draw_btn(d2d, b_d, if confirming { "确认?" } else { "删除" }, false, true, Action::DeleteNode(node.index));
     }
 
     ui.clip_rect = None;
@@ -1235,7 +2135,7 @@ fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, di
     let p = ui.palette;
     d2d.draw_text("系统设置", FRect::new(cx, 16.0, 200.0, 26.0), TextKind::H1, p.text, AlignH::Left, false);
     d2d.draw_text(
-        "TUN 守护服务、网络端口、住宅链式代理与程序更新",
+        "TUN 守护服务、网络端口、系统集成与程序更新",
         FRect::new(cx, 44.0, 420.0, 18.0),
         TextKind::Small,
         p.text_sub,
@@ -1247,7 +2147,7 @@ fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, di
     let body_w = cw - sb_reserve;
     let top_y = 74.0_f32;
     let view_h = (dip_h - top_y - 14.0).max(280.0);
-    let content_h = 626.0_f32;
+    let content_h = 506.0_f32;
     ui.max_scroll = (content_h - view_h).max(0.0);
     ui.scroll_y = ui.scroll_y.clamp(0.0, ui.max_scroll);
     ui.scrollbar_view_h = view_h;
@@ -1466,25 +2366,6 @@ fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, di
         d2d.draw_text(&inst_lbl, FRect::new(c3.x + 18.0, c3.y + 142.0, c3.w - 36.0, 24.0), TextKind::Small, p.text_muted, AlignH::Left, true);
     }
 
-    // Card 4: Chain Proxy
-    let c4 = FRect::new(cx, c2.y + c2.h + 14.0, body_w, 106.0);
-    d2d.draw_card(c4, &p, st.chain_proxy.enabled);
-    d2d.draw_text("住宅链式代理 (Client -> Kestrel VPS -> ChainProxy -> Target)", FRect::new(c4.x + 18.0, c4.y + 14.0, 460.0, 22.0), TextKind::CardTitle, p.text, AlignH::Left, false);
-
-    let cp_sw = FRect::new(c4.x + c4.w - 60.0, c4.y + 14.0, 44.0, 24.0);
-    d2d.draw_toggle_switch(cp_sw.x, cp_sw.y, st.chain_proxy.enabled, ui.is_hovered(cp_sw), &p);
-    ui.add_hit(cp_sw, Action::ToggleChain);
-
-    let cp_desc = if st.chain_proxy.host.is_empty() {
-        "尚未配置链式代理地址".to_string()
-    } else {
-        format!("当前配置: {}://{}:{} (用户: {})", st.chain_proxy.protocol, st.chain_proxy.host, st.chain_proxy.port, if st.chain_proxy.username.is_empty() { "-" } else { &st.chain_proxy.username })
-    };
-    d2d.draw_text(&cp_desc, FRect::new(c4.x + 18.0, c4.y + 54.0, c4.w - 148.0, 28.0), TextKind::Mono, p.text_sub, AlignH::Left, true);
-
-    let b_cp = FRect::new(c4.x + c4.w - 120.0, c4.y + 54.0, 102.0, 28.0);
-    ui.draw_btn(d2d, b_cp, "配置 URI...", false, false, Action::EditChainModal);
-
     ui.clip_rect = None;
     d2d.pop_clip();
 
@@ -1604,7 +2485,7 @@ pub fn dispatch_action(
         }
         Action::EditBypassDomains => {
             let init = st.tun_bypass_domains.join(", ");
-            if let Some(val) = prompt_text_dialog(hwnd_raw, "编辑 Fake-IP 过滤域名", "请输入域名或通配符后缀（逗号分隔，如 *.msftncsi.com, stun.*）:", &init, false) {
+            if let Some(val) = prompt_text_dialog(hwnd_raw, "编辑 Fake-IP 过滤域名", "请输入域名或通配符后缀（逗号分隔，如 *.msftncsi.com, nas.example.com；* 只匹配一级）:", &init, false) {
                 let domains: Vec<String> = val.split(|c| c == ',' || c == '\n').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                 let mtu = if st.tun_mtu > 0 { st.tun_mtu } else { 1500 };
                 client.post_json(
@@ -1647,7 +2528,11 @@ pub fn dispatch_action(
                             g.push_toast("剪贴板为空", true);
                         }
                     } else {
-                        client.post_json("/api/nodes/import", serde_json::json!({ "text": t }));
+                        let grp = match &ui.node_filter {
+                            NodeGroupFilter::Custom(g) => g.clone(),
+                            _ => String::new(),
+                        };
+                        client.post_json("/api/nodes/import", serde_json::json!({ "text": t, "group": grp }));
                     }
                 }
             }
@@ -1655,7 +2540,11 @@ pub fn dispatch_action(
         Action::ImportModal => {
             if let Some(txt) = prompt_text_dialog(hwnd_raw, "手动导入节点链接", "粘贴一条或多条 ksl4:// / gft3:// 链接（每行一条）:", "", true) {
                 if !txt.trim().is_empty() {
-                    client.post_json("/api/nodes/import", serde_json::json!({ "text": txt.trim() }));
+                    let grp = match &ui.node_filter {
+                        NodeGroupFilter::Custom(g) => g.clone(),
+                        _ => String::new(),
+                    };
+                    client.post_json("/api/nodes/import", serde_json::json!({ "text": txt.trim(), "group": grp }));
                 }
             }
         }
@@ -1684,6 +2573,245 @@ pub fn dispatch_action(
                 client.post_json("/api/nodes/delete", serde_json::json!({ "index": idx }));
             } else {
                 ui.confirm_delete = Some((idx, Instant::now() + Duration::from_secs(3)));
+            }
+        }
+        Action::SelectNodeGroup(filter) => {
+            ui.node_filter = filter;
+            ui.scroll_y = 0.0;
+            ui.confirm_delete = None;
+            ui.confirm_delete_group = None;
+            ui.confirm_delete_res = None;
+        }
+        Action::AddGroupModal => {
+            if let Some(name) = prompt_text_dialog(hwnd_raw, "新建节点分组", "请输入分组名称（如 美国、日本、游戏专用）:", "", false) {
+                let clean = name.trim();
+                if !clean.is_empty() {
+                    client.post_json("/api/nodes/groups/add", serde_json::json!({ "name": clean }));
+                    ui.node_filter = NodeGroupFilter::Custom(clean.to_string());
+                    ui.scroll_y = 0.0;
+                }
+            }
+        }
+        Action::DeleteGroup(name) => {
+            let confirmed = ui
+                .confirm_delete_group
+                .as_ref()
+                .map(|(gn, until)| gn == &name && Instant::now() < *until)
+                .unwrap_or(false);
+            if confirmed {
+                ui.confirm_delete_group = None;
+                ui.node_filter = NodeGroupFilter::All;
+                ui.scroll_y = 0.0;
+                client.post_json("/api/nodes/groups/delete", serde_json::json!({ "name": name }));
+            } else {
+                ui.confirm_delete_group = Some((name, Instant::now() + Duration::from_secs(3)));
+            }
+        }
+        Action::AssignNodeGroup(idx) => {
+            if st.node_groups.is_empty() {
+                if let Ok(mut g) = client.shared.lock() {
+                    g.push_toast("请先点击上方「+ 分组」创建一个自定义分组", true);
+                }
+                return;
+            }
+            let cur_group = st
+                .nodes
+                .iter()
+                .find(|n| n.index == idx)
+                .map(|n| n.group.as_str())
+                .unwrap_or("");
+            let mut options = Vec::with_capacity(st.node_groups.len() + 1);
+            options.push("未分组 (仅全部显示)".to_string());
+            for g in &st.node_groups {
+                options.push(g.clone());
+            }
+            let cur_sel = if cur_group.is_empty() {
+                0
+            } else {
+                st.node_groups
+                    .iter()
+                    .position(|g| g == cur_group)
+                    .map(|p| p + 1)
+                    .unwrap_or(0)
+            };
+            if let Some(sel) = pick_option_dialog(hwnd_raw, "分配节点分组", "选择该节点所属的自定义分组:", &options, cur_sel) {
+                let next_group = if sel == 0 {
+                    String::new()
+                } else {
+                    st.node_groups.get(sel - 1).cloned().unwrap_or_default()
+                };
+                client.post_json("/api/nodes/group", serde_json::json!({ "index": idx, "group": next_group }));
+            }
+        }
+        Action::ImportResidentialClip => {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(txt) = cb.get_text() {
+                    let t = txt.trim().to_string();
+                    if t.is_empty() {
+                        if let Ok(mut g) = client.shared.lock() {
+                            g.push_toast("剪贴板为空", true);
+                        }
+                    } else {
+                        client.post_json("/api/residential/import", serde_json::json!({ "text": t, "front_node_idx": -1 }));
+                    }
+                }
+            }
+        }
+        Action::AddResidentialModal => {
+            if let Some(txt) = prompt_text_dialog(
+                hwnd_raw,
+                "添加家宽节点",
+                "支持 socks5://、http://、https:// 或 host:port:user:pass（可多行，#名称）:",
+                "",
+                true,
+            ) {
+                if !txt.trim().is_empty() {
+                    client.post_json("/api/residential/import", serde_json::json!({ "text": txt.trim(), "front_node_idx": -1 }));
+                }
+            }
+        }
+        Action::ActivateResidential(id) => {
+            client.post_json("/api/residential/activate", serde_json::json!({ "id": id }));
+        }
+        Action::SelectResidentialFront(id) => {
+            let cur_front = st
+                .residential_nodes
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.front_node_idx)
+                .unwrap_or(-1);
+            let mut options = Vec::with_capacity(st.nodes.len() + 1);
+            options.push("跟随当前节点 (自动)".to_string());
+            for n in &st.nodes {
+                let nm = if n.name.is_empty() {
+                    format!("{}:{}", n.host, n.port)
+                } else {
+                    n.name.clone()
+                };
+                options.push(format!("{} ({}:{})", nm, n.host, n.port));
+            }
+            let cur_sel = if cur_front < 0 {
+                0
+            } else {
+                st.nodes
+                    .iter()
+                    .position(|n| n.index as i32 == cur_front)
+                    .map(|p| p + 1)
+                    .unwrap_or(0)
+            };
+            if let Some(sel) = pick_option_dialog(
+                hwnd_raw,
+                "选择前置节点",
+                "流量路径: 本机 → 前置节点 → 家宽节点 → 目标网站",
+                &options,
+                cur_sel,
+            ) {
+                let next_idx = if sel == 0 {
+                    -1
+                } else {
+                    st.nodes.get(sel - 1).map(|n| n.index as i32).unwrap_or(-1)
+                };
+                client.post_json("/api/residential/front", serde_json::json!({ "id": id, "front_node_idx": next_idx }));
+            }
+        }
+        Action::CheckResidential(id) => {
+            ui.res_check_modal = Some(id.clone());
+            client.send(CoreCmd::CheckResidential(id));
+        }
+        Action::OpenResCheckModal(id) => {
+            ui.res_check_modal = Some(id);
+        }
+        Action::CloseResCheckModal => {
+            ui.res_check_modal = None;
+        }
+        Action::Noop => {}
+        Action::CopyResCheckReport(id) => {
+            let report_opt = {
+                let res_name = st
+                    .residential_nodes
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                client.shared.lock().ok().and_then(|g| {
+                    g.res_checks.get(&id).map(|c| {
+                        let mut lines = Vec::new();
+                        lines.push(format!("【Kestrel 家宽深度体检报告】{}", res_name));
+                        lines.push(format!(
+                            "出口 IP: {} | 延迟: {} ms | 综合分: {}/100 ({})",
+                            c.exit_ip, c.rtt_ms, c.composite_score, c.verdict
+                        ));
+                        lines.push(format!(
+                            "归属地: {}/{}/{} | 时区: {}",
+                            c.country_code, c.region, c.city, c.timezone
+                        ));
+                        lines.push(format!("运营商: {} | 组织: {} | ASN: {} ({})", c.isp, c.org, c.as_info, c.ip_range));
+                        lines.push(format!("rDNS: {} ({})", c.hostname, c.rdns_type));
+                        lines.push(format!(
+                            "风险标记: 机房={} 代理={} VPN={} Tor={} 移动={} 地理一致={} | 共享设备(IP/段): {}/{} | 黑名单: {}/{}",
+                            c.hosting, c.proxy, c.vpn, c.tor, c.mobile, c.geo_consistent,
+                            c.shared_devices_ip, c.shared_devices_subnet,
+                            c.blacklists_hit.len(), c.blacklists_checked
+                        ));
+                        lines.push("--- 各情报源明细 ---".to_string());
+                        for s in &c.sources {
+                            if s.ok {
+                                lines.push(format!("- {} ({}ms): {}", s.source, s.latency_ms, s.summary));
+                            } else {
+                                lines.push(format!("- {} ({}ms): 失败 ({})", s.source, s.latency_ms, s.error));
+                            }
+                        }
+                        lines.join("\r\n")
+                    })
+                })
+            };
+            if let Some(txt) = report_opt {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(txt);
+                }
+                if let Ok(mut g) = client.shared.lock() {
+                    g.push_toast("体检报告已复制到剪贴板", false);
+                }
+            }
+        }
+        Action::EditResidentialModal(id) => {
+            if let Some(res) = st.residential_nodes.iter().find(|r| r.id == id) {
+                let init = format_res_uri(res);
+                if let Some(uri) = prompt_text_dialog(
+                    hwnd_raw,
+                    "编辑家宽节点",
+                    "修改代理 URI（可通过 #名称 修改备注）:",
+                    &init,
+                    false,
+                ) {
+                    if !uri.trim().is_empty() {
+                        client.post_json("/api/residential/update", serde_json::json!({ "id": id, "uri": uri.trim(), "name": "" }));
+                    }
+                }
+            }
+        }
+        Action::CopyResidential(id) => {
+            if let Some(res) = st.residential_nodes.iter().find(|r| r.id == id) {
+                let uri = format_res_uri(res);
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(uri);
+                }
+                if let Ok(mut g) = client.shared.lock() {
+                    g.push_toast("家宽代理 URI 已复制到剪贴板", false);
+                }
+            }
+        }
+        Action::DeleteResidential(id) => {
+            let confirmed = ui
+                .confirm_delete_res
+                .as_ref()
+                .map(|(di, until)| di == &id && Instant::now() < *until)
+                .unwrap_or(false);
+            if confirmed {
+                ui.confirm_delete_res = None;
+                client.post_json("/api/residential/delete", serde_json::json!({ "id": id }));
+            } else {
+                ui.confirm_delete_res = Some((id, Instant::now() + Duration::from_secs(3)));
             }
         }
         Action::SetSubRoute(sr) => {
@@ -1731,32 +2859,6 @@ pub fn dispatch_action(
                         let hop = parts.get(2).copied().unwrap_or("").trim();
                         client.post_json("/api/settings/params", serde_json::json!({ "up_mbps": up, "down_mbps": down, "hop_range": hop }));
                     }
-                }
-            }
-        }
-        Action::ToggleChain => {
-            client.post_json(
-                "/api/settings/chain-proxy",
-                serde_json::json!({
-                    "enabled": !st.chain_proxy.enabled,
-                    "protocol": if st.chain_proxy.protocol.is_empty() { "socks5" } else { &st.chain_proxy.protocol },
-                    "host": st.chain_proxy.host,
-                    "port": st.chain_proxy.port,
-                    "username": st.chain_proxy.username,
-                    "password": st.chain_proxy.password,
-                    "block_udp": st.chain_proxy.block_udp.unwrap_or(true)
-                }),
-            );
-        }
-        Action::EditChainModal => {
-            let init = if !st.chain_proxy.host.is_empty() {
-                format!("{}://{}:{}@{}:{}", if st.chain_proxy.protocol.is_empty() { "socks5" } else { &st.chain_proxy.protocol }, st.chain_proxy.username, st.chain_proxy.password, st.chain_proxy.host, st.chain_proxy.port)
-            } else {
-                String::new()
-            };
-            if let Some(uri) = prompt_text_dialog(hwnd_raw, "配置住宅链式代理", "输入代理 URI (socks5://user:pass@host:port 或 http://...):", &init, false) {
-                if !uri.trim().is_empty() {
-                    client.post_json("/api/settings/chain-proxy", serde_json::json!({ "enabled": true, "uri": uri.trim() }));
                 }
             }
         }
@@ -2050,6 +3152,292 @@ pub fn prompt_text_dialog(
         let st = state.into_inner();
         if st.accepted {
             Some(st.result)
+        } else {
+            None
+        }
+    }
+}
+
+/// Native Win32 modal option picker dialog (LISTBOX) with Per-Monitor High-DPI scaling
+/// and ClearType Microsoft YaHei UI font.
+pub fn pick_option_dialog(
+    parent_raw: isize,
+    title: &str,
+    prompt: &str,
+    options: &[String],
+    current_idx: usize,
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    use std::cell::RefCell;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows::Win32::Graphics::Gdi::{
+        CreateFontW, DeleteObject, GetStockObject, HBRUSH, HFONT, CLEARTYPE_QUALITY,
+        DEFAULT_CHARSET, DEFAULT_GUI_FONT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassExW,
+        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND,
+        WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
+        WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    };
+
+    const ID_LIST: usize = 201;
+    const ID_OK: usize = 202;
+    const ID_CANCEL: usize = 203;
+    const LB_ADDSTRING: u32 = 0x0180;
+    const LB_SETCURSEL: u32 = 0x0186;
+    const LB_GETCURSEL: u32 = 0x0188;
+    const LBS_NOTIFY: u32 = 0x0001;
+    const LBN_DBLCLK: usize = 2;
+
+    struct PickState {
+        h_list: HWND,
+        accepted: bool,
+        selected: usize,
+    }
+
+    unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                let code = (wparam.0 >> 16) & 0xFFFF;
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<PickState>;
+                if !ptr.is_null() {
+                    if id == ID_OK || (id == ID_LIST && code == LBN_DBLCLK) {
+                        let mut st = (*ptr).borrow_mut();
+                        let sel = SendMessageW(st.h_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        if sel >= 0 {
+                            st.selected = sel as usize;
+                            st.accepted = true;
+                        }
+                        let _ = DestroyWindow(hwnd);
+                        return LRESULT(0);
+                    } else if id == ID_CANCEL {
+                        let _ = DestroyWindow(hwnd);
+                        return LRESULT(0);
+                    }
+                }
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe {
+        let h_inst = HINSTANCE(GetModuleHandleW(None).ok()?.0);
+        let cls_w = wide_z("KestrelMaxPickDlg");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(dlg_proc),
+            hInstance: h_inst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut _),
+            lpszClassName: PCWSTR(cls_w.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let parent = HWND(parent_raw as *mut _);
+        let dpi = (GetDpiForWindow(parent) as f32).max(96.0);
+        let s = dpi / 96.0;
+        let sc = |v: i32| -> i32 { ((v as f32) * s).round() as i32 };
+
+        let dlg_w = sc(460);
+        let dlg_h = sc(330);
+        let mut pr = RECT::default();
+        let _ = GetWindowRect(parent, &mut pr);
+        let px = pr.left + (pr.right - pr.left - dlg_w) / 2;
+        let py = pr.top + (pr.bottom - pr.top - dlg_h) / 2;
+
+        let title_w = wide_z(title);
+        let hwnd_dlg = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            px,
+            py,
+            dlg_w,
+            dlg_h,
+            parent,
+            None,
+            h_inst,
+            None,
+        )
+        .ok()?;
+        let dark_val: u32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd_dlg,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let font_name = wide_z("Microsoft YaHei UI");
+        let mut hfont = CreateFontW(
+            -sc(14),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY.0 as u32,
+            0,
+            PCWSTR(font_name.as_ptr()),
+        );
+        if hfont.is_invalid() {
+            hfont = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
+        }
+
+        let static_cls = wide_z("STATIC");
+        let prompt_w = wide_z(prompt);
+        let h_lbl = CreateWindowExW(
+            Default::default(),
+            PCWSTR(static_cls.as_ptr()),
+            PCWSTR(prompt_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            sc(18),
+            sc(14),
+            dlg_w - sc(48),
+            sc(20),
+            hwnd_dlg,
+            None,
+            h_inst,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(h_lbl, WM_SETFONT, WPARAM(hfont.0 as usize), LPARAM(1));
+
+        let list_cls = wide_z("LISTBOX");
+        let list_h = sc(188);
+        let list_style = WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_VSCROLL
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(LBS_NOTIFY);
+        let h_list = CreateWindowExW(
+            Default::default(),
+            PCWSTR(list_cls.as_ptr()),
+            None,
+            list_style,
+            sc(18),
+            sc(42),
+            dlg_w - sc(50),
+            list_h,
+            hwnd_dlg,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(ID_LIST as *mut _),
+            h_inst,
+            None,
+        )
+        .ok()?;
+        SendMessageW(h_list, WM_SETFONT, WPARAM(hfont.0 as usize), LPARAM(1));
+        for opt in options {
+            let opt_w = wide_z(opt);
+            SendMessageW(h_list, LB_ADDSTRING, WPARAM(0), LPARAM(opt_w.as_ptr() as isize));
+        }
+        let init_sel = current_idx.min(options.len().saturating_sub(1));
+        SendMessageW(h_list, LB_SETCURSEL, WPARAM(init_sel), LPARAM(0));
+
+        let btn_cls = wide_z("BUTTON");
+        let ok_w = wide_z("确定");
+        let can_w = wide_z("取消");
+        let by = sc(42) + list_h + sc(14);
+        let h_ok = CreateWindowExW(
+            Default::default(),
+            PCWSTR(btn_cls.as_ptr()),
+            PCWSTR(ok_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            dlg_w - sc(194),
+            by,
+            sc(78),
+            sc(30),
+            hwnd_dlg,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(ID_OK as *mut _),
+            h_inst,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(h_ok, WM_SETFONT, WPARAM(hfont.0 as usize), LPARAM(1));
+
+        let h_can = CreateWindowExW(
+            Default::default(),
+            PCWSTR(btn_cls.as_ptr()),
+            PCWSTR(can_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            dlg_w - sc(106),
+            by,
+            sc(78),
+            sc(30),
+            hwnd_dlg,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(ID_CANCEL as *mut _),
+            h_inst,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(h_can, WM_SETFONT, WPARAM(hfont.0 as usize), LPARAM(1));
+
+        let state = RefCell::new(PickState {
+            h_list,
+            accepted: false,
+            selected: init_sel,
+        });
+        SetWindowLongPtrW(hwnd_dlg, GWLP_USERDATA, &state as *const _ as isize);
+
+        let _ = EnableWindow(parent, false);
+        let _ = ShowWindow(hwnd_dlg, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd_dlg);
+        let _ = SetFocus(h_list);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN {
+                let vk = msg.wParam.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    let _ = SendMessageW(hwnd_dlg, WM_COMMAND, WPARAM(ID_CANCEL), LPARAM(0));
+                    continue;
+                }
+                if vk == VK_RETURN.0 {
+                    let _ = SendMessageW(hwnd_dlg, WM_COMMAND, WPARAM(ID_OK), LPARAM(0));
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = EnableWindow(parent, true);
+        let _ = SetForegroundWindow(parent);
+        let _ = DeleteObject(hfont);
+
+        let st = state.into_inner();
+        if st.accepted {
+            Some(st.selected)
         } else {
             None
         }

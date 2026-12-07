@@ -67,6 +67,7 @@ type Link struct {
 	DownMbps  int     `json:"down_mbps,omitempty"` // optional Smart-Brutal download target Mbps (0 = Auto-Probe)
 	Params    *Params `json:"params,omitempty"`
 	Remark    string  `json:"remark,omitempty"`
+	Group     string  `json:"group,omitempty"`
 }
 
 var hostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?$`)
@@ -196,6 +197,7 @@ func (l *Link) Validate() error {
 func (l *Link) Encode() string {
 	cp := *l
 	cp.Remark = "" // keep wire base64 compact; remark travels in URL #fragment
+	cp.Group = ""
 	scheme := "ksl4://"
 	if cp.V == 2 && !cp.SplitSNI && cp.HopRange == "" && (cp.Transport == "" || cp.Transport == "tcp") {
 		scheme = "gft2://"

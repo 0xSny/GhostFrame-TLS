@@ -33,16 +33,18 @@ import (
 // BridgeConfig configures a standalone gVisor / Mixed TUN stack that forwards TCP/UDP
 // traffic to a local SOCKS5 upstream (used by Kestrel-Max privileged service).
 type BridgeConfig struct {
-	MTU            int
-	UpstreamSOCKS  string
-	EnableIPv6     bool
-	DesktopProfile bool
-	StackMode      string // "mixed" (default), "gvisor", "system"
-	TunIPv4        string // local TUN IPv4 for native OS TCP NAT (default 198.18.0.2)
-	FakeCachePath  string
-	BypassDomains  []string
-	PhysicalDNS    []string
-	OnBypassIPs    func(ips []string)
+	MTU               int
+	UpstreamSOCKS     string
+	EnableIPv6        bool
+	BlockStunBypass   bool
+	DesktopProfile    bool
+	StackMode         string // "mixed" (default), "gvisor", "system"
+	TunIPv4           string // local TUN IPv4 for native OS TCP NAT (default 198.18.0.2)
+	FakeCachePath     string
+	BypassDomains     []string
+	PhysicalDNS       []string
+	OnBypassIPs       func(ips []string)
+	OnBypassDomainIPs func(domain string, ips []string)
 }
 
 type socksDataStream struct {
@@ -69,9 +71,10 @@ type Bridge struct {
 	maxActiveTCP   int32
 	maxActiveUDP   int32
 	udpIdle        time.Duration
-	fakeIP         *FakeIPPool
-	sysTCP         *systemTCPRedirector
-	onBypassIPs    func(ips []string)
+	fakeIP            *FakeIPPool
+	sysTCP            *systemTCPRedirector
+	onBypassIPs       func(ips []string)
+	onBypassDomainIPs func(domain string, ips []string)
 
 	upstream atomic.Value // string
 	physDNS  atomic.Value // []string
@@ -168,6 +171,7 @@ func NewBridge(writer PacketWriter, cfg BridgeConfig) (*Bridge, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	fp := NewFakeIPPoolWithPersistence(fakeCap, cfg.FakeCachePath)
 	fp.SetIPv6Enabled(cfg.EnableIPv6)
+	fp.SetBlockStunBypass(cfg.BlockStunBypass)
 	fp.SetBypassSuffixes(cfg.BypassDomains)
 
 	stackMode := strings.ToLower(strings.TrimSpace(cfg.StackMode))
@@ -185,8 +189,9 @@ func NewBridge(writer PacketWriter, cfg BridgeConfig) (*Bridge, error) {
 		maxActiveTCP:   maxTCP,
 		maxActiveUDP:   maxUDP,
 		udpIdle:        udpIdle,
-		fakeIP:         fp,
-		onBypassIPs:    cfg.OnBypassIPs,
+		fakeIP:            fp,
+		onBypassIPs:       cfg.OnBypassIPs,
+		onBypassDomainIPs: cfg.OnBypassDomainIPs,
 		ns:             ns,
 		ep:             ep,
 		ctx:            ctx,
@@ -232,6 +237,22 @@ func (b *Bridge) SetBypassDomains(domains []string) {
 	if b.fakeIP != nil {
 		b.fakeIP.SetBypassSuffixes(domains)
 	}
+}
+
+// SetBlockStunBypass toggles whether WebRTC/STUN/TURN patterns are excluded from physical DNS bypass.
+func (b *Bridge) SetBlockStunBypass(block bool) []string {
+	if b.fakeIP == nil {
+		return nil
+	}
+	return b.fakeIP.SetBlockStunBypass(block)
+}
+
+// BlockStunBypass reports whether STUN/TURN physical bypass is currently blocked.
+func (b *Bridge) BlockStunBypass() bool {
+	if b.fakeIP == nil {
+		return false
+	}
+	return b.fakeIP.BlockStunBypass()
 }
 
 // SetPhysicalDNS updates physical DNS servers used for bypass domains.
@@ -350,12 +371,18 @@ func (b *Bridge) resolveDestination(ip net.IP, dstPort uint16) (target string, i
 	return net.JoinHostPort(ip.String(), portStr), false, hitFakeRange
 }
 
-func (b *Bridge) dispatchBypassIPs(ips []string) {
-	if b.onBypassIPs == nil || len(ips) == 0 {
+func (b *Bridge) dispatchBypassDomainIPs(domain string, ips []string) {
+	if len(ips) == 0 {
 		return
 	}
 	cp := append([]string(nil), ips...)
-	go b.onBypassIPs(cp)
+	if b.onBypassDomainIPs != nil {
+		go b.onBypassDomainIPs(domain, cp)
+		return
+	}
+	if b.onBypassIPs != nil {
+		go b.onBypassIPs(cp)
+	}
 }
 
 func (b *Bridge) currentUpstream() string {
@@ -470,7 +497,7 @@ func (b *Bridge) handleTCPDNS(conn *gonet.TCPConn) {
 			return
 		}
 		b.dnsQueries.Add(1)
-		resp, ok := b.fakeIP.HandleDNSQueryWithBypassCallback(query, b.forwardPhysicalDNS, b.dispatchBypassIPs)
+		resp, ok := b.fakeIP.HandleDNSQueryWithBypassDomainCallback(query, b.forwardPhysicalDNS, b.dispatchBypassDomainIPs)
 		if !ok || len(resp) == 0 {
 			return
 		}
@@ -590,7 +617,7 @@ func (b *Bridge) handleUDPDNS(conn *gonet.UDPConn) {
 	if err != nil || n < 12 {
 		return
 	}
-	if resp, ok := b.fakeIP.HandleDNSQueryWithBypassCallback(buf[:n], b.forwardPhysicalDNS, b.dispatchBypassIPs); ok {
+	if resp, ok := b.fakeIP.HandleDNSQueryWithBypassDomainCallback(buf[:n], b.forwardPhysicalDNS, b.dispatchBypassDomainIPs); ok {
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = conn.Write(resp)
 	}

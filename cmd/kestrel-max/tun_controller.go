@@ -72,8 +72,9 @@ func (c *maxTunController) Status() map[string]any {
 		"mtu":            mtu,
 		"strict_route":   strict,
 		"stack_mode":     stackMode,
-		"bypass_domains": domains,
-		"exclude_cidrs":  excludeCIDRs,
+		"bypass_domains":    domains,
+		"exclude_cidrs":     excludeCIDRs,
+		"block_stun_bypass": c.eng.BlockStunBypass(),
 	}
 
 	c.mu.Lock()
@@ -97,6 +98,9 @@ func (c *maxTunController) Status() map[string]any {
 			out["physical_gateway"] = st.PhysicalGateway
 			out["effective_stack"] = st.EffectiveStack
 			out["stats"] = st.Stats
+			if st.TunActive {
+				out["block_stun_bypass"] = st.BlockStunBypass
+			}
 			if st.LastError != "" && lastErr == "" {
 				lastErr = st.LastError
 			}
@@ -169,6 +173,10 @@ func (c *maxTunController) UpdateOptions(mtu int, strictRoute bool, stackMode st
 
 func (c *maxTunController) SyncEngineState() {
 	_ = c.syncInternal(false)
+}
+
+func (c *maxTunController) SyncEngineStateStrict() error {
+	return c.syncInternal(false)
 }
 
 func (c *maxTunController) StartWatchdog() {
@@ -308,6 +316,7 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 		return err
 	}
 	ipv6On := c.eng.IPv6Enabled()
+	blockStun := c.eng.BlockStunBypass()
 
 	bypassIPs := append([]string{}, c.eng.NodeHostIPs()...)
 	bypassIPs = append(bypassIPs, c.eng.NodeHostIPv6s()...)
@@ -345,8 +354,9 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 		if hotOK {
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 			berr := c.cli.UpdateBypass(ctx2, tunsvc.BypassRequest{
-				BypassIPs:     bypassIPs,
-				BypassDomains: domains,
+				BypassIPs:       bypassIPs,
+				BypassDomains:   domains,
+				BlockStunBypass: blockStun,
 			})
 			cancel2()
 			if berr == nil {
@@ -366,6 +376,7 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 		SocksAddr:         socksAddr,
 		MTU:               mtu,
 		EnableIPv6:        ipv6On,
+		BlockStunBypass:   blockStun,
 		StrictRoute:       strict,
 		StackMode:         stackMode,
 		BypassIPs:         bypassIPs,

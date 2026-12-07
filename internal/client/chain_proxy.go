@@ -1,30 +1,426 @@
 package client
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"ghostframe/internal/gft"
 )
 
 const chainProxyHandshakeTimeout = 10 * time.Second
 
-// ChainProxyConfig configures an optional second-hop upstream proxy (e.g. residential SOCKS5/HTTP IP)
+// ChainProxyConfig configures an optional second-hop upstream proxy (e.g. residential SOCKS5/HTTP/HTTPS IP)
 // dialed through the encrypted GhostFrame VPS tunnel: Client -> Kestrel VPS -> ChainProxy -> Target.
 type ChainProxyConfig struct {
 	Enabled  bool   `json:"enabled"`
-	Protocol string `json:"protocol"` // "socks5" or "http"
+	Protocol string `json:"protocol"` // "socks5", "http", or "https"
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
 	Remark   string `json:"remark,omitempty"`
 	BlockUDP *bool  `json:"block_udp,omitempty"` // default true when enabled: blocks raw VPS UDP/QUIC to prevent dual-IP leaks
+}
+
+// ResidentialNode represents a saved residential upstream proxy entry in the fixed "家宽" group.
+type ResidentialNode struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Protocol     string `json:"protocol"` // "socks5", "http", or "https"
+	Host         string `json:"host"`
+	Port         int    `json:"port"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	BlockUDP     *bool  `json:"block_udp,omitempty"`
+	FrontNodeIdx int    `json:"front_node_idx"` // -1 = follow current active Kestrel node
+}
+
+// ResidentialPingResult holds latency probe output for a residential node through the active tunnel.
+type ResidentialPingResult struct {
+	ID    string `json:"id"`
+	OK    bool   `json:"ok"`
+	RTTMs int64  `json:"rtt_ms"`
+	Error string `json:"error,omitempty"`
+}
+
+// IPSourceResult represents one upstream IP intelligence API's response in a multi-source check.
+type IPSourceResult struct {
+	Source      string `json:"source"`
+	OK          bool   `json:"ok"`
+	LatencyMs   int64  `json:"latency_ms"`
+	RiskScore   int    `json:"risk_score"` // -1 if unavailable
+	RiskLevel   string `json:"risk_level,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	City        string `json:"city,omitempty"`
+	ISP         string `json:"isp,omitempty"`
+	IsHosting   *bool  `json:"is_hosting,omitempty"`
+	IsProxy     *bool  `json:"is_proxy,omitempty"`
+	IsVPN       *bool  `json:"is_vpn,omitempty"`
+	IsTor       *bool  `json:"is_tor,omitempty"`
+	IsMobile    *bool  `json:"is_mobile,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// ResidentialCheckResult holds full residential IP cleanliness, ISP classification, and fraud risk check output.
+type ResidentialCheckResult struct {
+	ID                  string           `json:"id"`
+	OK                  bool             `json:"ok"`
+	RTTMs               int64            `json:"rtt_ms"`
+	ExitIP              string           `json:"exit_ip,omitempty"`
+	CountryCode         string           `json:"country_code,omitempty"`
+	Region              string           `json:"region,omitempty"`
+	City                string           `json:"city,omitempty"`
+	Timezone            string           `json:"timezone,omitempty"`
+	ISP                 string           `json:"isp,omitempty"`
+	Org                 string           `json:"org,omitempty"`
+	AS                  string           `json:"as,omitempty"`
+	IPRange             string           `json:"ip_range,omitempty"`
+	Hostname            string           `json:"hostname,omitempty"`
+	RDNSType            string           `json:"rdns_type,omitempty"`
+	Hosting             bool             `json:"hosting"`
+	Proxy               bool             `json:"proxy"`
+	VPN                 bool             `json:"vpn"`
+	Tor                 bool             `json:"tor"`
+	Mobile              bool             `json:"mobile"`
+	GeoConsistent       bool             `json:"geo_consistent"`
+	GeoCountries        []string         `json:"geo_countries,omitempty"`
+	SharedDevicesIP     int              `json:"shared_devices_ip"`
+	SharedDevicesSubnet int              `json:"shared_devices_subnet"`
+	BlacklistsHit       []string         `json:"blacklists_hit,omitempty"`
+	BlacklistsChecked   int              `json:"blacklists_checked"`
+	CleanSourceCount    int              `json:"clean_source_count"`
+	TotalRiskSources    int              `json:"total_risk_sources"`
+	CompositeScore      int              `json:"composite_score"`
+	Verdict             string           `json:"verdict,omitempty"`
+	IPType              string           `json:"ip_type,omitempty"`      // "纯净ISP" / "移动家宽" / "代理池" / "机房"
+	FraudScore          int              `json:"fraud_score"`            // -1 if unavailable
+	Risk                string           `json:"risk,omitempty"`         // "low" / "medium" / "high" / "very high"
+	PublicProxy         string           `json:"public_proxy,omitempty"` // "Yes" / "No"
+	Sources             []IPSourceResult `json:"sources,omitempty"`
+	CheckedAt           string           `json:"checked_at,omitempty"`
+	Error               string           `json:"error,omitempty"`
+}
+
+type scamalyticsReport struct {
+	Score             int
+	Risk              string
+	Hostname          string
+	ASN               string
+	ISP               string
+	Org               string
+	CountryCode       string
+	Region            string
+	City              string
+	Datacenter        bool
+	Server            bool
+	PublicProxy       string
+	VPN               bool
+	Tor               bool
+	BlacklistsHit     []string
+	BlacklistsChecked int
+}
+
+var (
+	scamScoreRe = regexp.MustCompile(`Fraud Score:\s*(\d+)`)
+	scamRiskRe  = regexp.MustCompile(`"risk"\s*:\s*"([^"]+)"`)
+	scamRowRe   = regexp.MustCompile(`(?s)<th>([^<]+)</th>\s*<td[^>]*>(.*?)</td>`)
+	htmlTagRe   = regexp.MustCompile(`<[^>]+>`)
+)
+
+func classifyResidentialIP(hosting, proxy, mobile bool) string {
+	switch {
+	case hosting:
+		return "机房"
+	case proxy:
+		return "代理池"
+	case mobile:
+		return "移动家宽"
+	default:
+		return "纯净ISP"
+	}
+}
+
+func isValidScamText(v string) bool {
+	if v == "" {
+		return false
+	}
+	low := strings.ToLower(v)
+	return low != "n/a" && low != "unknown" && low != "-"
+}
+
+func parseScamalyticsHTML(html string) scamalyticsReport {
+	rep := scamalyticsReport{Score: -1}
+	if m := scamScoreRe.FindStringSubmatch(html); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			rep.Score = v
+		}
+	}
+	if m := scamRiskRe.FindStringSubmatch(html); len(m) == 2 {
+		rep.Risk = strings.TrimSpace(m[1])
+	}
+	for _, m := range scamRowRe.FindAllStringSubmatch(html, -1) {
+		if len(m) != 3 {
+			continue
+		}
+		key := strings.TrimSpace(m[1])
+		val := strings.TrimSpace(htmlTagRe.ReplaceAllString(m[2], ""))
+		low := strings.ToLower(val)
+		switch key {
+		case "Hostname":
+			if rep.Hostname == "" && isValidScamText(val) {
+				rep.Hostname = val
+			}
+		case "ASN":
+			if rep.ASN == "" && isValidScamText(val) {
+				rep.ASN = val
+			}
+		case "ISP Name":
+			if rep.ISP == "" && isValidScamText(val) {
+				rep.ISP = val
+			}
+		case "Organization Name":
+			if rep.Org == "" && isValidScamText(val) {
+				rep.Org = val
+			}
+		case "Country Code":
+			if rep.CountryCode == "" && isValidScamText(val) {
+				rep.CountryCode = val
+			}
+		case "State / Province":
+			if rep.Region == "" && isValidScamText(val) {
+				rep.Region = val
+			}
+		case "City":
+			if rep.City == "" && isValidScamText(val) {
+				rep.City = val
+			}
+		case "Datacenter":
+			if low == "yes" {
+				rep.Datacenter = true
+			}
+		case "Server":
+			if low == "yes" {
+				rep.Server = true
+			}
+		case "Anonymizing VPN":
+			if low == "yes" {
+				rep.VPN = true
+			}
+		case "Tor Exit Node":
+			if low == "yes" {
+				rep.Tor = true
+			}
+		case "Public Proxy":
+			if low == "yes" {
+				rep.PublicProxy = "Yes"
+			} else if rep.PublicProxy == "" && low == "no" {
+				rep.PublicProxy = "No"
+			}
+		case "Firehol", "IP2ProxyLite", "IPsum", "Spamhaus", "X4Bnet Spambot":
+			if low == "yes" || low == "no" {
+				rep.BlacklistsChecked++
+				if low == "yes" {
+					rep.BlacklistsHit = append(rep.BlacklistsHit, key)
+				}
+			}
+		}
+	}
+	return rep
+}
+
+func classifyRDNS(hostname string) string {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	if h == "" {
+		return "无 rDNS"
+	}
+	for _, kw := range []string{".res.", ".dynamic.", ".dhcp.", ".dsl.", ".cable.", ".home.", ".fiber.", ".fios.", ".broadband.", ".cpe.", ".pool.", ".client."} {
+		if strings.Contains(h, kw) {
+			return "住宅 rDNS"
+		}
+	}
+	for _, kw := range []string{".static.", ".vps.", ".cloud.", ".host", ".server.", ".compute.", ".amazonaws.", ".linode.", ".vultr.", ".digitalocean.", ".hetzner."} {
+		if strings.Contains(h, kw) {
+			return "静态/机房 rDNS"
+		}
+	}
+	return "普通 rDNS"
+}
+
+func computeCompositeCheck(res *ResidentialCheckResult) {
+	if res == nil {
+		return
+	}
+	countrySet := make(map[string]struct{})
+	var countries []string
+	var weightedSum, weightTotal float64
+	hostingHits := 0
+	proxyHits := 0
+	res.TotalRiskSources = 0
+	res.CleanSourceCount = 0
+
+	for _, src := range res.Sources {
+		if !src.OK {
+			continue
+		}
+		cc := strings.ToUpper(strings.TrimSpace(src.CountryCode))
+		if cc != "" {
+			if _, ok := countrySet[cc]; !ok {
+				countrySet[cc] = struct{}{}
+				countries = append(countries, cc)
+			}
+		}
+		hasRiskInfo := src.RiskScore >= 0 || src.IsHosting != nil || src.IsProxy != nil || src.IsVPN != nil || src.IsTor != nil
+		if !hasRiskInfo {
+			continue
+		}
+		res.TotalRiskSources++
+		srcHosting := src.IsHosting != nil && *src.IsHosting
+		srcProxy := (src.IsProxy != nil && *src.IsProxy) || (src.IsVPN != nil && *src.IsVPN) || (src.IsTor != nil && *src.IsTor)
+		if srcHosting {
+			hostingHits++
+		}
+		if srcProxy {
+			proxyHits++
+		}
+		if !srcHosting && !srcProxy && (src.RiskScore < 0 || src.RiskScore <= 25) {
+			res.CleanSourceCount++
+		}
+		if src.RiskScore >= 0 {
+			w := 0.2
+			switch src.Source {
+			case "Scamalytics":
+				w = 0.55
+			case "proxycheck":
+				w = 0.25
+			case "ipquery":
+				w = 0.20
+			}
+			weightedSum += float64(src.RiskScore) * w
+			weightTotal += w
+		}
+	}
+
+	res.GeoCountries = countries
+	res.GeoConsistent = len(countries) <= 1
+
+	if res.TotalRiskSources == 0 {
+		res.CompositeScore = -1
+		res.Verdict = "信息不足"
+		return
+	}
+
+	score := 0.0
+	if weightTotal > 0 {
+		score = weightedSum / weightTotal
+	}
+	if hostingHits >= 1 {
+		score += 22
+		if hostingHits >= 2 {
+			score += 10
+		}
+	}
+	if proxyHits >= 1 {
+		score += 22
+		if proxyHits >= 2 {
+			score += 10
+		}
+	}
+	if res.SharedDevicesIP >= 5 {
+		score += 15
+	} else if res.SharedDevicesIP >= 1 {
+		score += 5
+	}
+	if len(res.BlacklistsHit) > 0 {
+		score += float64(15 * len(res.BlacklistsHit))
+	}
+	if !res.GeoConsistent && len(res.GeoCountries) > 1 {
+		score += 8
+	}
+
+	finalScore := int(score + 0.5)
+	if finalScore < 0 {
+		finalScore = 0
+	} else if finalScore > 100 {
+		finalScore = 100
+	}
+	res.CompositeScore = finalScore
+
+	switch {
+	case finalScore <= 15 && !res.Hosting && !res.Proxy && !res.VPN && !res.Tor:
+		res.Verdict = "纯净家宽 · 优秀"
+	case finalScore <= 35 && !res.Hosting:
+		res.Verdict = "低风险家宽 · 良好"
+	case finalScore <= 60:
+		res.Verdict = "中等风险 · 谨慎"
+	default:
+		res.Verdict = "高风险 · 机房/代理"
+	}
+}
+
+// ToChainProxyConfig converts a ResidentialNode into a ChainProxyConfig.
+func (r ResidentialNode) ToChainProxyConfig(enabled bool) ChainProxyConfig {
+	var blk *bool
+	if r.BlockUDP != nil {
+		v := *r.BlockUDP
+		blk = &v
+	}
+	return ChainProxyConfig{
+		Enabled:  enabled,
+		Protocol: r.Protocol,
+		Host:     r.Host,
+		Port:     r.Port,
+		Username: r.Username,
+		Password: r.Password,
+		Remark:   r.Name,
+		BlockUDP: blk,
+	}
+}
+
+// FormatURI renders the residential node as a standard proxy URI with its display name as fragment.
+func (r ResidentialNode) FormatURI() string {
+	return r.ToChainProxyConfig(true).FormatURI()
+}
+
+// NormalizeAndValidate canonicalizes fields and validates host/port/protocol for a residential node.
+func (r *ResidentialNode) NormalizeAndValidate() error {
+	if r == nil {
+		return errors.New("nil residential node")
+	}
+	cfg := r.ToChainProxyConfig(true)
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		return err
+	}
+	r.Protocol = cfg.Protocol
+	r.Host = cfg.Host
+	r.Port = cfg.Port
+	r.Username = cfg.Username
+	r.Password = cfg.Password
+	name := strings.TrimSpace(r.Name)
+	if name == "" {
+		name = strings.TrimSpace(cfg.Remark)
+	}
+	if name == "" {
+		name = fmt.Sprintf("%s:%d", r.Host, r.Port)
+	}
+	if runes := []rune(name); len(runes) > 64 {
+		name = string(runes[:64])
+	}
+	r.Name = name
+	if r.FrontNodeIdx < -1 {
+		r.FrontNodeIdx = -1
+	}
+	return nil
 }
 
 // ErrUDPBlockedByChainProxy is returned when non-chain UDP/QUIC is blocked to prevent dual-IP leaks.
@@ -46,15 +442,13 @@ func (c *ChainProxyConfig) NormalizeAndValidate() error {
 	c.Protocol = strings.ToLower(strings.TrimSpace(c.Protocol))
 	if c.Protocol == "" || c.Protocol == "socks" || c.Protocol == "socks5h" {
 		c.Protocol = "socks5"
-	} else if c.Protocol == "https" {
-		c.Protocol = "http"
 	}
 	c.Host = strings.TrimSpace(strings.Trim(c.Host, "[]"))
 	c.Username = strings.TrimSpace(c.Username)
 	c.Remark = strings.TrimSpace(c.Remark)
 
-	if c.Protocol != "socks5" && c.Protocol != "http" {
-		return fmt.Errorf("chain proxy: unsupported protocol %q (expected socks5 or http)", c.Protocol)
+	if c.Protocol != "socks5" && c.Protocol != "http" && c.Protocol != "https" {
+		return fmt.Errorf("chain proxy: unsupported protocol %q (expected socks5, http, or https)", c.Protocol)
 	}
 	if !c.Enabled {
 		return nil
@@ -176,11 +570,70 @@ func chainProxyHandshake(conn io.ReadWriteCloser, cfg ChainProxyConfig, target s
 	}
 
 	switch cfg.Protocol {
-	case "http":
+	case "http", "https":
 		return chainHTTPConnectHandshake(conn, cfg, target)
 	default:
 		return chainSOCKS5Handshake(conn, cfg, target)
 	}
+}
+
+type tlsDataStream struct {
+	*tls.Conn
+	target string
+}
+
+func (t *tlsDataStream) CloseWrite() error { return t.Conn.CloseWrite() }
+func (t *tlsDataStream) RemoteTarget() string {
+	return t.target
+}
+
+// wrapChainProxyStream performs the chain proxy handshake over st, wrapping st with TLS
+// when cfg.Protocol == "https" before sending HTTP CONNECT.
+func wrapChainProxyStream(st gft.DataStream, cfg ChainProxyConfig, target string) (gft.DataStream, error) {
+	return wrapChainProxyStreamWithTLS(st, cfg, target, nil)
+}
+
+func wrapChainProxyStreamWithTLS(st gft.DataStream, cfg ChainProxyConfig, target string, customTLS *tls.Config) (gft.DataStream, error) {
+	if cfg.Protocol != "https" {
+		if err := chainProxyHandshake(st, cfg, target); err != nil {
+			return nil, err
+		}
+		return st, nil
+	}
+
+	tlsCfg := customTLS
+	if tlsCfg == nil {
+		tlsCfg = &tls.Config{
+			ServerName: cfg.Host,
+			MinVersion: tls.VersionTLS12,
+		}
+	} else {
+		tlsCfg = tlsCfg.Clone()
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = cfg.Host
+		}
+		if tlsCfg.MinVersion == 0 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+	}
+
+	tlsConn := tls.Client(dataStreamNetConn{DataStream: st}, tlsCfg)
+	ctx, cancel := context.WithTimeout(context.Background(), chainProxyHandshakeTimeout)
+	err := tlsConn.HandshakeContext(ctx)
+	cancel()
+	if err != nil {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("chain https tls handshake: %w", err)
+	}
+
+	_ = tlsConn.SetDeadline(time.Now().Add(chainProxyHandshakeTimeout))
+	err = chainHTTPConnectHandshake(tlsConn, cfg, target)
+	_ = tlsConn.SetDeadline(time.Time{})
+	if err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+	return &tlsDataStream{Conn: tlsConn, target: target}, nil
 }
 
 func chainSOCKS5Handshake(rw io.ReadWriter, cfg ChainProxyConfig, target string) error {

@@ -146,15 +146,23 @@ type NetConfigOptions struct {
 const maxDynamicHostRoutes = 256
 
 type persistedTunState struct {
-	mu            sync.Mutex `json:"-"`
-	closed        bool       `json:"-"`
-	dynamicRoutes int        `json:"-"`
-	NRPTActive    bool       `json:"nrpt_active"`
-	BypassRoutes  []string   `json:"bypass_routes,omitempty"`
-	PhysLUID      uint64     `json:"phys_luid,omitempty"`
-	PhysGW4       string     `json:"phys_gw4,omitempty"`
-	PhysGW6       string     `json:"phys_gw6,omitempty"`
+	mu             sync.Mutex                     `json:"-"`
+	closed         bool                           `json:"-"`
+	dynamicRoutes  int                            `json:"-"`
+	staticRoutes   map[string]struct{}            `json:"-"`
+	dynamicDomains map[string]map[string]struct{} `json:"-"`
+	NRPTActive     bool                           `json:"nrpt_active"`
+	BypassRoutes   []string                       `json:"bypass_routes,omitempty"`
+	PhysLUID       uint64                         `json:"phys_luid,omitempty"`
+	PhysGW4        string                         `json:"phys_gw4,omitempty"`
+	PhysGW6        string                         `json:"phys_gw6,omitempty"`
 }
+
+var (
+	addRouteFn     = addRoute
+	deleteRouteFn  = deleteRoute
+	saveTunStateFn = saveTunState
+)
 
 func stateFilePath() string {
 	return filepath.Join(ProgramDataDir(), "tun_state.json")
@@ -470,16 +478,22 @@ func applyNRPTPolicy(dnsServer string) error {
 // AddBypassRoutes idempotently installs static bypass routes onto the active physical interface
 // and persists them to tun_state.json for clean teardown.
 func AddBypassRoutes(st *persistedTunState, cidrs []string) {
-	addBypassRoutesInternal(st, cidrs, false)
+	addBypassRoutesInternal(st, "", cidrs, false)
 }
 
 // AddDynamicBypassRoutes installs host bypass routes resolved from Bypass DNS queries,
 // enforcing a cap of maxDynamicHostRoutes (256) to prevent unbounded route table growth.
 func AddDynamicBypassRoutes(st *persistedTunState, cidrs []string) {
-	addBypassRoutesInternal(st, cidrs, true)
+	addBypassRoutesInternal(st, "", cidrs, true)
 }
 
-func addBypassRoutesInternal(st *persistedTunState, cidrs []string, dynamic bool) {
+// AddDynamicBypassRoutesForDomain installs host bypass routes attributed to domain so
+// runtime policy toggles (e.g. block_stun_bypass) can safely remove only STUN-owned routes.
+func AddDynamicBypassRoutesForDomain(st *persistedTunState, domain string, cidrs []string) {
+	addBypassRoutesInternal(st, domain, cidrs, true)
+}
+
+func addBypassRoutesInternal(st *persistedTunState, domain string, cidrs []string, dynamic bool) {
 	if st == nil || len(cidrs) == 0 {
 		return
 	}
@@ -487,6 +501,18 @@ func addBypassRoutesInternal(st *persistedTunState, cidrs []string, dynamic bool
 	defer st.mu.Unlock()
 	if st.closed || st.PhysLUID == 0 {
 		return
+	}
+	if st.staticRoutes == nil {
+		st.staticRoutes = make(map[string]struct{})
+	}
+	if st.dynamicDomains == nil {
+		st.dynamicDomains = make(map[string]map[string]struct{})
+	}
+	if dynamic {
+		domain = strings.TrimSuffix(strings.TrimSpace(strings.ToLower(domain)), ".")
+		if domain == "" {
+			domain = "_dynamic"
+		}
 	}
 	seen := make(map[string]struct{}, len(st.BypassRoutes))
 	for _, existing := range st.BypassRoutes {
@@ -496,15 +522,28 @@ func addBypassRoutesInternal(st *persistedTunState, cidrs []string, dynamic bool
 	gw6 := net.ParseIP(st.PhysGW6)
 	added := false
 	for _, rawCIDR := range cidrs {
-		if dynamic && st.dynamicRoutes >= maxDynamicHostRoutes {
-			break
-		}
 		cidr := normalizeBypassCIDR(rawCIDR)
 		if cidr == "" {
 			continue
 		}
-		if _, ok := seen[cidr]; ok {
+		if !dynamic {
+			st.staticRoutes[cidr] = struct{}{}
+		} else if _, isStatic := st.staticRoutes[cidr]; isStatic {
 			continue
+		}
+		if _, ok := seen[cidr]; ok {
+			if dynamic {
+				domSet := st.dynamicDomains[cidr]
+				if domSet == nil {
+					domSet = make(map[string]struct{})
+					st.dynamicDomains[cidr] = domSet
+				}
+				domSet[domain] = struct{}{}
+			}
+			continue
+		}
+		if dynamic && st.dynamicRoutes >= maxDynamicHostRoutes {
+			break
 		}
 		_, ipNet, err := net.ParseCIDR(cidr)
 		if err != nil {
@@ -517,18 +556,80 @@ func addBypassRoutesInternal(st *persistedTunState, cidrs []string, dynamic bool
 		if gw == nil {
 			continue
 		}
-		if err := addRoute(st.PhysLUID, ipNet, gw, 1); err == nil {
+		if err := addRouteFn(st.PhysLUID, ipNet, gw, 1); err == nil {
 			seen[cidr] = struct{}{}
 			st.BypassRoutes = append(st.BypassRoutes, cidr)
 			if dynamic {
 				st.dynamicRoutes++
+				domSet := st.dynamicDomains[cidr]
+				if domSet == nil {
+					domSet = make(map[string]struct{})
+					st.dynamicDomains[cidr] = domSet
+				}
+				domSet[domain] = struct{}{}
 			}
 			added = true
 		}
 	}
 	if added {
-		saveTunState(st)
+		saveTunStateFn(st)
 	}
+}
+
+// RemoveDynamicBypassRoutesByDomain removes dynamic host bypass routes owned exclusively by
+// domains matching matchDomain. Static routes (LAN/proxy server/exclude CIDRs) and routes shared
+// with non-matching domains are preserved.
+func RemoveDynamicBypassRoutesByDomain(st *persistedTunState, matchDomain func(string) bool) int {
+	if st == nil || matchDomain == nil {
+		return 0
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed || st.PhysLUID == 0 || len(st.dynamicDomains) == 0 {
+		return 0
+	}
+	gw4 := net.ParseIP(st.PhysGW4)
+	gw6 := net.ParseIP(st.PhysGW6)
+	toDelete := make(map[string]struct{})
+	for cidr, domSet := range st.dynamicDomains {
+		for dom := range domSet {
+			if matchDomain(dom) {
+				delete(domSet, dom)
+			}
+		}
+		if len(domSet) > 0 {
+			continue
+		}
+		delete(st.dynamicDomains, cidr)
+		if _, isStatic := st.staticRoutes[cidr]; isStatic {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			continue
+		}
+		gw := gw4
+		if ipNet.IP.To4() == nil {
+			gw = gw6
+		}
+		_ = deleteRouteFn(st.PhysLUID, ipNet, gw)
+		toDelete[cidr] = struct{}{}
+		if st.dynamicRoutes > 0 {
+			st.dynamicRoutes--
+		}
+	}
+	if len(toDelete) == 0 {
+		return 0
+	}
+	filtered := st.BypassRoutes[:0]
+	for _, cidr := range st.BypassRoutes {
+		if _, drop := toDelete[cidr]; !drop {
+			filtered = append(filtered, cidr)
+		}
+	}
+	st.BypassRoutes = filtered
+	saveTunStateFn(st)
+	return len(toDelete)
 }
 
 // EnsureSystemTCPFirewallRule ensures a strictly scoped Windows Firewall inbound rule exists

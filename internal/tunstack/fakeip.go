@@ -48,9 +48,11 @@ type FakeIPPool struct {
 	ring6     []uint64
 	ring6Pos  int
 
-	ipv6Enabled    atomic.Bool
-	bypassSuffixes []string
-	realIPToHost   map[string]realIPEntry
+	ipv6Enabled          atomic.Bool
+	blockStunBypass      atomic.Bool
+	customBypassSuffixes []string
+	bypassSuffixes       []string
+	realIPToHost         map[string]realIPEntry
 	cachePath      string
 	dirty          bool
 	stopCh         chan struct{}
@@ -76,27 +78,29 @@ var defaultDesktopBypassPatterns = []string{
 	"dns.msftncsi.com",
 
 	// NTP / Time Sync
-	"time.*.com",
-	"time.*.gov",
-	"time.*.edu.cn",
+	// Every pattern here is anchored to a domain owned by the time provider (or a restricted registry
+	// such as .edu.cn). Never add open-ended forms like "time.*.com" / "ntp.*.com": any website could
+	// pick a matching subdomain of its own domain to force a direct, un-proxied connection and learn
+	// the user's real IP (plus leak the query to the ISP resolver).
+	"time.windows.com",
+	"time.apple.com",
 	"time.*.apple.com",
 	"time-ios.apple.com",
-	"ntp.*.com",
+	"time-macos.apple.com",
+	"time*.google.com",
+	"time*.facebook.com",
+	"time.cloudflare.com",
+	"time.android.com",
+	"time*.nist.gov",
+	"time.*.edu.cn",
+	"ntp*.aliyun.com",
+	"ntp*.tencent.com",
+	"ntp.ntsc.ac.cn",
 	"*.ntp.org.cn",
 	"pool.ntp.org",
 	"*.pool.ntp.org",
-	"time.windows.com",
-	"time.nist.gov",
-	"time.cloudflare.com",
-	"time.android.com",
-	"time.asia.apple.com",
 
-	// STUN / Voice / Gaming / P2P
-	"stun.*",
-	"stun.*.*",
-	"*.stun.*.*",
-	"*.stun.*.*.*",
-	"*.turn.*",
+	// Gaming & Login (kept active even when block_stun_bypass is enabled)
 	"localhost.ptlogin2.qq.com",
 	"localhost.sec.qq.com",
 	"*.srv.nintendo.net",
@@ -124,11 +128,37 @@ var defaultDesktopBypassPatterns = []string{
 	"*.miwifi.com",
 }
 
-// SetBypassSuffixes configures domain patterns/suffixes (plus single-label hostnames) that should
-// bypass Fake-IP allocation and resolve via physical DNS when HandleDNSQueryWithBypass is used.
-func (p *FakeIPPool) SetBypassSuffixes(suffixes []string) {
-	clean := make([]string, 0, len(defaultDesktopBypassPatterns)+len(suffixes))
-	seen := make(map[string]struct{})
+// stunBypassPatterns are intentionally open-ended (any STUN/TURN server name) and therefore matched
+// with the cross-label glob. Because a website can choose such a name, this bypass is governed by
+// block_stun_bypass rather than being part of the always-on reserved list.
+var stunBypassPatterns = []string{
+	"stun.*",
+	"stun.*.*",
+	"*.stun.*.*",
+	"*.stun.*.*.*",
+	"*.turn.*",
+}
+
+// IsStunBypassDomain reports whether domain matches one of the WebRTC/STUN/TURN bypass patterns.
+func IsStunBypassDomain(domain string) bool {
+	host := normalizeDomain(domain)
+	if host == "" {
+		return false
+	}
+	for _, pat := range stunBypassPatterns {
+		if wildcardMatch(pat, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// rebuildBypassSuffixesLocked merges reserved + custom patterns. STUN patterns are kept out of this
+// list and checked separately in ShouldBypass because they use cross-label glob semantics.
+func (p *FakeIPPool) rebuildBypassSuffixesLocked() {
+	extra := len(p.customBypassSuffixes)
+	clean := make([]string, 0, len(defaultDesktopBypassPatterns)+extra)
+	seen := make(map[string]struct{}, len(defaultDesktopBypassPatterns)+extra)
 	add := func(s string) {
 		s = strings.ToLower(strings.TrimSpace(s))
 		s = strings.TrimSuffix(s, ".")
@@ -144,22 +174,54 @@ func (p *FakeIPPool) SetBypassSuffixes(suffixes []string) {
 	for _, s := range defaultDesktopBypassPatterns {
 		add(s)
 	}
-	for _, s := range suffixes {
+	for _, s := range p.customBypassSuffixes {
 		add(s)
 	}
-	p.mu.Lock()
 	p.bypassSuffixes = clean
+}
+
+// SetBypassSuffixes configures domain patterns/suffixes (plus single-label hostnames) that should
+// bypass Fake-IP allocation and resolve via physical DNS when HandleDNSQueryWithBypass is used.
+func (p *FakeIPPool) SetBypassSuffixes(suffixes []string) {
+	p.mu.Lock()
+	p.customBypassSuffixes = append([]string(nil), suffixes...)
+	p.rebuildBypassSuffixesLocked()
 	p.mu.Unlock()
 }
 
-// matchDomainPattern matches host against a domain pattern supporting `*` glob wildcards,
-// leading-dot suffix patterns (e.g. `.local`), or exact/subdomain match.
+// SetBlockStunBypass toggles whether WebRTC/STUN/TURN patterns are excluded from physical DNS bypass.
+// When enabled, any cached real-IP reverse mappings for STUN/TURN domains are evicted and returned.
+func (p *FakeIPPool) SetBlockStunBypass(block bool) []string {
+	p.blockStunBypass.Store(block)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rebuildBypassSuffixesLocked()
+	if !block || len(p.realIPToHost) == 0 {
+		return nil
+	}
+	var evicted []string
+	for ipKey, ent := range p.realIPToHost {
+		if IsStunBypassDomain(ent.domain) {
+			delete(p.realIPToHost, ipKey)
+			evicted = append(evicted, ipKey)
+		}
+	}
+	return evicted
+}
+
+// BlockStunBypass reports whether STUN/TURN physical bypass is currently blocked.
+func (p *FakeIPPool) BlockStunBypass() bool {
+	return p.blockStunBypass.Load()
+}
+
+// matchDomainPattern matches host against a domain pattern supporting label-aware `*` wildcards
+// (see matchLabelPattern), leading-dot suffix patterns (e.g. `.local`), or exact/subdomain match.
 func matchDomainPattern(host, pattern string) bool {
 	if pattern == "" || host == "" {
 		return false
 	}
 	if strings.ContainsRune(pattern, '*') {
-		return wildcardMatch(pattern, host)
+		return matchLabelPattern(pattern, host)
 	}
 	if strings.HasPrefix(pattern, ".") {
 		trimmed := strings.TrimPrefix(pattern, ".")
@@ -168,6 +230,36 @@ func matchDomainPattern(host, pattern string) bool {
 	return host == pattern || strings.HasSuffix(host, "."+pattern)
 }
 
+// matchLabelPattern matches host against pattern label by label so a wildcard can never swallow
+// extra labels supplied by whoever controls the queried name:
+//   - a leading "*." label matches one or more subdomain labels ("*.local" matches "a.b.local");
+//   - any other `*` stays inside its own label ("time*.google.com" matches "time2.google.com",
+//     "dev.*.internal.net" matches "dev.api.internal.net" but not "dev.x.evil.internal.net").
+func matchLabelPattern(pattern, host string) bool {
+	pl := strings.Split(pattern, ".")
+	hl := strings.Split(host, ".")
+	if len(pl) > 1 && pl[0] == "*" {
+		rest := pl[1:]
+		if len(hl) <= len(rest) {
+			return false
+		}
+		hl = hl[len(hl)-len(rest):]
+		pl = rest
+	}
+	if len(pl) != len(hl) {
+		return false
+	}
+	for i := range pl {
+		if !wildcardMatch(pl[i], hl[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// wildcardMatch is a plain glob where `*` may span any characters, dots included. Use it only for
+// intentionally open-ended pattern sets (STUN/TURN); reserved and custom bypass patterns go through
+// matchLabelPattern.
 func wildcardMatch(pattern, s string) bool {
 	pi, si := 0, 0
 	starIdx, matchIdx := -1, 0
@@ -213,7 +305,7 @@ func (p *FakeIPPool) ShouldBypass(domain string) bool {
 			return true
 		}
 	}
-	return false
+	return !p.blockStunBypass.Load() && IsStunBypassDomain(host)
 }
 
 // HandleDNSQueryWithBypass checks if the queried domain matches ShouldBypass; if so and upstreamResolver
@@ -226,6 +318,19 @@ func (p *FakeIPPool) HandleDNSQueryWithBypass(query []byte, upstreamResolver fun
 // mappings from the physical DNS response and invoking onBypassIPs with any newly resolved
 // public routable unicast IPs so the TUN service can add host bypass routes.
 func (p *FakeIPPool) HandleDNSQueryWithBypassCallback(query []byte, upstreamResolver func([]byte) ([]byte, error), onBypassIPs func([]string)) ([]byte, bool) {
+	var domainCb func(string, []string)
+	if onBypassIPs != nil {
+		domainCb = func(_ string, ips []string) {
+			onBypassIPs(ips)
+		}
+	}
+	return p.HandleDNSQueryWithBypassDomainCallback(query, upstreamResolver, domainCb)
+}
+
+// HandleDNSQueryWithBypassDomainCallback extends HandleDNSQueryWithBypass by recording realIP -> domain
+// mappings from the physical DNS response and invoking onBypassDomainIPs with the normalized domain
+// and any newly resolved public routable unicast IPs.
+func (p *FakeIPPool) HandleDNSQueryWithBypassDomainCallback(query []byte, upstreamResolver func([]byte) ([]byte, error), onBypassDomainIPs func(domain string, ips []string)) ([]byte, bool) {
 	if len(query) < 12 {
 		return nil, false
 	}
@@ -236,7 +341,7 @@ func (p *FakeIPPool) HandleDNSQueryWithBypassCallback(query []byte, upstreamReso
 					ips := parseDNSAnswerIPs(resp)
 					if len(ips) > 0 {
 						p.RecordBypassIPs(name, ips)
-						if onBypassIPs != nil {
+						if onBypassDomainIPs != nil {
 							var pubIPs []string
 							for _, ip := range ips {
 								if isPublicBypassHostIP(ip) {
@@ -244,7 +349,7 @@ func (p *FakeIPPool) HandleDNSQueryWithBypassCallback(query []byte, upstreamReso
 								}
 							}
 							if len(pubIPs) > 0 {
-								onBypassIPs(pubIPs)
+								onBypassDomainIPs(normalizeDomain(name), pubIPs)
 							}
 						}
 					}

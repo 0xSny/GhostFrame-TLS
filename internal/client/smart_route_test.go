@@ -651,3 +651,39 @@ func TestBilibiliAndDomesticVideoCDNRouting(t *testing.T) {
 		t.Fatalf("expected exactly 1 CN DNS probe (zero leak on overseas timeout), got %d", cnCalls.Load())
 	}
 }
+
+func TestRouterBlockStunBypassInRuleMode(t *testing.T) {
+	r := NewRouter()
+	if r.BlockStunBypass() {
+		t.Fatal("expected BlockStunBypass default false")
+	}
+
+	r.SetBlockStunBypass(true)
+	proxyStun := []string{
+		"stun.cloudflare.com:3478",
+		"stun.l.google.com:19302",
+		"stun.qq.com:3478",
+		"relay.turn.example.com:3478",
+	}
+	for _, hp := range proxyStun {
+		if act, reason := r.DecideWithReason(RouteRule, hp); act != ActionProxy || reason != "proxy:block-stun" {
+			t.Fatalf("expected (ActionProxy, proxy:block-stun) for %s, got (%v, %q)", hp, act, reason)
+		}
+	}
+
+	directKeep := []string{
+		"www.baidu.com:443",
+		"localhost:8080",
+		"router.local:80",
+	}
+	for _, hp := range directKeep {
+		if act, reason := r.DecideWithReason(RouteRule, hp); act != ActionDirect {
+			t.Fatalf("expected ActionDirect for %s, got (%v, %q)", hp, act, reason)
+		}
+	}
+
+	r.SetBlockStunBypass(false)
+	if r.BlockStunBypass() {
+		t.Fatal("expected BlockStunBypass restored to false")
+	}
+}

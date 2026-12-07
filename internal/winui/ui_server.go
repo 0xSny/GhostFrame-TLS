@@ -303,6 +303,26 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleNodeDelete)
 	case "/api/nodes/import":
 		s.requirePost(w, r, s.handleNodesImport)
+	case "/api/nodes/groups/add":
+		s.requirePost(w, r, s.handleAddNodeGroup)
+	case "/api/nodes/groups/delete":
+		s.requirePost(w, r, s.handleDeleteNodeGroup)
+	case "/api/nodes/group":
+		s.requirePost(w, r, s.handleSetNodeGroup)
+	case "/api/residential/import":
+		s.requirePost(w, r, s.handleResidentialImport)
+	case "/api/residential/update":
+		s.requirePost(w, r, s.handleResidentialUpdate)
+	case "/api/residential/delete":
+		s.requirePost(w, r, s.handleResidentialDelete)
+	case "/api/residential/front":
+		s.requirePost(w, r, s.handleResidentialFront)
+	case "/api/residential/activate":
+		s.requirePost(w, r, s.handleResidentialActivate)
+	case "/api/residential/ping":
+		s.requirePost(w, r, s.handleResidentialPing)
+	case "/api/residential/check":
+		s.requirePost(w, r, s.handleResidentialCheck)
 	case "/api/nodes/disconnect-draining":
 		s.requirePost(w, r, s.handleDisconnectDraining)
 	case "/api/nodes/qr":
@@ -317,6 +337,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleSetTransport)
 	case "/api/mode/ipv6":
 		s.requirePost(w, r, s.handleSetIPv6)
+	case "/api/mode/block-stun":
+		s.requirePost(w, r, s.handleSetBlockStun)
 	case "/api/proxy/rebind":
 		s.requirePost(w, r, s.handleRebindProxy)
 	case "/api/proxy/toggle":
@@ -553,6 +575,7 @@ func (s *uiServer) handleNodeSelect(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	s.eng.DeactivateResidentialIfPinnedFront()
 	s.switchNodeAsync(req.Index, 0)
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
 }
@@ -596,7 +619,8 @@ func (s *uiServer) handleNodeDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *uiServer) handleNodesImport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Text string `json:"text"`
+		Text  string `json:"text"`
+		Group string `json:"group"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
@@ -616,7 +640,7 @@ func (s *uiServer) handleNodesImport(w http.ResponseWriter, r *http.Request) {
 		if ln == "" || (!strings.HasPrefix(ln, "ksl4://") && !strings.HasPrefix(ln, "gft3://") && !strings.HasPrefix(ln, "gft2://") && !strings.HasPrefix(ln, "gft://")) {
 			continue
 		}
-		idx, err := s.eng.ImportLink(ln, false)
+		idx, err := s.eng.ImportLinkToGroup(ln, false, req.Group)
 		if err != nil {
 			lastErr = err
 			continue
@@ -627,7 +651,7 @@ func (s *uiServer) handleNodesImport(w http.ResponseWriter, r *http.Request) {
 		imported++
 	}
 	if imported == 0 {
-		idx, err := s.eng.ImportLink(raw, false)
+		idx, err := s.eng.ImportLinkToGroup(raw, false, req.Group)
 		if err != nil {
 			if lastErr != nil {
 				err = lastErr
@@ -763,6 +787,38 @@ func (s *uiServer) handleSetIPv6(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
 }
 
+func (s *uiServer) handleSetBlockStun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.SetBlockStunBypass(req.Enabled); err != nil {
+		s.setToast("切换 STUN 防泄露失败: "+err.Error(), true)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.tunCtrl != nil {
+		if err := s.tunCtrl.SyncEngineStateStrict(); err != nil {
+			s.setToast("下发 STUN 防泄露策略失败: "+err.Error(), true)
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
+	if req.Enabled {
+		s.setToastSuccess("已开启 STUN 防泄露 (强制走代理)")
+	} else {
+		s.setToast("已关闭 STUN 防泄露 (恢复默认直连绕过)", false)
+	}
+	s.notifyTray()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"block_stun_bypass": req.Enabled,
+	})
+}
+
 func (s *uiServer) handleRebindProxy(w http.ResponseWriter, r *http.Request) {
 	if s.eng.ExternalTunActive() {
 		writeJSONError(w, http.StatusConflict, "TUN 全局模式运行中，已自动暂停 WinINET 系统代理以防双重转发")
@@ -889,6 +945,233 @@ func (s *uiServer) handleSetChainProxy(w http.ResponseWriter, r *http.Request) {
 		"ok":          true,
 		"chain_proxy": saved,
 	})
+}
+
+func (s *uiServer) handleAddNodeGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.AddNodeGroup(req.Name); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.setToastSuccess("已新建分组: " + strings.TrimSpace(req.Name))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"node_groups": s.eng.NodeGroups(),
+	})
+}
+
+func (s *uiServer) handleDeleteNodeGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.DeleteNodeGroup(req.Name); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.setToast("已删除分组: "+strings.TrimSpace(req.Name), false)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"node_groups": s.eng.NodeGroups(),
+	})
+}
+
+func (s *uiServer) handleSetNodeGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Index int    `json:"index"`
+		Group string `json:"group"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.SetNodeGroup(req.Index, req.Group); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.setToastSuccess("节点分组已更新")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handleResidentialImport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text         string `json:"text"`
+		FrontNodeIdx *int   `json:"front_node_idx"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	raw := strings.TrimSpace(req.Text)
+	if raw == "" {
+		writeJSONError(w, http.StatusBadRequest, "请输入代理 URI (socks5:// / http:// / https://)")
+		return
+	}
+	frontIdx := -1
+	if req.FrontNodeIdx != nil {
+		frontIdx = *req.FrontNodeIdx
+	}
+	lines := strings.Split(raw, "\n")
+	var lastNode client.ResidentialNode
+	var lastErr error
+	imported := 0
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		rn, err := s.eng.ImportResidentialURI(ln, frontIdx)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		lastNode = rn
+		imported++
+	}
+	if imported == 0 {
+		msg := "导入家宽节点失败"
+		if lastErr != nil {
+			msg = lastErr.Error()
+		}
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
+	s.setToastSuccess(fmt.Sprintf("已导入 %d 个家宽节点", imported))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"imported": imported,
+		"node":     lastNode,
+	})
+}
+
+func (s *uiServer) handleResidentialUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID   string `json:"id"`
+		URI  string `json:"uri"`
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	rn, err := s.eng.UpdateResidentialNodeFromURI(req.ID, req.URI, req.Name)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.setToastSuccess("家宽节点已更新")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"node": rn,
+	})
+}
+
+func (s *uiServer) handleResidentialDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.DeleteResidentialNode(req.ID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.setToast("已删除家宽节点", false)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handleResidentialFront(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID           string `json:"id"`
+		FrontNodeIdx int    `json:"front_node_idx"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	switchTo, err := s.eng.SetResidentialFrontNode(req.ID, req.FrontNodeIdx)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if switchTo >= 0 {
+		s.switchNodeAsync(switchTo, 0)
+		s.setToastSuccess("前置节点已更新并正在切换")
+	} else {
+		s.setToastSuccess("前置节点已保存")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"switch_to": switchTo,
+	})
+}
+
+func (s *uiServer) handleResidentialActivate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	frontIdx, needSwitch, err := s.eng.ActivateResidentialNode(req.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.ID) == "" {
+		s.setToast("已停用家宽链式代理（恢复 VPS 直出）", false)
+	} else if needSwitch {
+		s.switchNodeAsync(frontIdx, 0)
+		s.setToastSuccess("已启用家宽并正在切换前置节点")
+	} else {
+		s.setToastSuccess("已启用家宽链式代理")
+	}
+	s.notifyTray()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"need_switch": needSwitch,
+		"front_idx":   frontIdx,
+	})
+}
+
+func (s *uiServer) handleResidentialPing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	res := s.eng.PingResidentialNode(ctx, req.ID)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *uiServer) handleResidentialCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	res := s.eng.CheckResidentialNode(ctx, req.ID)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *uiServer) handleSetPortBindings(w http.ResponseWriter, r *http.Request) {
@@ -1417,7 +1700,11 @@ func (s *uiServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 
 func (s *uiServer) handleTunStatus(w http.ResponseWriter, _ *http.Request) {
 	if s.tunCtrl == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"supported": false})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"supported":         false,
+			"block_stun_bypass": s.eng.BlockStunBypass(),
+		})
 		return
 	}
 	st := s.tunCtrl.Status()

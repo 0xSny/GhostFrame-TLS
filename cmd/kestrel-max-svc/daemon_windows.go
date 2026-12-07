@@ -24,12 +24,13 @@ import (
 )
 
 type activeTunRuntime struct {
-	adapter  *wintun.Adapter
-	session  *wintun.Session
-	bridge   *tunstack.Bridge
-	stopPump chan struct{}
-	teardown func()
-	addByp   func([]string)
+	adapter         *wintun.Adapter
+	session         *wintun.Session
+	bridge          *tunstack.Bridge
+	stopPump        chan struct{}
+	teardown        func()
+	addByp          func([]string)
+	cleanStunRoutes func() int
 }
 
 type serviceDaemon struct {
@@ -146,6 +147,7 @@ func (d *serviceDaemon) snapshotStatus() tunsvc.StatusResponse {
 		MTU:             cfg.MTU,
 		StrictRoute:     cfg.StrictRoute,
 		EnableIPv6:      cfg.EnableIPv6,
+		BlockStunBypass: cfg.BlockStunBypass,
 		StackMode:       cfg.StackMode,
 		PhysicalIface:   physIf,
 		PhysicalGateway: physGW,
@@ -159,6 +161,7 @@ func (d *serviceDaemon) snapshotStatus() tunsvc.StatusResponse {
 		resp.StackMode = "mixed"
 	}
 	if rt != nil && rt.bridge != nil {
+		resp.BlockStunBypass = rt.bridge.BlockStunBypass()
 		resp.EffectiveStack = rt.bridge.EffectiveStack()
 		st := rt.bridge.Stats()
 		resp.Stats = &tunsvc.TunStats{
@@ -268,14 +271,23 @@ func (d *serviceDaemon) handleBypass(w http.ResponseWriter, r *http.Request) {
 		writeSvcErr(w, http.StatusConflict, "tun not active")
 		return
 	}
+	prevBlockStun := d.cfg.BlockStunBypass
 	d.cfg.BypassIPs = append([]string(nil), req.BypassIPs...)
 	d.cfg.BypassDomains = append([]string(nil), req.BypassDomains...)
+	d.cfg.BlockStunBypass = req.BlockStunBypass
 	d.mu.Unlock()
-	if rt.bridge != nil {
-		rt.bridge.SetBypassDomains(req.BypassDomains)
-	}
 	if rt.addByp != nil && len(req.BypassIPs) > 0 {
 		rt.addByp(req.BypassIPs)
+	}
+	if rt.bridge != nil {
+		rt.bridge.SetBypassDomains(req.BypassDomains)
+		rt.bridge.SetBlockStunBypass(req.BlockStunBypass)
+	}
+	if req.BlockStunBypass && rt.cleanStunRoutes != nil {
+		rt.cleanStunRoutes()
+	}
+	if prevBlockStun != req.BlockStunBypass {
+		wintun.FlushDNSCache()
 	}
 	d.opMu.Unlock()
 	writeSvcJSON(w, http.StatusOK, d.snapshotStatus())
@@ -361,17 +373,18 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 
 	cachePath := filepath.Join(wintun.ProgramDataDir(), "fakeip_cache.json")
 	bridge, err := tunstack.NewBridge(sess, tunstack.BridgeConfig{
-		MTU:            req.MTU,
-		UpstreamSOCKS:  req.SocksAddr,
-		EnableIPv6:     req.EnableIPv6,
-		DesktopProfile: true,
-		StackMode:      req.StackMode,
-		TunIPv4:        "198.18.0.2",
-		FakeCachePath:  cachePath,
-		BypassDomains:  req.BypassDomains,
-		PhysicalDNS:    physDNS,
-		OnBypassIPs: func(ips []string) {
-			wintun.AddDynamicBypassRoutes(netState, ips)
+		MTU:             req.MTU,
+		UpstreamSOCKS:   req.SocksAddr,
+		EnableIPv6:      req.EnableIPv6,
+		BlockStunBypass: req.BlockStunBypass,
+		DesktopProfile:  true,
+		StackMode:       req.StackMode,
+		TunIPv4:         "198.18.0.2",
+		FakeCachePath:   cachePath,
+		BypassDomains:   req.BypassDomains,
+		PhysicalDNS:     physDNS,
+		OnBypassDomainIPs: func(domain string, ips []string) {
+			wintun.AddDynamicBypassRoutesForDomain(netState, domain, ips)
 		},
 	})
 	if err != nil {
@@ -402,12 +415,13 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 
 	d.mu.Lock()
 	d.rt = &activeTunRuntime{
-		adapter:  adapter,
-		session:  sess,
-		bridge:   bridge,
-		stopPump: stopPump,
-		teardown: func() { wintun.TeardownAdapterConfig(netState) },
-		addByp:   func(cidrs []string) { wintun.AddBypassRoutes(netState, cidrs) },
+		adapter:         adapter,
+		session:         sess,
+		bridge:          bridge,
+		stopPump:        stopPump,
+		teardown:        func() { wintun.TeardownAdapterConfig(netState) },
+		addByp:          func(cidrs []string) { wintun.AddBypassRoutes(netState, cidrs) },
+		cleanStunRoutes: func() int { return wintun.RemoveDynamicBypassRoutesByDomain(netState, tunstack.IsStunBypassDomain) },
 	}
 	d.cfg = req
 	d.physIf = physName

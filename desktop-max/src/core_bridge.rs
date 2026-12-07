@@ -51,11 +51,167 @@ pub struct NodeSummary {
     #[serde(deserialize_with = "null_as_default")]
     pub sni: String,
     #[serde(deserialize_with = "null_as_default")]
+    pub sni_rtt_ms: i64,
+    #[serde(deserialize_with = "null_as_default")]
     pub verify: String,
     #[serde(deserialize_with = "null_as_default")]
     pub transport: String,
     #[serde(deserialize_with = "null_as_default")]
     pub hop_range: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub group: String,
+}
+
+fn default_front_idx() -> i32 {
+    -1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ResidentialNode {
+    #[serde(deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub protocol: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub host: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub port: u16,
+    #[serde(deserialize_with = "null_as_default")]
+    pub username: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub password: String,
+    pub block_udp: Option<bool>,
+    #[serde(default = "default_front_idx")]
+    pub front_node_idx: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ResidentialPingResult {
+    #[serde(deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub rtt_ms: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub error: String,
+}
+
+fn default_neg_one() -> i32 {
+    -1
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct IPSourceResult {
+    #[serde(deserialize_with = "null_as_default")]
+    pub source: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub latency_ms: i64,
+    #[serde(default = "default_neg_one")]
+    pub risk_score: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub risk_level: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub country_code: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub city: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub isp: String,
+    pub is_hosting: Option<bool>,
+    pub is_proxy: Option<bool>,
+    pub is_vpn: Option<bool>,
+    pub is_tor: Option<bool>,
+    pub is_mobile: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub summary: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ResidentialCheckResult {
+    #[serde(deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub rtt_ms: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub exit_ip: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub country_code: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub region: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub city: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub timezone: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub isp: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub org: String,
+    #[serde(rename = "as", deserialize_with = "null_as_default")]
+    pub as_info: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ip_range: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub hostname: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub rdns_type: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub hosting: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub proxy: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub vpn: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tor: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub mobile: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub geo_consistent: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub geo_countries: Vec<String>,
+    #[serde(default = "default_neg_one")]
+    pub shared_devices_ip: i32,
+    #[serde(default = "default_neg_one")]
+    pub shared_devices_subnet: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub blacklists_hit: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub blacklists_checked: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub clean_source_count: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total_risk_sources: i32,
+    #[serde(default = "default_neg_one")]
+    pub composite_score: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub verdict: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ip_type: String,
+    #[serde(default = "default_neg_one")]
+    pub fraud_score: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub risk: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub public_proxy: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub sources: Vec<IPSourceResult>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub checked_at: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub error: String,
+    #[serde(skip)]
+    pub checking: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -284,9 +440,17 @@ pub struct StatusSnapshot {
     #[serde(deserialize_with = "null_as_default")]
     pub sni: String,
     #[serde(deserialize_with = "null_as_default")]
+    pub sni_rtt_ms: i64,
+    #[serde(deserialize_with = "null_as_default")]
     pub active_node: i32,
     #[serde(deserialize_with = "null_as_default")]
     pub nodes: Vec<NodeSummary>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub node_groups: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub residential_nodes: Vec<ResidentialNode>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub active_residential: String,
     #[serde(deserialize_with = "null_as_default")]
     pub draining_nodes: Vec<DrainingNodeInfo>,
     #[serde(deserialize_with = "null_as_default")]
@@ -463,6 +627,8 @@ pub struct SharedState {
     pub up_history: VecDeque<f32>,
     pub down_history: VecDeque<f32>,
     pub node_latencies: HashMap<usize, NodePingResult>,
+    pub res_latencies: HashMap<String, ResidentialPingResult>,
+    pub res_checks: HashMap<String, ResidentialCheckResult>,
     pub local_toast: Option<(String, bool, Instant)>,
     pub last_toast_seq: u64,
     pub parse_error: Option<String>,
@@ -483,6 +649,7 @@ pub enum CoreCmd {
     },
     PingNow,
     PingNode(usize),
+    CheckResidential(String),
     PingAllNodes,
     CopyDiagnostic,
     CopyNodeURI(usize),
@@ -741,6 +908,91 @@ impl CoreClient {
                         }
                     }
                     notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::CheckResidential(id) => {
+                    if let Ok(mut st) = shared.lock() {
+                        let mut placeholder = ResidentialCheckResult::default();
+                        placeholder.id = id.clone();
+                        placeholder.checking = true;
+                        st.res_checks.insert(id.clone(), placeholder);
+                    }
+                    notify_hwnd(hwnd_raw);
+
+                    let shared_bg = Arc::clone(&shared);
+                    let addr_bg = addr.clone();
+                    let token_bg = token.clone();
+                    thread::spawn(move || {
+                        let bg_agent = ureq::AgentBuilder::new()
+                            .timeout(Duration::from_secs(22))
+                            .build();
+                        let url = format!("http://{}/api/residential/check", addr_bg);
+                        let resp = bg_agent
+                            .post(&url)
+                            .set("X-Kestrel-Token", &token_bg)
+                            .send_json(serde_json::json!({ "id": id }));
+                        match resp {
+                            Ok(r) => match r.into_json::<ResidentialCheckResult>() {
+                                Ok(mut cr) => {
+                                    cr.checking = false;
+                                    if let Ok(mut st) = shared_bg.lock() {
+                                        if cr.ok {
+                                            if cr.rtt_ms > 0 {
+                                                st.res_latencies.insert(
+                                                    cr.id.clone(),
+                                                    ResidentialPingResult {
+                                                        id: cr.id.clone(),
+                                                        ok: true,
+                                                        rtt_ms: cr.rtt_ms,
+                                                        error: String::new(),
+                                                    },
+                                                );
+                                            }
+                                            let score_str = if cr.composite_score >= 0 {
+                                                format!(" (综合分 {})", cr.composite_score)
+                                            } else if cr.fraud_score >= 0 {
+                                                format!(" (风险分 {})", cr.fraud_score)
+                                            } else {
+                                                String::new()
+                                            };
+                                            let kind = if !cr.verdict.is_empty() {
+                                                cr.verdict.as_str()
+                                            } else if !cr.ip_type.is_empty() {
+                                                cr.ip_type.as_str()
+                                            } else {
+                                                "完成"
+                                            };
+                                            st.push_toast(
+                                                format!("体检完成: {} · {}{}", cr.exit_ip, kind, score_str),
+                                                false,
+                                            );
+                                        } else if !cr.error.is_empty() {
+                                            st.push_toast(cr.error.clone(), true);
+                                        }
+                                        st.res_checks.insert(id.clone(), cr);
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut st) = shared_bg.lock() {
+                                        let mut err_cr = ResidentialCheckResult::default();
+                                        err_cr.id = id.clone();
+                                        err_cr.error = format!("解析结果失败: {}", e);
+                                        st.push_toast(err_cr.error.clone(), true);
+                                        st.res_checks.insert(id.clone(), err_cr);
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                if let Ok(mut st) = shared_bg.lock() {
+                                    let mut err_cr = ResidentialCheckResult::default();
+                                    err_cr.id = id.clone();
+                                    err_cr.error = format!("体检请求失败: {}", e);
+                                    st.push_toast(err_cr.error.clone(), true);
+                                    st.res_checks.insert(id.clone(), err_cr);
+                                }
+                            }
+                        }
+                        notify_hwnd(hwnd_raw);
+                    });
                 }
                 CoreCmd::PingAllNodes => {
                     if let Ok(mut st) = shared.lock() {

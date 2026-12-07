@@ -2,13 +2,21 @@ package client
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ghostframe/internal/gft"
 )
@@ -244,5 +252,257 @@ func TestChainProxyUDPAntiLeakAndSOCKS5Reply(t *testing.T) {
 	}
 	if eng.IsUDPBlockedByChainProxy() {
 		t.Fatal("expected IsUDPBlockedByChainProxy=false when block_udp=false")
+	}
+}
+
+type pipeDataStream struct {
+	net.Conn
+}
+
+func (p pipeDataStream) CloseWrite() error    { return nil }
+func (p pipeDataStream) RemoteTarget() string { return "mock" }
+
+func TestParseChainProxyURIHTTPSAndWrapStream(t *testing.T) {
+	cfg, err := ParseChainProxyURI("https://u:p@edge.bringyour.com:7161#US-Home")
+	if err != nil {
+		t.Fatalf("ParseChainProxyURI https failed: %v", err)
+	}
+	if cfg.Protocol != "https" || cfg.Host != "edge.bringyour.com" || cfg.Port != 7161 || cfg.Remark != "US-Home" {
+		t.Fatalf("unexpected https config: %+v", cfg)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "edge.bringyour.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"edge.bringyour.com"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	pool := x509.NewCertPool()
+	parsedCert, _ := x509.ParseCertificate(der)
+	pool.AddCert(parsedCert)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		tlsSrv := tls.Server(c2, &tls.Config{Certificates: []tls.Certificate{cert}})
+		if err := tlsSrv.Handshake(); err != nil {
+			srvErr <- err
+			return
+		}
+		var req [512]byte
+		n, err := tlsSrv.Read(req[:])
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		if !strings.Contains(string(req[:n]), "CONNECT example.com:443 HTTP/1.1") {
+			srvErr <- io.ErrUnexpectedEOF
+			return
+		}
+		_, err = tlsSrv.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nOKDATA"))
+		srvErr <- err
+	}()
+
+	wrapped, err := wrapChainProxyStreamWithTLS(pipeDataStream{c1}, cfg, "example.com:443", &tls.Config{
+		RootCAs:    pool,
+		ServerName: "edge.bringyour.com",
+	})
+	if err != nil {
+		t.Fatalf("wrapChainProxyStreamWithTLS failed: %v", err)
+	}
+	var tail [6]byte
+	if _, err := io.ReadFull(wrapped, tail[:]); err != nil {
+		t.Fatalf("read wrapped failed: %v", err)
+	}
+	if string(tail[:]) != "OKDATA" {
+		t.Fatalf("unexpected tail %q", string(tail[:]))
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatalf("tls server err: %v", err)
+	}
+}
+
+func TestEngineNodeGroupsAndResidentialCRUD(t *testing.T) {
+	SetNoSysProxy(true)
+	cfgPath := filepath.Join(t.TempDir(), "client.json")
+	eng, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy ChainProxy migration check on reload
+	if err := eng.SetChainProxy(ChainProxyConfig{
+		Enabled:  true,
+		Protocol: "https",
+		Host:     "legacy.example.com",
+		Port:     7161,
+		Remark:   "Legacy-Home",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eng.Close()
+
+	eng, err = NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resList, activeID := eng.ResidentialNodes()
+	if len(resList) != 1 || activeID != "res-migrated-1" || resList[0].Protocol != "https" || resList[0].Name != "Legacy-Home" {
+		t.Fatalf("expected migrated residential node, got list=%+v active=%q", resList, activeID)
+	}
+
+	// Import 2 regular nodes
+	for _, host := range []string{"1.1.1.1", "2.2.2.2"} {
+		uri := (&gft.Link{
+			V: 4, Host: host, Port: 443, SNI: "example.com",
+			PSK: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", Verify: "ca", Remark: host,
+		}).Encode()
+		if _, err := eng.ImportLink(uri, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Group CRUD
+	if err := eng.AddNodeGroup("美国"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.AddNodeGroup("家宽"); err == nil {
+		t.Fatal("expected reserved group name error")
+	}
+	if err := eng.SetNodeGroup(1, "美国"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pin residential node to front node index 1, activate, then delete node 0 -> front index should shift to 0
+	rn, err := eng.ImportResidentialURI("https://by-us.example.com:7161#US-Spectrum", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, needSwitch, err := eng.ActivateResidentialNode(rn.ID); err != nil || !needSwitch {
+		t.Fatalf("expected needSwitch=true, got needSwitch=%v err=%v", needSwitch, err)
+	}
+	if err := eng.DeleteNode(0); err != nil {
+		t.Fatal(err)
+	}
+	resList, _ = eng.ResidentialNodes()
+	var found *ResidentialNode
+	for i := range resList {
+		if resList[i].ID == rn.ID {
+			found = &resList[i]
+		}
+	}
+	if found == nil || found.FrontNodeIdx != 0 {
+		t.Fatalf("expected FrontNodeIdx adjusted to 0 after deleting node 0, got %+v", found)
+	}
+	if err := eng.DeleteNodeGroup("美国"); err != nil {
+		t.Fatal(err)
+	}
+	eng.Close()
+
+	// Reload and verify persistence
+	eng2, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	if len(eng2.NodeGroups()) != 0 {
+		t.Fatalf("expected 0 groups after delete, got %v", eng2.NodeGroups())
+	}
+	resList2, active2 := eng2.ResidentialNodes()
+	if active2 != rn.ID || len(resList2) != 2 {
+		t.Fatalf("unexpected reloaded residential state: active=%q len=%d", active2, len(resList2))
+	}
+}
+
+func TestClassifyAndParseScamalytics(t *testing.T) {
+	if got := classifyResidentialIP(false, false, false); got != "纯净ISP" {
+		t.Fatalf("expected 纯净ISP, got %q", got)
+	}
+	if got := classifyResidentialIP(false, false, true); got != "移动家宽" {
+		t.Fatalf("expected 移动家宽, got %q", got)
+	}
+	if got := classifyResidentialIP(false, true, false); got != "代理池" {
+		t.Fatalf("expected 代理池, got %q", got)
+	}
+	if got := classifyResidentialIP(true, false, false); got != "机房" {
+		t.Fatalf("expected 机房, got %q", got)
+	}
+
+	sampleClean := `<div class="score">Fraud Score: 12</div><script>{"risk":"low"}</script>
+		<table><tr><th>Hostname</th><td>syn-076-050-020-127.res.spectrum.com</td></tr>
+		<tr><th>ASN</th><td>20001</td></tr><tr><th>ISP Name</th><td>Charter Communications</td></tr>
+		<tr><th>Country Code</th><td>US</td><tr><th>City</th><td>Brea</td></tr>
+		<tr><th>Datacenter</th><td><div class="risk low">No</div></td></tr>
+		<tr><th>Firehol</th><td>No</td></tr><tr><th>IP2ProxyLite</th><td>No</td></tr>
+		<tr><th>IPsum</th><td>No</td></tr><tr><th>Spamhaus</th><td>No</td></tr><tr><th>X4Bnet Spambot</th><td>No</td></tr>
+		<tr><th>Public Proxy</th><td><div class="risk low">No</div></td></tr></table>`
+	rep := parseScamalyticsHTML(sampleClean)
+	if rep.Score != 12 || rep.Risk != "low" || rep.PublicProxy != "No" || rep.ISP != "Charter Communications" || rep.CountryCode != "US" || rep.City != "Brea" || rep.Datacenter || rep.Hostname == "" || rep.BlacklistsChecked != 5 || len(rep.BlacklistsHit) != 0 {
+		t.Fatalf("clean parse mismatch: %+v", rep)
+	}
+	if got := classifyRDNS(rep.Hostname); got != "住宅 rDNS" {
+		t.Fatalf("expected 住宅 rDNS, got %q", got)
+	}
+	if got := classifyRDNS("23-246-184-30.ewr.static.as835.net"); got != "静态/机房 rDNS" {
+		t.Fatalf("expected 静态/机房 rDNS, got %q", got)
+	}
+
+	sampleBad := `<div>Fraud Score: 64</div>{"risk":"high"}
+		<tr><th>Datacenter</th><td>Unknown</td></tr>
+		<tr><th>Firehol</th><td>Yes</td></tr><tr><th>Spamhaus</th><td>No</td></tr>
+		<tr><th>Public Proxy</th><td><div>Yes</div></td></tr>
+		<tr><th>Datacenter</th><td><div>Yes</div></td></tr>`
+	rep = parseScamalyticsHTML(sampleBad)
+	if rep.Score != 64 || rep.Risk != "high" || rep.PublicProxy != "Yes" || !rep.Datacenter || rep.BlacklistsChecked != 2 || len(rep.BlacklistsHit) != 1 {
+		t.Fatalf("bad parse mismatch: %+v", rep)
+	}
+
+	// Composite scoring: clean Spectrum IP
+	bFalse, bTrue := false, true
+	cleanRes := ResidentialCheckResult{
+		SharedDevicesIP:     0,
+		SharedDevicesSubnet: 49,
+		Sources: []IPSourceResult{
+			{Source: "Scamalytics", OK: true, RiskScore: 12, CountryCode: "US", IsHosting: &bFalse, IsProxy: &bFalse},
+			{Source: "ip-api", OK: true, RiskScore: -1, CountryCode: "US", IsHosting: &bFalse, IsProxy: &bFalse},
+			{Source: "ipquery", OK: true, RiskScore: 0, CountryCode: "US", IsHosting: &bFalse, IsProxy: &bFalse},
+			{Source: "proxycheck", OK: true, RiskScore: 0, CountryCode: "US", IsProxy: &bFalse},
+			{Source: "ipinfo", OK: true, RiskScore: -1, CountryCode: "US"},
+		},
+	}
+	computeCompositeCheck(&cleanRes)
+	if cleanRes.CompositeScore > 15 || cleanRes.Verdict != "纯净家宽 · 优秀" || !cleanRes.GeoConsistent || cleanRes.CleanSourceCount != 4 {
+		t.Fatalf("unexpected clean composite check: %+v", cleanRes)
+	}
+
+	// Composite scoring: dirty GoCodeIT IP
+	dirtyRes := ResidentialCheckResult{
+		Hosting:         true,
+		Proxy:           true,
+		SharedDevicesIP: 17,
+		Sources: []IPSourceResult{
+			{Source: "Scamalytics", OK: true, RiskScore: 64, CountryCode: "US", IsHosting: &bTrue, IsProxy: &bTrue},
+			{Source: "ip-api", OK: true, RiskScore: -1, CountryCode: "US", IsHosting: &bFalse, IsProxy: &bTrue},
+			{Source: "ipquery", OK: true, RiskScore: 0, CountryCode: "CA", IsHosting: &bTrue, IsProxy: &bFalse},
+		},
+	}
+	computeCompositeCheck(&dirtyRes)
+	if dirtyRes.CompositeScore < 80 || dirtyRes.Verdict != "高风险 · 机房/代理" || dirtyRes.GeoConsistent {
+		t.Fatalf("unexpected dirty composite check: %+v", dirtyRes)
 	}
 }

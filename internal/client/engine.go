@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -43,12 +45,16 @@ type ClientConfig struct {
 	SysProxy      bool            `json:"sys_proxy"`
 	AutoConnect   bool            `json:"auto_connect,omitempty"`
 	AutoFailover  bool            `json:"auto_failover,omitempty"`
-	EnableIPv6    bool            `json:"enable_ipv6,omitempty"`
-	CloseToTray   *bool           `json:"close_to_tray,omitempty"`
-	CustomRules   []string        `json:"custom_rules,omitempty"`
-	RuleBundleURL string              `json:"rule_bundle_url,omitempty"`
-	ChainProxy    *ChainProxyConfig   `json:"chain_proxy,omitempty"`
-	PortBindings  []PortBindingConfig `json:"port_bindings,omitempty"`
+	EnableIPv6      bool            `json:"enable_ipv6,omitempty"`
+	BlockStunBypass *bool           `json:"block_stun_bypass,omitempty"` // nil = default on (STUN/TURN via proxy, anti WebRTC IP leak)
+	CloseToTray     *bool           `json:"close_to_tray,omitempty"`
+	CustomRules       []string            `json:"custom_rules,omitempty"`
+	RuleBundleURL     string              `json:"rule_bundle_url,omitempty"`
+	NodeGroups        []string            `json:"node_groups,omitempty"`
+	ResidentialNodes  []ResidentialNode   `json:"residential_nodes,omitempty"`
+	ActiveResidential string              `json:"active_residential,omitempty"`
+	ChainProxy        *ChainProxyConfig   `json:"chain_proxy,omitempty"`
+	PortBindings      []PortBindingConfig `json:"port_bindings,omitempty"`
 	Gateway       json.RawMessage     `json:"gateway,omitempty"`
 
 	// Desktop TUN settings (used by Kestrel Max; omitted when untouched).
@@ -121,6 +127,7 @@ type Engine struct {
 	proxyDrifted        atomic.Bool
 	directDNSBypass     atomic.Bool
 	enableIPv6          atomic.Bool
+	blockStunBypass     atomic.Bool
 	lastAntiLoopTCPLogNs  atomic.Int64
 	lastAntiLoopUDPLogNs  atomic.Int64
 	antiLoopBlocked       atomic.Uint64
@@ -280,6 +287,9 @@ func NewEngine(cfgPath string) (*Engine, error) {
 	e.config.SysProxy = e.config.RouteMode != RouteCore
 	e.enableIPv6.Store(e.config.EnableIPv6)
 	e.router.SetEnableIPv6(e.config.EnableIPv6)
+	blockStun := e.config.BlockStunBypass == nil || *e.config.BlockStunBypass
+	e.blockStunBypass.Store(blockStun)
+	e.router.SetBlockStunBypass(blockStun)
 	e.mu.Lock()
 	gen := e.syncRouterNodeHostsLocked()
 	e.mu.Unlock()
@@ -311,6 +321,7 @@ func NewEngine(cfgPath string) (*Engine, error) {
 	e.socksSrv = NewSOCKS5Server(e.config.SocksAddr, e)
 	e.httpSrv = NewHTTPProxyServer(e.config.HTTPAddr, e)
 	e.mu.Lock()
+	e.sanitizeGroupsAndResidentialLocked()
 	e.sanitizePortBindingsLocked()
 	e.mu.Unlock()
 	return e, nil
@@ -570,9 +581,38 @@ func (e *Engine) cloneClientConfigLocked() ClientConfig {
 	} else {
 		cp.CustomRules = nil
 	}
+	if len(e.config.NodeGroups) > 0 {
+		cp.NodeGroups = append([]string(nil), e.config.NodeGroups...)
+	} else {
+		cp.NodeGroups = nil
+	}
+	if len(e.config.ResidentialNodes) > 0 {
+		cp.ResidentialNodes = make([]ResidentialNode, len(e.config.ResidentialNodes))
+		for i, rn := range e.config.ResidentialNodes {
+			if rn.BlockUDP != nil {
+				v := *rn.BlockUDP
+				rn.BlockUDP = &v
+			}
+			cp.ResidentialNodes[i] = rn
+		}
+	} else {
+		cp.ResidentialNodes = nil
+	}
+	if e.config.ChainProxy != nil {
+		c := *e.config.ChainProxy
+		if e.config.ChainProxy.BlockUDP != nil {
+			v := *e.config.ChainProxy.BlockUDP
+			c.BlockUDP = &v
+		}
+		cp.ChainProxy = &c
+	}
 	if e.config.CloseToTray != nil {
 		v := *e.config.CloseToTray
 		cp.CloseToTray = &v
+	}
+	if e.config.BlockStunBypass != nil {
+		v := *e.config.BlockStunBypass
+		cp.BlockStunBypass = &v
 	}
 	if len(e.config.Gateway) > 0 {
 		cp.Gateway = append(json.RawMessage(nil), e.config.Gateway...)
@@ -634,6 +674,11 @@ func (e *Engine) SetLink(l *gft.Link) error {
 
 // ImportLink adds (or updates duplicate host:port:psk) a gft3/gft2 node link and selects it.
 func (e *Engine) ImportLink(uri string, switchTo bool) (int, error) {
+	return e.ImportLinkToGroup(uri, switchTo, "")
+}
+
+// ImportLinkToGroup adds (or updates duplicate host:port:psk) a node link and optionally assigns it to a group.
+func (e *Engine) ImportLinkToGroup(uri string, switchTo bool, group string) (int, error) {
 	link, err := gft.ParseLink(uri)
 	if err != nil {
 		return -1, err
@@ -641,10 +686,23 @@ func (e *Engine) ImportLink(uri string, switchTo bool) (int, error) {
 	if link.Remark == "" {
 		link.Remark = fmt.Sprintf("%s:%d", link.Host, link.Port)
 	}
+	cleanGroup := strings.TrimSpace(group)
+	if cleanGroup == "全部" || cleanGroup == "家宽" {
+		cleanGroup = ""
+	}
+	if cleanGroup != "" {
+		link.Group = cleanGroup
+	}
 	e.mu.Lock()
+	if cleanGroup != "" {
+		e.ensureNodeGroupLocked(cleanGroup)
+	}
 	idx := -1
 	for i, existing := range e.config.Nodes {
 		if existing != nil && existing.Host == link.Host && existing.Port == link.Port && existing.PSK == link.PSK {
+			if cleanGroup == "" && existing.Group != "" {
+				link.Group = existing.Group
+			}
 			e.config.Nodes[i] = link
 			idx = i
 			break
@@ -1010,6 +1068,13 @@ func (e *Engine) DeleteNode(idx int) error {
 			e.connectingSched = nil
 		} else if idx < e.switchingNode {
 			e.switchingNode--
+		}
+	}
+	for i := range e.config.ResidentialNodes {
+		if e.config.ResidentialNodes[i].FrontNodeIdx == idx {
+			e.config.ResidentialNodes[i].FrontNodeIdx = -1
+		} else if e.config.ResidentialNodes[i].FrontNodeIdx > idx {
+			e.config.ResidentialNodes[i].FrontNodeIdx--
 		}
 	}
 	gen := e.syncRouterNodeHostsLocked()
@@ -1469,6 +1534,31 @@ func (e *Engine) SetEnableIPv6(enabled bool) error {
 	return e.SaveConfig()
 }
 
+// BlockStunBypass reports whether WebRTC/STUN/TURN physical bypass blocking is enabled.
+func (e *Engine) BlockStunBypass() bool {
+	return e.blockStunBypass.Load()
+}
+
+// SetBlockStunBypass toggles whether STUN/TURN domains are blocked from physical bypass and routed via proxy.
+func (e *Engine) SetBlockStunBypass(enabled bool) error {
+	e.mu.Lock()
+	e.config.BlockStunBypass = &enabled
+	e.blockStunBypass.Store(enabled)
+	if e.router != nil {
+		e.router.SetBlockStunBypass(enabled)
+	}
+	e.mu.Unlock()
+	if e.smartCache != nil {
+		e.smartCache.Clear()
+	}
+	stateWord := "关闭 (恢复默认 STUN 直连绕过)"
+	if enabled {
+		stateWord = "开启 (强制 STUN/TURN 走代理防泄露)"
+	}
+	e.Logf("STUN 防泄露开关已%s", stateWord)
+	return e.SaveConfig()
+}
+
 // SetDirectDNSBypass enables direct public CN DNS resolution (223.5.5.5 / 119.29.29.29)
 // for ActionDirect connections so TUN Fake-IP system DNS (198.18.0.1) never causes self-resolution loops.
 func (e *Engine) SetDirectDNSBypass(enabled bool) {
@@ -1828,10 +1918,12 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 		if err != nil {
 			return nil, ActionProxy, err
 		}
-		if herr := chainProxyHandshake(st, chainCfg, proxyDial); herr != nil {
+		wrapped, herr := wrapChainProxyStream(st, chainCfg, proxyDial)
+		if herr != nil {
 			_ = st.Close()
 			return nil, ActionProxy, herr
 		}
+		st = wrapped
 		if len(first) > 0 {
 			if _, werr := st.Write(first); werr != nil {
 				_ = st.Close()
@@ -1965,6 +2057,9 @@ func (e *Engine) SetChainProxy(cfg ChainProxyConfig) error {
 	cp := cfg
 	e.mu.Lock()
 	e.config.ChainProxy = &cp
+	if !cp.Enabled {
+		e.config.ActiveResidential = ""
+	}
 	e.mu.Unlock()
 	if err := e.SaveConfig(); err != nil {
 		return err
@@ -1975,6 +2070,1065 @@ func (e *Engine) SetChainProxy(cfg ChainProxyConfig) error {
 		e.Logf("[ChainProxy] 已关闭链式代理（恢复 VPS 直出）")
 	}
 	return nil
+}
+
+func isReservedNodeGroup(name string) bool {
+	return name == "全部" || name == "家宽"
+}
+
+func (e *Engine) ensureNodeGroupLocked(name string) {
+	if name == "" || isReservedNodeGroup(name) {
+		return
+	}
+	for _, g := range e.config.NodeGroups {
+		if g == name {
+			return
+		}
+	}
+	e.config.NodeGroups = append(e.config.NodeGroups, name)
+}
+
+func (e *Engine) cloneResidentialNodesLocked() []ResidentialNode {
+	if len(e.config.ResidentialNodes) == 0 {
+		return nil
+	}
+	out := make([]ResidentialNode, len(e.config.ResidentialNodes))
+	for i, rn := range e.config.ResidentialNodes {
+		if rn.BlockUDP != nil {
+			v := *rn.BlockUDP
+			rn.BlockUDP = &v
+		}
+		out[i] = rn
+	}
+	return out
+}
+
+func (e *Engine) syncActiveChainProxyLocked() {
+	if e.config.ActiveResidential == "" {
+		if e.config.ChainProxy != nil {
+			e.config.ChainProxy.Enabled = false
+		}
+		return
+	}
+	for _, rn := range e.config.ResidentialNodes {
+		if rn.ID == e.config.ActiveResidential {
+			cp := rn.ToChainProxyConfig(true)
+			e.config.ChainProxy = &cp
+			return
+		}
+	}
+	e.config.ActiveResidential = ""
+	if e.config.ChainProxy != nil {
+		e.config.ChainProxy.Enabled = false
+	}
+}
+
+func (e *Engine) sanitizeGroupsAndResidentialLocked() {
+	seen := make(map[string]struct{}, len(e.config.NodeGroups))
+	cleanGroups := make([]string, 0, len(e.config.NodeGroups))
+	for _, g := range e.config.NodeGroups {
+		g = strings.TrimSpace(g)
+		if g == "" || isReservedNodeGroup(g) {
+			continue
+		}
+		if _, ok := seen[g]; ok {
+			continue
+		}
+		seen[g] = struct{}{}
+		cleanGroups = append(cleanGroups, g)
+	}
+	e.config.NodeGroups = cleanGroups
+
+	for _, n := range e.config.Nodes {
+		if n == nil {
+			continue
+		}
+		n.Group = strings.TrimSpace(n.Group)
+		if isReservedNodeGroup(n.Group) {
+			n.Group = ""
+		} else if n.Group != "" {
+			e.ensureNodeGroupLocked(n.Group)
+		}
+	}
+
+	if len(e.config.ResidentialNodes) == 0 && e.config.ChainProxy != nil && e.config.ChainProxy.Host != "" && e.config.ChainProxy.Port > 0 {
+		var blk *bool
+		if e.config.ChainProxy.BlockUDP != nil {
+			v := *e.config.ChainProxy.BlockUDP
+			blk = &v
+		} else {
+			v := true
+			blk = &v
+		}
+		rn := ResidentialNode{
+			ID:           "res-migrated-1",
+			Name:         e.config.ChainProxy.Remark,
+			Protocol:     e.config.ChainProxy.Protocol,
+			Host:         e.config.ChainProxy.Host,
+			Port:         e.config.ChainProxy.Port,
+			Username:     e.config.ChainProxy.Username,
+			Password:     e.config.ChainProxy.Password,
+			BlockUDP:     blk,
+			FrontNodeIdx: -1,
+		}
+		if err := rn.NormalizeAndValidate(); err == nil {
+			e.config.ResidentialNodes = append(e.config.ResidentialNodes, rn)
+			if e.config.ChainProxy.Enabled {
+				e.config.ActiveResidential = rn.ID
+			}
+		}
+	}
+
+	validRes := make([]ResidentialNode, 0, len(e.config.ResidentialNodes))
+	for i := range e.config.ResidentialNodes {
+		rn := e.config.ResidentialNodes[i]
+		if rn.ID == "" {
+			rn.ID = fmt.Sprintf("res-%d-%d", time.Now().UnixNano(), i)
+		}
+		if err := rn.NormalizeAndValidate(); err != nil {
+			continue
+		}
+		if rn.FrontNodeIdx < 0 || rn.FrontNodeIdx >= len(e.config.Nodes) {
+			rn.FrontNodeIdx = -1
+		}
+		validRes = append(validRes, rn)
+	}
+	e.config.ResidentialNodes = validRes
+	e.syncActiveChainProxyLocked()
+}
+
+// NodeGroups returns a copy of user-created node group names.
+func (e *Engine) NodeGroups() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return append([]string(nil), e.config.NodeGroups...)
+}
+
+// AddNodeGroup creates a new custom node group and persists config.
+func (e *Engine) AddNodeGroup(name string) error {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		return errors.New("分组名称不能为空")
+	}
+	if runes := []rune(clean); len(runes) > 32 {
+		return errors.New("分组名称不能超过 32 个字符")
+	}
+	if isReservedNodeGroup(clean) {
+		return fmt.Errorf("%q 为系统保留分组名称", clean)
+	}
+	e.mu.Lock()
+	for _, g := range e.config.NodeGroups {
+		if g == clean {
+			e.mu.Unlock()
+			return fmt.Errorf("分组 %q 已存在", clean)
+		}
+	}
+	e.config.NodeGroups = append(e.config.NodeGroups, clean)
+	e.mu.Unlock()
+	return e.SaveConfig()
+}
+
+// DeleteNodeGroup removes a custom group and unassigns any nodes belonging to it.
+func (e *Engine) DeleteNodeGroup(name string) error {
+	clean := strings.TrimSpace(name)
+	if clean == "" || isReservedNodeGroup(clean) {
+		return errors.New("系统内置分组不可删除")
+	}
+	e.mu.Lock()
+	found := false
+	kept := make([]string, 0, len(e.config.NodeGroups))
+	for _, g := range e.config.NodeGroups {
+		if g == clean {
+			found = true
+			continue
+		}
+		kept = append(kept, g)
+	}
+	if !found {
+		e.mu.Unlock()
+		return fmt.Errorf("分组 %q 不存在", clean)
+	}
+	e.config.NodeGroups = kept
+	for _, n := range e.config.Nodes {
+		if n != nil && n.Group == clean {
+			n.Group = ""
+		}
+	}
+	if e.config.Link != nil && e.config.Link.Group == clean {
+		e.config.Link.Group = ""
+	}
+	e.mu.Unlock()
+	return e.SaveConfig()
+}
+
+// SetNodeGroup assigns or clears the custom group of node idx.
+func (e *Engine) SetNodeGroup(idx int, group string) error {
+	clean := strings.TrimSpace(group)
+	if isReservedNodeGroup(clean) {
+		return errors.New("不能手动移动到系统保留分组")
+	}
+	e.mu.Lock()
+	if idx < 0 || idx >= len(e.config.Nodes) || e.config.Nodes[idx] == nil {
+		e.mu.Unlock()
+		return errors.New("node index out of range")
+	}
+	if clean != "" {
+		e.ensureNodeGroupLocked(clean)
+	}
+	e.config.Nodes[idx].Group = clean
+	if idx == e.config.ActiveNode && e.config.Link != nil {
+		e.config.Link.Group = clean
+	}
+	e.mu.Unlock()
+	return e.SaveConfig()
+}
+
+// ResidentialNodes returns saved residential nodes and the active residential node ID.
+func (e *Engine) ResidentialNodes() ([]ResidentialNode, string) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cloneResidentialNodesLocked(), e.config.ActiveResidential
+}
+
+// ImportResidentialURI parses a proxy URI and inserts or updates a residential node.
+func (e *Engine) ImportResidentialURI(rawURI string, frontIdx int) (ResidentialNode, error) {
+	parsed, err := ParseChainProxyURI(rawURI)
+	if err != nil {
+		return ResidentialNode{}, err
+	}
+	defaultTrue := true
+	rn := ResidentialNode{
+		Name:         parsed.Remark,
+		Protocol:     parsed.Protocol,
+		Host:         parsed.Host,
+		Port:         parsed.Port,
+		Username:     parsed.Username,
+		Password:     parsed.Password,
+		BlockUDP:     &defaultTrue,
+		FrontNodeIdx: frontIdx,
+	}
+	if err := rn.NormalizeAndValidate(); err != nil {
+		return ResidentialNode{}, err
+	}
+
+	e.mu.Lock()
+	if rn.FrontNodeIdx < 0 || rn.FrontNodeIdx >= len(e.config.Nodes) {
+		rn.FrontNodeIdx = -1
+	}
+	updatedIdx := -1
+	for i, existing := range e.config.ResidentialNodes {
+		if existing.Protocol == rn.Protocol && existing.Host == rn.Host && existing.Port == rn.Port && existing.Username == rn.Username {
+			rn.ID = existing.ID
+			if frontIdx < 0 {
+				rn.FrontNodeIdx = existing.FrontNodeIdx
+			}
+			if existing.BlockUDP != nil {
+				v := *existing.BlockUDP
+				rn.BlockUDP = &v
+			}
+			e.config.ResidentialNodes[i] = rn
+			updatedIdx = i
+			break
+		}
+	}
+	if updatedIdx < 0 {
+		rn.ID = fmt.Sprintf("res-%d", time.Now().UnixNano())
+		e.config.ResidentialNodes = append(e.config.ResidentialNodes, rn)
+	}
+	e.syncActiveChainProxyLocked()
+	e.mu.Unlock()
+
+	if err := e.SaveConfig(); err != nil {
+		return rn, err
+	}
+	e.Logf("[家宽] 已保存节点 %s (%s://%s:%d)", rn.Name, rn.Protocol, rn.Host, rn.Port)
+	return rn, nil
+}
+
+// UpdateResidentialNodeFromURI updates an existing residential node's URI and/or display name.
+func (e *Engine) UpdateResidentialNodeFromURI(id, rawURI, name string) (ResidentialNode, error) {
+	parsed, err := ParseChainProxyURI(rawURI)
+	if err != nil {
+		return ResidentialNode{}, err
+	}
+	e.mu.Lock()
+	foundIdx := -1
+	for i := range e.config.ResidentialNodes {
+		if e.config.ResidentialNodes[i].ID == id {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx < 0 {
+		e.mu.Unlock()
+		return ResidentialNode{}, errors.New("家宽节点不存在")
+	}
+	cur := e.config.ResidentialNodes[foundIdx]
+	nextName := strings.TrimSpace(name)
+	if nextName == "" {
+		nextName = strings.TrimSpace(parsed.Remark)
+	}
+	if nextName == "" {
+		nextName = cur.Name
+	}
+	cur.Name = nextName
+	cur.Protocol = parsed.Protocol
+	cur.Host = parsed.Host
+	cur.Port = parsed.Port
+	cur.Username = parsed.Username
+	cur.Password = parsed.Password
+	if err := cur.NormalizeAndValidate(); err != nil {
+		e.mu.Unlock()
+		return ResidentialNode{}, err
+	}
+	e.config.ResidentialNodes[foundIdx] = cur
+	e.syncActiveChainProxyLocked()
+	e.mu.Unlock()
+
+	if err := e.SaveConfig(); err != nil {
+		return cur, err
+	}
+	return cur, nil
+}
+
+// DeleteResidentialNode removes a saved residential node by ID.
+func (e *Engine) DeleteResidentialNode(id string) error {
+	e.mu.Lock()
+	found := false
+	kept := make([]ResidentialNode, 0, len(e.config.ResidentialNodes))
+	for _, rn := range e.config.ResidentialNodes {
+		if rn.ID == id {
+			found = true
+			continue
+		}
+		kept = append(kept, rn)
+	}
+	if !found {
+		e.mu.Unlock()
+		return errors.New("家宽节点不存在")
+	}
+	e.config.ResidentialNodes = kept
+	if e.config.ActiveResidential == id {
+		e.config.ActiveResidential = ""
+	}
+	e.syncActiveChainProxyLocked()
+	e.mu.Unlock()
+	return e.SaveConfig()
+}
+
+// SetResidentialFrontNode sets the upstream Kestrel node index (-1 = follow current active) for a residential node.
+// Returns switchTo >= 0 if this residential node is currently active and requires switching the Kestrel tunnel.
+func (e *Engine) SetResidentialFrontNode(id string, frontIdx int) (int, error) {
+	e.mu.Lock()
+	if frontIdx < -1 || frontIdx >= len(e.config.Nodes) {
+		e.mu.Unlock()
+		return -1, errors.New("前置节点索引无效")
+	}
+	foundIdx := -1
+	for i := range e.config.ResidentialNodes {
+		if e.config.ResidentialNodes[i].ID == id {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx < 0 {
+		e.mu.Unlock()
+		return -1, errors.New("家宽节点不存在")
+	}
+	e.config.ResidentialNodes[foundIdx].FrontNodeIdx = frontIdx
+	switchTo := -1
+	if e.config.ActiveResidential == id && frontIdx >= 0 && frontIdx != e.config.ActiveNode {
+		switchTo = frontIdx
+	}
+	e.mu.Unlock()
+
+	if err := e.SaveConfig(); err != nil {
+		return switchTo, err
+	}
+	return switchTo, nil
+}
+
+// ActivateResidentialNode enables a residential node by ID (or disables when id == "").
+// Returns its configured front node index and whether the caller should hot-switch the Kestrel tunnel.
+func (e *Engine) ActivateResidentialNode(id string) (frontIdx int, needSwitch bool, err error) {
+	id = strings.TrimSpace(id)
+	e.mu.Lock()
+	if id == "" {
+		e.config.ActiveResidential = ""
+		e.syncActiveChainProxyLocked()
+		e.mu.Unlock()
+		_ = e.SaveConfig()
+		e.Logf("[ChainProxy] 已停用家宽链式代理（恢复 VPS 直出）")
+		return -1, false, nil
+	}
+	var target *ResidentialNode
+	for i := range e.config.ResidentialNodes {
+		if e.config.ResidentialNodes[i].ID == id {
+			cp := e.config.ResidentialNodes[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		e.mu.Unlock()
+		return -1, false, errors.New("家宽节点不存在")
+	}
+	e.config.ActiveResidential = id
+	e.syncActiveChainProxyLocked()
+	frontIdx = target.FrontNodeIdx
+	needSwitch = frontIdx >= 0 && frontIdx < len(e.config.Nodes) && frontIdx != e.config.ActiveNode
+	e.mu.Unlock()
+
+	if err := e.SaveConfig(); err != nil {
+		return frontIdx, needSwitch, err
+	}
+	e.Logf("[ChainProxy] 已启用家宽代理 %s (%s://%s:%d)", target.Name, target.Protocol, target.Host, target.Port)
+	return frontIdx, needSwitch, nil
+}
+
+// DeactivateResidentialIfPinnedFront disables an active residential node when the user manually
+// switches to a different regular node while the active residential node had a pinned front hop.
+func (e *Engine) DeactivateResidentialIfPinnedFront() bool {
+	e.mu.Lock()
+	if e.config.ActiveResidential == "" {
+		e.mu.Unlock()
+		return false
+	}
+	pinned := false
+	for _, rn := range e.config.ResidentialNodes {
+		if rn.ID == e.config.ActiveResidential && rn.FrontNodeIdx >= 0 {
+			pinned = true
+			break
+		}
+	}
+	if !pinned {
+		e.mu.Unlock()
+		return false
+	}
+	e.config.ActiveResidential = ""
+	e.syncActiveChainProxyLocked()
+	e.mu.Unlock()
+	_ = e.SaveConfig()
+	e.Logf("[ChainProxy] 手动切换常规节点，已自动停用带固定前置的家宽代理")
+	return true
+}
+
+// PingResidentialNode probes a saved residential node through the active Kestrel tunnel.
+func (e *Engine) PingResidentialNode(ctx context.Context, id string) ResidentialPingResult {
+	res := ResidentialPingResult{ID: id, RTTMs: -1}
+	e.mu.RLock()
+	var target *ResidentialNode
+	for i := range e.config.ResidentialNodes {
+		if e.config.ResidentialNodes[i].ID == id {
+			cp := e.config.ResidentialNodes[i]
+			target = &cp
+			break
+		}
+	}
+	sched := e.sched
+	e.mu.RUnlock()
+
+	if target == nil {
+		res.Error = "家宽节点不存在"
+		return res
+	}
+	if sched == nil {
+		res.Error = "请先连接安全隧道后再测速"
+		return res
+	}
+	cfg := target.ToChainProxyConfig(true)
+	type probeOut struct {
+		rtt int64
+		err error
+	}
+	ch := make(chan probeOut, 1)
+	go func() {
+		start := time.Now()
+		st, err := sched.OpenStream(cfg.Address(), nil)
+		if err != nil {
+			ch <- probeOut{err: err}
+			return
+		}
+		wrapped, herr := wrapChainProxyStream(st, cfg, "www.cloudflare.com:443")
+		if herr != nil {
+			_ = st.Close()
+			ch <- probeOut{err: herr}
+			return
+		}
+		_ = wrapped.Close()
+		rtt := time.Since(start).Milliseconds()
+		if rtt <= 0 {
+			rtt = 1
+		}
+		ch <- probeOut{rtt: rtt}
+	}()
+
+	pctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	select {
+	case out := <-ch:
+		if out.err != nil {
+			res.Error = out.err.Error()
+			return res
+		}
+		res.OK = true
+		res.RTTMs = out.rtt
+		return res
+	case <-pctx.Done():
+		res.Error = "测速超时"
+		return res
+	}
+}
+
+// CheckResidentialNode probes the live HTTPS exit IP of a residential node through the active
+// Kestrel tunnel, then checks ISP/Hosting/Proxy classification and Scamalytics fraud score.
+func (e *Engine) CheckResidentialNode(ctx context.Context, id string) ResidentialCheckResult {
+	res := ResidentialCheckResult{
+		ID:                  id,
+		RTTMs:               -1,
+		FraudScore:          -1,
+		CompositeScore:      -1,
+		SharedDevicesIP:     -1,
+		SharedDevicesSubnet: -1,
+	}
+	e.mu.RLock()
+	var target *ResidentialNode
+	for i := range e.config.ResidentialNodes {
+		if e.config.ResidentialNodes[i].ID == id {
+			cp := e.config.ResidentialNodes[i]
+			target = &cp
+			break
+		}
+	}
+	sched := e.sched
+	e.mu.RUnlock()
+
+	if target == nil {
+		res.Error = "家宽节点不存在"
+		return res
+	}
+	if sched == nil {
+		res.Error = "请先连接安全隧道后再体检"
+		return res
+	}
+
+	cfg := target.ToChainProxyConfig(true)
+	proxyClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				st, err := sched.OpenStream(cfg.Address(), nil)
+				if err != nil {
+					return nil, err
+				}
+				wrapped, herr := wrapChainProxyStream(st, cfg, addr)
+				if herr != nil {
+					_ = st.Close()
+					return nil, herr
+				}
+				return dataStreamNetConn{DataStream: wrapped}, nil
+			},
+		},
+	}
+
+	var exitIP string
+	var rtt int64
+	var lastErr error
+	for _, probeURL := range []string{"https://api.ipify.org", "https://icanhazip.com"} {
+		start := time.Now()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+		resp, err := proxyClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 128))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		cand := strings.TrimSpace(string(body))
+		if net.ParseIP(cand) == nil {
+			lastErr = fmt.Errorf("invalid exit IP %q", cand)
+			continue
+		}
+		exitIP = cand
+		rtt = time.Since(start).Milliseconds()
+		if rtt <= 0 {
+			rtt = 1
+		}
+		break
+	}
+	if exitIP == "" {
+		if lastErr == nil {
+			lastErr = errors.New("unknown error")
+		}
+		res.Error = fmt.Sprintf("出口探测失败: %v", lastErr)
+		return res
+	}
+
+	res.ExitIP = exitIP
+	res.RTTMs = rtt
+
+	tunnelClient := &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				st, err := sched.OpenStream(addr, nil)
+				if err != nil {
+					return nil, err
+				}
+				return dataStreamNetConn{DataStream: st}, nil
+			},
+		},
+	}
+
+	sources := make([]IPSourceResult, 5)
+	boolPtr := func(v bool) *bool { return &v }
+	msSince := func(t time.Time) int64 {
+		d := time.Since(t).Milliseconds()
+		if d <= 0 {
+			return 1
+		}
+		return d
+	}
+
+	var wg sync.WaitGroup
+	var ipAPIResp struct {
+		Status      string `json:"status"`
+		CountryCode string `json:"countryCode"`
+		RegionName  string `json:"regionName"`
+		City        string `json:"city"`
+		Timezone    string `json:"timezone"`
+		ISP         string `json:"isp"`
+		Org         string `json:"org"`
+		AS          string `json:"as"`
+		Reverse     string `json:"reverse"`
+		Hosting     bool   `json:"hosting"`
+		Proxy       bool   `json:"proxy"`
+		Mobile      bool   `json:"mobile"`
+	}
+	var ipQueryResp struct {
+		ISP struct {
+			ASN string `json:"asn"`
+			Org string `json:"org"`
+			ISP string `json:"isp"`
+		} `json:"isp"`
+		Location struct {
+			CountryCode string `json:"country_code"`
+			State       string `json:"state"`
+			City        string `json:"city"`
+			Timezone    string `json:"timezone"`
+		} `json:"location"`
+		Risk struct {
+			IsMobile     bool `json:"is_mobile"`
+			IsVPN        bool `json:"is_vpn"`
+			IsTor        bool `json:"is_tor"`
+			IsProxy      bool `json:"is_proxy"`
+			IsDatacenter bool `json:"is_datacenter"`
+			RiskScore    int  `json:"risk_score"`
+		} `json:"risk"`
+	}
+	var proxyCheckData struct {
+		ASN          string `json:"asn"`
+		Range        string `json:"range"`
+		Hostname     string `json:"hostname"`
+		Provider     string `json:"provider"`
+		Organisation string `json:"organisation"`
+		ISOCode      string `json:"isocode"`
+		Region       string `json:"region"`
+		City         string `json:"city"`
+		Timezone     string `json:"timezone"`
+		Proxy        string `json:"proxy"`
+		Type         string `json:"type"`
+		Risk         int    `json:"risk"`
+		Devices      *struct {
+			Address int `json:"address"`
+			Subnet  int `json:"subnet"`
+		} `json:"devices"`
+	}
+	var proxyCheckOK bool
+	var ipInfoResp struct {
+		Hostname string `json:"hostname"`
+		City     string `json:"city"`
+		Region   string `json:"region"`
+		Country  string `json:"country"`
+		Org      string `json:"org"`
+		Timezone string `json:"timezone"`
+	}
+	var ipInfoOK bool
+	scamReport := scamalyticsReport{Score: -1}
+
+	wg.Add(5)
+	// [0] Scamalytics
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		sr := IPSourceResult{Source: "Scamalytics", RiskScore: -1}
+		u := fmt.Sprintf("https://scamalytics.com/ip/%s", exitIP)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+		resp, err := tunnelClient.Do(req)
+		sr.LatencyMs = msSince(st)
+		if err != nil {
+			sr.Error = err.Error()
+			sources[0] = sr
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			sr.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			sources[0] = sr
+			return
+		}
+		b, rerr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		if rerr != nil {
+			sr.Error = rerr.Error()
+			sources[0] = sr
+			return
+		}
+		scamReport = parseScamalyticsHTML(string(b))
+		if scamReport.Score < 0 && scamReport.ISP == "" {
+			sr.Error = "页面解析无有效字段"
+			sources[0] = sr
+			return
+		}
+		sr.OK = true
+		sr.RiskScore = scamReport.Score
+		sr.RiskLevel = scamReport.Risk
+		sr.CountryCode = scamReport.CountryCode
+		sr.City = scamReport.City
+		sr.ISP = scamReport.ISP
+		sr.IsHosting = boolPtr(scamReport.Datacenter || scamReport.Server)
+		sr.IsProxy = boolPtr(scamReport.PublicProxy == "Yes")
+		sr.IsVPN = boolPtr(scamReport.VPN)
+		sr.IsTor = boolPtr(scamReport.Tor)
+		sr.Summary = fmt.Sprintf("欺诈分 %d(%s) · 黑名单 %d/%d", scamReport.Score, scamReport.Risk, len(scamReport.BlacklistsHit), scamReport.BlacklistsChecked)
+		sources[0] = sr
+	}()
+
+	// [1] ip-api.com
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		sr := IPSourceResult{Source: "ip-api", RiskScore: -1}
+		u := fmt.Sprintf("http://ip-api.com/json/%s?fields=status,country,countryCode,regionName,city,timezone,isp,org,as,reverse,mobile,proxy,hosting,query", exitIP)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		resp, err := tunnelClient.Do(req)
+		sr.LatencyMs = msSince(st)
+		if err != nil {
+			sr.Error = err.Error()
+			sources[1] = sr
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			sr.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			sources[1] = sr
+			return
+		}
+		if derr := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ipAPIResp); derr != nil || ipAPIResp.Status != "success" {
+			sr.Error = "响应无效"
+			sources[1] = sr
+			return
+		}
+		sr.OK = true
+		sr.CountryCode = ipAPIResp.CountryCode
+		sr.City = ipAPIResp.City
+		sr.ISP = ipAPIResp.ISP
+		sr.IsHosting = boolPtr(ipAPIResp.Hosting)
+		sr.IsProxy = boolPtr(ipAPIResp.Proxy)
+		sr.IsMobile = boolPtr(ipAPIResp.Mobile)
+		sr.Summary = fmt.Sprintf("%s · %s", classifyResidentialIP(ipAPIResp.Hosting, ipAPIResp.Proxy, ipAPIResp.Mobile), ipAPIResp.ISP)
+		sources[1] = sr
+	}()
+
+	// [2] ipquery.io
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		sr := IPSourceResult{Source: "ipquery", RiskScore: -1}
+		u := fmt.Sprintf("https://api.ipquery.io/%s", exitIP)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		resp, err := tunnelClient.Do(req)
+		sr.LatencyMs = msSince(st)
+		if err != nil {
+			sr.Error = err.Error()
+			sources[2] = sr
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			sr.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			sources[2] = sr
+			return
+		}
+		if derr := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ipQueryResp); derr != nil {
+			sr.Error = derr.Error()
+			sources[2] = sr
+			return
+		}
+		sr.OK = true
+		sr.RiskScore = ipQueryResp.Risk.RiskScore
+		sr.CountryCode = ipQueryResp.Location.CountryCode
+		sr.City = ipQueryResp.Location.City
+		sr.ISP = ipQueryResp.ISP.ISP
+		sr.IsHosting = boolPtr(ipQueryResp.Risk.IsDatacenter)
+		sr.IsProxy = boolPtr(ipQueryResp.Risk.IsProxy)
+		sr.IsVPN = boolPtr(ipQueryResp.Risk.IsVPN)
+		sr.IsTor = boolPtr(ipQueryResp.Risk.IsTor)
+		sr.IsMobile = boolPtr(ipQueryResp.Risk.IsMobile)
+		sr.Summary = fmt.Sprintf("%s · 风险分 %d · %s", classifyResidentialIP(ipQueryResp.Risk.IsDatacenter, ipQueryResp.Risk.IsProxy || ipQueryResp.Risk.IsVPN, ipQueryResp.Risk.IsMobile), ipQueryResp.Risk.RiskScore, ipQueryResp.Location.CountryCode)
+		sources[2] = sr
+	}()
+
+	// [3] proxycheck.io
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		sr := IPSourceResult{Source: "proxycheck", RiskScore: -1}
+		u := fmt.Sprintf("https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1", exitIP)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		resp, err := tunnelClient.Do(req)
+		sr.LatencyMs = msSince(st)
+		if err != nil {
+			sr.Error = err.Error()
+			sources[3] = sr
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			sr.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			sources[3] = sr
+			return
+		}
+		var raw map[string]json.RawMessage
+		if derr := json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&raw); derr != nil {
+			sr.Error = derr.Error()
+			sources[3] = sr
+			return
+		}
+		var stStr string
+		_ = json.Unmarshal(raw["status"], &stStr)
+		if stStr != "ok" {
+			sr.Error = "status=" + stStr
+			sources[3] = sr
+			return
+		}
+		if err := json.Unmarshal(raw[exitIP], &proxyCheckData); err != nil {
+			sr.Error = err.Error()
+			sources[3] = sr
+			return
+		}
+		proxyCheckOK = true
+		isPx := strings.EqualFold(proxyCheckData.Proxy, "yes")
+		isHost := strings.EqualFold(proxyCheckData.Type, "Hosting") || strings.EqualFold(proxyCheckData.Type, "DCH") || strings.EqualFold(proxyCheckData.Type, "Data Center")
+		isVPN := strings.EqualFold(proxyCheckData.Type, "VPN")
+		sr.OK = true
+		sr.RiskScore = proxyCheckData.Risk
+		sr.CountryCode = proxyCheckData.ISOCode
+		sr.City = proxyCheckData.City
+		sr.ISP = proxyCheckData.Provider
+		sr.IsProxy = boolPtr(isPx)
+		sr.IsHosting = boolPtr(isHost)
+		sr.IsVPN = boolPtr(isVPN)
+		devIP := -1
+		if proxyCheckData.Devices != nil {
+			devIP = proxyCheckData.Devices.Address
+		}
+		if devIP >= 0 {
+			sr.Summary = fmt.Sprintf("类型 %s · 风险分 %d · 同IP设备 %d", proxyCheckData.Type, proxyCheckData.Risk, devIP)
+		} else {
+			sr.Summary = fmt.Sprintf("类型 %s · 风险分 %d", proxyCheckData.Type, proxyCheckData.Risk)
+		}
+		sources[3] = sr
+	}()
+
+	// [4] ipinfo.io
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		sr := IPSourceResult{Source: "ipinfo", RiskScore: -1}
+		u := fmt.Sprintf("https://ipinfo.io/%s/json", exitIP)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		resp, err := tunnelClient.Do(req)
+		sr.LatencyMs = msSince(st)
+		if err != nil {
+			sr.Error = err.Error()
+			sources[4] = sr
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			sr.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			sources[4] = sr
+			return
+		}
+		if derr := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ipInfoResp); derr != nil || ipInfoResp.Country == "" {
+			sr.Error = "响应无效"
+			sources[4] = sr
+			return
+		}
+		ipInfoOK = true
+		sr.OK = true
+		sr.CountryCode = ipInfoResp.Country
+		sr.City = ipInfoResp.City
+		sr.ISP = ipInfoResp.Org
+		if ipInfoResp.Hostname != "" {
+			sr.Summary = fmt.Sprintf("%s · %s", classifyRDNS(ipInfoResp.Hostname), ipInfoResp.Hostname)
+		} else {
+			sr.Summary = fmt.Sprintf("%s/%s · 无 rDNS", ipInfoResp.Country, ipInfoResp.City)
+		}
+		sources[4] = sr
+	}()
+	wg.Wait()
+
+	// Merge fields with graceful multi-source fallback
+	if ipAPIResp.Status == "success" {
+		res.CountryCode = ipAPIResp.CountryCode
+		res.Region = ipAPIResp.RegionName
+		res.City = ipAPIResp.City
+		res.Timezone = ipAPIResp.Timezone
+		res.ISP = ipAPIResp.ISP
+		res.Org = ipAPIResp.Org
+		res.AS = ipAPIResp.AS
+		res.Hostname = ipAPIResp.Reverse
+	}
+	if res.Hostname == "" && ipInfoOK && ipInfoResp.Hostname != "" {
+		res.Hostname = ipInfoResp.Hostname
+	}
+	if res.Hostname == "" && proxyCheckOK && proxyCheckData.Hostname != "" {
+		res.Hostname = proxyCheckData.Hostname
+	}
+	if res.Hostname == "" {
+		res.Hostname = scamReport.Hostname
+	}
+	if res.CountryCode == "" {
+		if scamReport.CountryCode != "" {
+			res.CountryCode = scamReport.CountryCode
+		} else if ipInfoOK && ipInfoResp.Country != "" {
+			res.CountryCode = ipInfoResp.Country
+		} else if proxyCheckOK && proxyCheckData.ISOCode != "" {
+			res.CountryCode = proxyCheckData.ISOCode
+		} else if ipQueryResp.Location.CountryCode != "" {
+			res.CountryCode = ipQueryResp.Location.CountryCode
+		}
+	}
+	if res.Region == "" {
+		if scamReport.Region != "" {
+			res.Region = scamReport.Region
+		} else if ipInfoOK && ipInfoResp.Region != "" {
+			res.Region = ipInfoResp.Region
+		} else if proxyCheckOK && proxyCheckData.Region != "" {
+			res.Region = proxyCheckData.Region
+		} else if ipQueryResp.Location.State != "" {
+			res.Region = ipQueryResp.Location.State
+		}
+	}
+	if res.City == "" {
+		if scamReport.City != "" {
+			res.City = scamReport.City
+		} else if ipInfoOK && ipInfoResp.City != "" {
+			res.City = ipInfoResp.City
+		} else if proxyCheckOK && proxyCheckData.City != "" {
+			res.City = proxyCheckData.City
+		} else if ipQueryResp.Location.City != "" {
+			res.City = ipQueryResp.Location.City
+		}
+	}
+	if res.Timezone == "" {
+		if ipInfoOK && ipInfoResp.Timezone != "" {
+			res.Timezone = ipInfoResp.Timezone
+		} else if proxyCheckOK && proxyCheckData.Timezone != "" {
+			res.Timezone = proxyCheckData.Timezone
+		} else if ipQueryResp.Location.Timezone != "" {
+			res.Timezone = ipQueryResp.Location.Timezone
+		}
+	}
+	if res.ISP == "" {
+		if scamReport.ISP != "" {
+			res.ISP = scamReport.ISP
+		} else if proxyCheckOK && proxyCheckData.Provider != "" {
+			res.ISP = proxyCheckData.Provider
+		} else if ipQueryResp.ISP.ISP != "" {
+			res.ISP = ipQueryResp.ISP.ISP
+		} else if ipInfoOK && ipInfoResp.Org != "" {
+			res.ISP = ipInfoResp.Org
+		}
+	}
+	if res.Org == "" {
+		if scamReport.Org != "" {
+			res.Org = scamReport.Org
+		} else if proxyCheckOK && proxyCheckData.Organisation != "" {
+			res.Org = proxyCheckData.Organisation
+		} else if ipQueryResp.ISP.Org != "" {
+			res.Org = ipQueryResp.ISP.Org
+		}
+	}
+	if res.AS == "" {
+		if scamReport.ASN != "" {
+			res.AS = "AS" + strings.TrimPrefix(scamReport.ASN, "AS")
+		} else if proxyCheckOK && proxyCheckData.ASN != "" {
+			res.AS = proxyCheckData.ASN
+		} else if ipQueryResp.ISP.ASN != "" {
+			res.AS = ipQueryResp.ISP.ASN
+		} else if ipInfoOK && ipInfoResp.Org != "" {
+			res.AS = ipInfoResp.Org
+		}
+	}
+	if proxyCheckOK {
+		res.IPRange = proxyCheckData.Range
+		if proxyCheckData.Devices != nil {
+			res.SharedDevicesIP = proxyCheckData.Devices.Address
+			res.SharedDevicesSubnet = proxyCheckData.Devices.Subnet
+		}
+	}
+
+	res.BlacklistsHit = scamReport.BlacklistsHit
+	res.BlacklistsChecked = scamReport.BlacklistsChecked
+	res.FraudScore = scamReport.Score
+	res.Risk = scamReport.Risk
+	res.PublicProxy = scamReport.PublicProxy
+
+	for _, s := range sources {
+		if !s.OK {
+			continue
+		}
+		if s.IsHosting != nil && *s.IsHosting {
+			res.Hosting = true
+		}
+		if s.IsProxy != nil && *s.IsProxy {
+			res.Proxy = true
+		}
+		if s.IsVPN != nil && *s.IsVPN {
+			res.VPN = true
+		}
+		if s.IsTor != nil && *s.IsTor {
+			res.Tor = true
+		}
+		if s.IsMobile != nil && *s.IsMobile {
+			res.Mobile = true
+		}
+	}
+
+	res.RDNSType = classifyRDNS(res.Hostname)
+	res.Sources = sources
+	computeCompositeCheck(&res)
+	if res.TotalRiskSources > 0 || res.ISP != "" {
+		res.IPType = classifyResidentialIP(res.Hosting, res.Proxy || res.VPN || res.Tor, res.Mobile)
+	}
+	res.OK = true
+	res.CheckedAt = time.Now().Format("15:04:05")
+
+	e.Logf("[家宽体检] %s -> %s (%s/%s, %s, %s, 综合分=%d, %s)", target.Name, res.ExitIP, res.CountryCode, res.City, res.ISP, res.IPType, res.CompositeScore, res.Verdict)
+	return res
 }
 
 // TunnelStream opens a single encrypted proxy stream directly to target (used for health probes / gateway services).
@@ -3083,6 +4237,7 @@ type NodeSummary struct {
 	Verify    string `json:"verify"`
 	Transport string `json:"transport"`
 	HopRange  string `json:"hop_range,omitempty"`
+	Group     string `json:"group,omitempty"`
 }
 
 // ClearLogs clears recorded client log entries.
@@ -3188,8 +4343,12 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 			Verify:    n.EffectiveVerify(),
 			Transport: n.EffectiveTransport(),
 			HopRange:  n.HopRange,
+			Group:     n.Group,
 		})
 	}
+	nodeGroups := append([]string(nil), e.config.NodeGroups...)
+	resNodes := e.cloneResidentialNodesLocked()
+	activeRes := e.config.ActiveResidential
 	l := e.activeLinkLocked()
 	paramStore := e.paramStore
 	e.mu.RUnlock()
@@ -3261,6 +4420,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"tun_stack":          e.TunStack(),
 		"tun_bypass_domains": tunBypass,
 		"tun_exclude_cidrs":  e.TunExcludeCIDRs(),
+		"block_stun_bypass":  e.BlockStunBypass(),
 		"state":            string(state),
 		"last_err":         lastErr,
 		"switching_node":   switchingNode,
@@ -3304,9 +4464,12 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"node_port":        nodePort,
 		"sni":              nodeSNI,
 		"sni_rtt_ms":       sniRTTMs,
-		"active_node":      activeIdx,
-		"nodes":            nodes,
-		"draining_nodes":   e.DrainingNodes(),
+		"active_node":       activeIdx,
+		"nodes":             nodes,
+		"node_groups":       nodeGroups,
+		"residential_nodes": resNodes,
+		"active_residential": activeRes,
+		"draining_nodes":    e.DrainingNodes(),
 		"config_load_err":  e.ConfigLoadError(),
 		"chain_proxy":      e.ChainProxy(),
 		"port_bindings":    e.PortBindingsStatus(),
