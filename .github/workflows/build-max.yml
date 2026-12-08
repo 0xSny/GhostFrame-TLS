@@ -66,30 +66,21 @@ jobs:
           Copy-Item -Force desktop-max/target/release/kestrel-max.exe dist/Kestrel-Max.exe
           cargo build --release --manifest-path desktop-max-installer/Cargo.toml
           go run scripts/pack_max_installer.go -out dist/Kestrel-Max-Setup.exe
-          Copy-Item -Force dist/Kestrel-Max-Setup.exe "dist/Kestrel-Max-Setup-${REL_VER}-amd64.exe"
           $hashTargets = @(
-            "dist/Kestrel-Max-Setup.exe",
-            "dist/Kestrel-Max-Setup-${REL_VER}-amd64.exe",
-            "dist/Kestrel-Max.exe",
-            "dist/kestrel-max-core.exe",
-            "dist/kestrel-max-svc.exe"
+            "dist/Kestrel-Max-Setup.exe"
           )
           $sumLines = foreach ($f in $hashTargets) {
             $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
             "$h  $([System.IO.Path]::GetFileName($f))"
           }
           [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path dist).Path "checksums.txt"), $sumLines, [System.Text.UTF8Encoding]::new($false))
-          Get-ChildItem dist/Kestrel-Max.exe, dist/kestrel-max-core.exe, dist/kestrel-max-svc.exe, dist/Kestrel-Max-Setup.exe, dist/checksums.txt | Select-Object Name, Length
+          Get-ChildItem dist/Kestrel-Max-Setup.exe | Select-Object Name, Length
 
       - name: Upload Kestrel-Max Windows Bundle
         uses: actions/upload-artifact@v4
         with:
           name: Kestrel-Max-windows-amd64
           path: |
-            dist/Kestrel-Max.exe
-            dist/kestrel-max-core.exe
-            dist/kestrel-max-svc.exe
             dist/Kestrel-Max-Setup.exe
-            dist/Kestrel-Max-Setup-*-amd64.exe
             dist/checksums.txt
           if-no-files-found: error

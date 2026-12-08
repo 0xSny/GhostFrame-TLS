@@ -154,7 +154,7 @@ All workflows under `.github/workflows/` use strict `paths` filters so platform 
 - `build-max.yml` — Windows `Kestrel-Max` (`Kestrel-Max.exe`, `kestrel-max-core.exe`, `kestrel-max-svc.exe`, `Kestrel-Max-Setup.exe`) build, tracked-secret audit, and zero-`gvisor` check.
 - `build-0ghost.yml` — `kbox` (`arm64` / `amd64`) and offline `kbox-istoreos-arm64.tar.gz` (`KestrelBox` LuCI panel) packaging.
 - `ios-dual-ipa.yml` — `macos-15` GoMobile + XcodeGen builds for `Kestrel-Duo-Unsigned.ipa` and `Kestrel-Air-Unsigned.ipa`.
-- `release-dist.yml` — On `v*` tags or manual `workflow_dispatch`, builds all platform binaries, `install.sh`, `install-kbox.sh` (+ compat `install-0ghost.sh`), `checksums.txt`, and `source.json`. When `secrets.DIST_PUSH_TOKEN` is configured, assets are automatically published to `0xSny/Ghost` Releases without exposing source code.
+- `release-dist.yml` — On `v*` tags or manual `workflow_dispatch`, builds all platform binaries, `install.sh`, `install-kbox.sh`, `checksums.txt`, and `source.json`. When `secrets.DIST_PUSH_TOKEN` is configured, assets are automatically published to `0xSny/Ghost` Releases without exposing source code.
 
 See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/deployment.md) for deeper protocol details.
 

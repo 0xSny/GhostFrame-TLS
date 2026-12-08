@@ -53,7 +53,6 @@ jobs:
           sh -n _stage_kbox/etc/hotplug.d/iface/99-kbox
           sh -n _stage_kbox/etc/hotplug.d/firewall/99-kbox
           sh -n scripts/install-kbox.sh
-          sh -n scripts/install-0ghost.sh
 
           tar -czf dist/kbox-istoreos-arm64.tar.gz -C _stage_kbox .
           rm -rf _stage_kbox

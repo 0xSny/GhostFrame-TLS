@@ -109,9 +109,8 @@ jobs:
 
           GOOS=linux   GOARCH=amd64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-amd64 ./cmd/gft-server
           GOOS=linux   GOARCH=arm64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-arm64 ./cmd/gft-server
-          GOOS=linux   GOARCH=arm64 go build "${FLAGS[@]}" -o dist/kbox-linux-arm64            ./cmd/0ghost
+          GOOS=linux   GOARCH=arm64 go build "${FLAGS[@]}" -o _stage_kbox/usr/bin/kbox ./cmd/0ghost
 
-          cp dist/kbox-linux-arm64 _stage_kbox/usr/bin/kbox
           cp -r openwrt/luci-app-0ghost/etc _stage_kbox/
           cp -r openwrt/luci-app-0ghost/usr/* _stage_kbox/usr/
           cp -r openwrt/luci-app-0ghost/www _stage_kbox/
@@ -124,9 +123,8 @@ jobs:
 
           cp install.sh dist/install.sh
           cp scripts/install-kbox.sh dist/install-kbox.sh
-          cp scripts/install-0ghost.sh dist/install-0ghost.sh
           cp internal/client/rules_bundle.zlib dist/rules_bundle.zlib
-          chmod 0755 dist/install.sh dist/install-kbox.sh dist/install-0ghost.sh
+          chmod 0755 dist/install.sh dist/install-kbox.sh
           ls -lh dist/
 
       - name: Upload Linux/Router Artifacts
@@ -189,19 +187,13 @@ jobs:
           Copy-Item -Force desktop-max/target/release/kestrel-max.exe dist/Kestrel-Max.exe
           cargo build --release --manifest-path desktop-max-installer/Cargo.toml
           go run scripts/pack_max_installer.go -version "${env:APP_VER}" -out dist/Kestrel-Max-Setup.exe
-          Copy-Item -Force dist/Kestrel-Max-Setup.exe "dist/Kestrel-Max-Setup-${env:REL_VER}-amd64.exe"
-          Get-ChildItem dist/Kestrel-Max*.exe, dist/kestrel-max*.exe | Select-Object Name, Length
+          Get-ChildItem dist/Kestrel-Max-Setup.exe | Select-Object Name, Length
 
       - name: Upload Windows Max Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-max
-          path: |
-            dist/Kestrel-Max.exe
-            dist/kestrel-max-core.exe
-            dist/kestrel-max-svc.exe
-            dist/Kestrel-Max-Setup.exe
-            dist/Kestrel-Max-Setup-*-amd64.exe
+          path: dist/Kestrel-Max-Setup.exe
           if-no-files-found: error
 
   build-ios:
@@ -374,8 +366,7 @@ jobs:
 
           APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs dist/Kestrel-Android.apk > dist/android-signing-cert.txt
-            cat dist/android-signing-cert.txt
+            "$APKSIGNER" verify --print-certs dist/Kestrel-Android.apk
           fi
           ls -lh dist/Kestrel-Android.apk
 
@@ -385,14 +376,6 @@ jobs:
           name: release-android-apk
           path: dist/Kestrel-Android.apk
           if-no-files-found: error
-
-      - name: Upload Android Signing Cert Info
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: release-android-cert
-          path: dist/android-signing-cert.txt
-          if-no-files-found: ignore
 
   publish-release:
     needs: [prepare-release, build-binaries, build-windows-max, build-ios, build-android]
@@ -421,26 +404,17 @@ jobs:
           cp dist-stage/release-windows-max/* release-out/
           cp dist-stage/release-ios-ipas/*.ipa release-out/
           cp dist-stage/release-android-apk/Kestrel-Android.apk release-out/
-          if [ -f dist-stage/release-android-cert/android-signing-cert.txt ]; then
-            cp dist-stage/release-android-cert/android-signing-cert.txt release-out/
-          fi
           cp ios/Shared/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png release-out/icon-kestrel.png
 
           for req in \
             kestrel-server-linux-amd64 \
             kestrel-server-linux-arm64 \
-            Kestrel-Max.exe \
-            kestrel-max-core.exe \
-            kestrel-max-svc.exe \
             Kestrel-Max-Setup.exe \
-            "Kestrel-Max-Setup-${TAG}-amd64.exe" \
-            kbox-linux-arm64 \
             kbox-istoreos-arm64.tar.gz \
             Kestrel-Duo-Unsigned.ipa \
             Kestrel-Android.apk \
             install.sh \
             install-kbox.sh \
-            install-0ghost.sh \
             rules_bundle.zlib; do
             if [ ! -s "release-out/${req}" ]; then
               echo "ERROR: Missing or empty required release asset: ${req}" >&2
@@ -475,7 +449,7 @@ jobs:
           EOF
 
           python3 - <<PY
-          import glob, hashlib, json, os
+          import json
           manifest = {
               "name": "Kestrel Official Release Source",
               "identifier": "com.kestrel.official.source",
@@ -507,28 +481,6 @@ jobs:
           }
           with open("release-out/source.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2, ensure_ascii=False)
-
-          assets = []
-          for p in sorted(glob.glob("release-out/*")):
-              name = os.path.basename(p)
-              if name in ("checksums.txt", "checksums.txt.sig", "release-manifest.json"):
-                  continue
-              with open(p, "rb") as fp:
-                  data = fp.read()
-              assets.append({
-                  "file": name,
-                  "size": len(data),
-                  "sha256": hashlib.sha256(data).hexdigest(),
-              })
-          rel_manifest = {
-              "version": "${TAG}",
-              "commit": "${GITHUB_SHA}",
-              "built_at": "${NOW_ISO}",
-              "gomobile_version": "${GOMOBILE_VERSION}",
-              "assets": assets,
-          }
-          with open("release-out/release-manifest.json", "w", encoding="utf-8") as f:
-              json.dump(rel_manifest, f, indent=2, ensure_ascii=False)
           PY
 
           (cd release-out && sha256sum * > /tmp/checksums.txt && mv /tmp/checksums.txt checksums.txt && cat checksums.txt)
