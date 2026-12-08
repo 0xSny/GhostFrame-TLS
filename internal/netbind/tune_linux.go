@@ -26,9 +26,9 @@ func TuneTCPConn(c net.Conn) {
 	}
 	_ = raw.Control(func(fd uintptr) {
 		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
-		// Cap unsent kernel TCP buffer at 64KB so slow carrier sockets apply
-		// immediate backpressure to user-space BondGroup health scheduling.
-		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 65536)
+		// Cap unsent kernel TCP buffer at 256KB so single-batch coalesced writes don't
+		// immediately trigger EPOLLOUT backpressure while still capping high-BDP queue bloat.
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 262144)
 		// Fail stalled unacknowledged TCP writes in 15s instead of ~15m RTO default.
 		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, 15000)
 		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, 15)

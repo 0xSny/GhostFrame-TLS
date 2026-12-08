@@ -60,6 +60,10 @@ pub struct NodeSummary {
     pub hop_range: String,
     #[serde(deserialize_with = "null_as_default")]
     pub group: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub monthly_quota_gb: f64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub month_used_bytes: u64,
 }
 
 fn default_front_idx() -> i32 {
@@ -458,6 +462,8 @@ pub struct TunStatus {
     pub effective_stack: String,
     #[serde(deserialize_with = "null_as_default")]
     pub last_error: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub block_stun_bypass: bool,
     pub stats: Option<TunStats>,
 }
 
@@ -596,6 +602,8 @@ pub struct StatusSnapshot {
     pub tun_bypass_domains: Vec<String>,
     #[serde(deserialize_with = "null_as_default")]
     pub tun_exclude_cidrs: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub block_stun_bypass: bool,
     pub tun: Option<TunStatus>,
     pub app_install: Option<AppInstallStatus>,
     pub update_state: Option<UpdateState>,
@@ -947,6 +955,13 @@ impl CoreClient {
         });
     }
 
+    pub fn set_block_stun_bypass(&self, enabled: bool) {
+        self.post_json(
+            "/api/mode/block-stun",
+            serde_json::json!({ "enabled": enabled }),
+        );
+    }
+
     fn run_cmd_loop(
         addr: String,
         token: String,
@@ -1216,7 +1231,7 @@ mod tests {
             "transport_pref": "rtc",
             "active_node": -1,
             "nodes": [
-                {"index": 0, "name": "4837", "host": "154.29.146.149", "port": 443, "sni": "mirrors.mit.edu", "transport": "tcp"},
+                {"index": 0, "name": "4837", "host": "154.29.146.149", "port": 443, "sni": "mirrors.mit.edu", "transport": "tcp", "monthly_quota_gb": 800, "month_used_bytes": 107374182400},
                 {"index": 1, "name": "GIA", "host": "38.105.30.170", "port": 443, "sni": "ftp.tsukuba.wide.ad.jp", "transport": "tcp"}
             ],
             "draining_nodes": null,
@@ -1271,7 +1286,11 @@ mod tests {
         assert_eq!(snap.rule_stats.custom_rules, 3);
         assert_eq!(snap.nodes.len(), 2);
         assert_eq!(snap.nodes[0].name, "4837");
+        assert_eq!(snap.nodes[0].monthly_quota_gb, 800.0);
+        assert_eq!(snap.nodes[0].month_used_bytes, 107374182400);
         assert_eq!(snap.nodes[1].name, "GIA");
+        assert_eq!(snap.nodes[1].monthly_quota_gb, 0.0);
+        assert_eq!(snap.nodes[1].month_used_bytes, 0);
         assert_eq!(snap.top_uploads.len(), 1);
         assert_eq!(snap.top_uploads[0].hits, 12);
         assert_eq!(snap.top_uploads[0].up_bytes, 4096);
@@ -1290,5 +1309,34 @@ mod tests {
         assert_eq!(snap.tun.as_ref().unwrap().effective_stack, "mixed");
         assert!(snap.draining_nodes.is_empty());
         assert!(snap.custom_rules.is_empty());
+        assert!(!snap.block_stun_bypass);
+        assert!(!snap.tun.as_ref().unwrap().block_stun_bypass);
+    }
+
+    #[test]
+    fn block_stun_bypass_handles_true_false_and_null() {
+        let raw_true = r#"{
+            "block_stun_bypass": true,
+            "tun": { "block_stun_bypass": true }
+        }"#;
+        let s1: StatusSnapshot = serde_json::from_str(raw_true).expect("parse true");
+        assert!(s1.block_stun_bypass);
+        assert!(s1.tun.as_ref().unwrap().block_stun_bypass);
+
+        let raw_false = r#"{
+            "block_stun_bypass": false,
+            "tun": { "block_stun_bypass": false }
+        }"#;
+        let s2: StatusSnapshot = serde_json::from_str(raw_false).expect("parse false");
+        assert!(!s2.block_stun_bypass);
+        assert!(!s2.tun.as_ref().unwrap().block_stun_bypass);
+
+        let raw_null = r#"{
+            "block_stun_bypass": null,
+            "tun": { "block_stun_bypass": null }
+        }"#;
+        let s3: StatusSnapshot = serde_json::from_str(raw_null).expect("parse null");
+        assert!(!s3.block_stun_bypass);
+        assert!(!s3.tun.as_ref().unwrap().block_stun_bypass);
     }
 }

@@ -5,6 +5,7 @@ package winui
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -301,4 +302,198 @@ func TestUIServerNodeGroupsAndResidentialEndpoints(t *testing.T) {
 
 	post("/api/residential/delete", map[string]any{"id": resID})
 	post("/api/nodes/groups/delete", map[string]any{"name": "美国"})
+}
+
+type fakeTunCtrl struct {
+	eng          *client.Engine
+	tunActive    bool
+	liveStun     bool
+	syncStrictFn func() error
+}
+
+func (f *fakeTunCtrl) Status() map[string]any {
+	bs := f.eng.BlockStunBypass()
+	if f.tunActive {
+		bs = f.liveStun
+	}
+	return map[string]any{
+		"supported":         true,
+		"service_state":     "running",
+		"tun_enabled":       false,
+		"tun_active":        f.tunActive,
+		"block_stun_bypass": bs,
+	}
+}
+func (f *fakeTunCtrl) InstallService() error   { return nil }
+func (f *fakeTunCtrl) UninstallService() error { return nil }
+func (f *fakeTunCtrl) SetEnabled(bool) error   { return nil }
+func (f *fakeTunCtrl) UpdateOptions(mtu int, strictRoute bool, stackMode string, bypassDomains, excludeCIDRs []string) error {
+	enabled, _, _, _ := f.eng.TunConfig()
+	if err := f.eng.SetTunConfig(enabled, mtu, strictRoute, bypassDomains); err != nil {
+		return err
+	}
+	return f.eng.SetTunAdvanced(stackMode, excludeCIDRs)
+}
+func (f *fakeTunCtrl) SyncEngineState() {}
+func (f *fakeTunCtrl) SyncEngineStateStrict() error {
+	if f.syncStrictFn != nil {
+		return f.syncStrictFn()
+	}
+	return nil
+}
+func (f *fakeTunCtrl) Close() {}
+
+func TestBlockStunSyncConsistencyAndInactiveToggle(t *testing.T) {
+	client.SetNoSysProxy(true)
+	cfgPath := filepath.Join(t.TempDir(), "client.json")
+	eng, err := client.NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	ctrl := &fakeTunCtrl{
+		eng:       eng,
+		tunActive: false,
+		syncStrictFn: func() error {
+			return errors.New("tun inactive pipe err")
+		},
+	}
+	srv, err := startUIServer(eng, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.tunCtrl = ctrl
+	defer srv.Close()
+	base := "http://" + srv.addr
+
+	doReq := func(method, path, body string) (int, map[string]any) {
+		var rdr *strings.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		} else {
+			rdr = strings.NewReader("")
+		}
+		req, _ := http.NewRequest(method, base+path, rdr)
+		req.Header.Set("X-Kestrel-Token", srv.Token())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// Inactive TUN: toggling off must succeed (200), persist, and show updated toast.
+	code, resp := doReq(http.MethodPost, "/api/mode/block-stun", `{"enabled":false}`)
+	if code != http.StatusOK || resp["block_stun_bypass"] != false {
+		t.Fatalf("expected 200 with block_stun_bypass=false, got code=%d resp=%v", code, resp)
+	}
+
+	_, ov := doReq(http.MethodGet, "/api/status?tab=overview", "")
+	_, ts := doReq(http.MethodGet, "/api/tun/status", "")
+	tunObj, _ := ov["tun"].(map[string]any)
+	toastObj, _ := ov["toast"].(map[string]any)
+	if ov["block_stun_bypass"] != false || tunObj["block_stun_bypass"] != false || ts["block_stun_bypass"] != false {
+		t.Fatalf("inconsistent block_stun_bypass: ov=%v tun=%v ts=%v", ov["block_stun_bypass"], tunObj["block_stun_bypass"], ts["block_stun_bypass"])
+	}
+	if toastObj["text"] != "已关闭 STUN 防泄露 (允许 STUN/TURN 绕过直连)" {
+		t.Fatalf("unexpected disable toast text: %v", toastObj["text"])
+	}
+
+	// Calling /api/tun/settings must NOT reset block_stun_bypass.
+	code, _ = doReq(http.MethodPost, "/api/tun/settings", `{"mtu":1450,"strict_route":true,"stack":"mixed","bypass_domains":[],"exclude_cidrs":[]}`)
+	if code != http.StatusOK {
+		t.Fatalf("/api/tun/settings failed with %d", code)
+	}
+	if eng.BlockStunBypass() {
+		t.Fatal("expected /api/tun/settings to preserve block_stun_bypass=false")
+	}
+
+	// Active TUN with sync failure must return 502.
+	ctrl.tunActive = true
+	ctrl.liveStun = false
+	code, _ = doReq(http.MethodPost, "/api/mode/block-stun", `{"enabled":true}`)
+	if code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when active TUN sync fails, got %d", code)
+	}
+
+	// Active TUN with liveStun=true must align top-level status and tun.block_stun_bypass.
+	ctrl.liveStun = true
+	_, ov2 := doReq(http.MethodGet, "/api/status?tab=overview", "")
+	tunObj2, _ := ov2["tun"].(map[string]any)
+	if ov2["block_stun_bypass"] != true || tunObj2["block_stun_bypass"] != true {
+		t.Fatalf("expected live active TUN block_stun_bypass=true across status, got ov=%v tun=%v", ov2["block_stun_bypass"], tunObj2["block_stun_bypass"])
+	}
+}
+
+func TestSetNodeQuotaEndpoint(t *testing.T) {
+	client.SetNoSysProxy(true)
+	cfgPath := filepath.Join(t.TempDir(), "client.json")
+	eng, err := client.NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	uri := (&gft.Link{
+		V:      3,
+		Host:   "example.com",
+		Port:   443,
+		SNI:    "example.com",
+		PSK:    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		Verify: "ca",
+		Remark: "N1",
+	}).Encode()
+	if _, err := eng.ImportLink(uri, false); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := startUIServer(eng, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	base := "http://" + srv.addr
+
+	postQuota := func(body string) int {
+		req, _ := http.NewRequest(http.MethodPost, base+"/api/nodes/quota", strings.NewReader(body))
+		req.Header.Set("X-Kestrel-Token", srv.Token())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := postQuota(`{"index":0,"monthly_quota_gb":800}`); code != http.StatusOK {
+		t.Fatalf("expected 200 setting quota, got %d", code)
+	}
+	statusReq, _ := http.NewRequest(http.MethodGet, base+"/api/status?tab=nodes", nil)
+	statusReq.Header.Set("X-Kestrel-Token", srv.Token())
+	resp, err := http.DefaultClient.Do(statusReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/status, got %d", resp.StatusCode)
+	}
+	var st struct {
+		Nodes []client.NodeSummary `json:"nodes"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	_ = resp.Body.Close()
+	if len(st.Nodes) != 1 || st.Nodes[0].MonthlyQuotaGB != 800 {
+		t.Fatalf("expected MonthlyQuotaGB=800 in status, got %+v", st.Nodes)
+	}
+
+	if code := postQuota(`{"index":0,"monthly_quota_gb":0}`); code != http.StatusOK {
+		t.Fatalf("expected 200 clearing quota, got %d", code)
+	}
+	if code := postQuota(`{"index":0,"monthly_quota_gb":-5}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative quota, got %d", code)
+	}
 }

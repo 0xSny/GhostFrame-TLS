@@ -534,3 +534,57 @@ func (f *failAfterFirstWriteConn) Write(p []byte) (int, error) {
 	}
 	return f.Conn.Write(p)
 }
+
+func TestSessionPoolStatsMonotonicAcrossSessionCloseAndReap(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	link := &Link{V: 2, Host: "example.com", Port: 443, SNI: "example.com", PSK: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", Verify: "ca"}
+
+	a1, b1 := net.Pipe()
+	defer a1.Close()
+	defer b1.Close()
+	s1 := NewSession(a1, true, ps, nil)
+	s1.UpBytes.Store(1200)
+	s1.DownBytes.Store(3400)
+
+	a2, b2 := net.Pipe()
+	defer a2.Close()
+	defer b2.Close()
+	s2 := NewSession(a2, true, ps, nil)
+	s2.UpBytes.Store(500)
+	s2.DownBytes.Store(800)
+
+	pool := NewSessionPool(link, ps, 2, nil)
+	pool.entries = []*poolEntry{
+		{id: 1, sess: s1, createdAt: time.Now(), maxAge: time.Hour},
+		{id: 2, sess: s2, createdAt: time.Now(), maxAge: time.Hour},
+	}
+
+	st0 := pool.Stats()
+	if st0.TotalUp != 1700 || st0.TotalDown != 4200 || st0.ActiveConns != 2 {
+		t.Fatalf("unexpected initial stats: %+v", st0)
+	}
+
+	// Close s1 before reapAndCheck runs: TotalUp/TotalDown must not dip, while ActiveConns drops to 1.
+	s1.Close()
+	st1 := pool.Stats()
+	if st1.TotalUp != 1700 || st1.TotalDown != 4200 {
+		t.Fatalf("Stats dipped after session close before reap: got up=%d down=%d, want 1700/4200", st1.TotalUp, st1.TotalDown)
+	}
+	if st1.ActiveConns != 1 {
+		t.Fatalf("expected ActiveConns=1 after s1 close, got %d", st1.ActiveConns)
+	}
+
+	// reapAndCheck retires s1 into p.retiredUp/p.retiredDown; totals must remain identical.
+	pool.reapAndCheck()
+	st2 := pool.Stats()
+	if st2.TotalUp != 1700 || st2.TotalDown != 4200 {
+		t.Fatalf("Stats changed after reapAndCheck: got up=%d down=%d, want 1700/4200", st2.TotalUp, st2.TotalDown)
+	}
+
+	// Close pool: remaining s2 counters must also be preserved.
+	pool.Close()
+	st3 := pool.Stats()
+	if st3.TotalUp != 1700 || st3.TotalDown != 4200 {
+		t.Fatalf("Stats dropped after pool.Close(): got up=%d down=%d, want 1700/4200", st3.TotalUp, st3.TotalDown)
+	}
+}

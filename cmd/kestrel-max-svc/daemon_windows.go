@@ -48,8 +48,14 @@ type serviceDaemon struct {
 	httpSrv *http.Server
 }
 
+var flushDNSCacheFn = wintun.FlushDNSCache
+
 func newServiceDaemon() *serviceDaemon {
-	d := &serviceDaemon{}
+	d := &serviceDaemon{
+		cfg: tunsvc.StartRequest{
+			BlockStunBypass: true,
+		},
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", d.wrapAuth(d.handleHealth))
 	mux.HandleFunc("/status", d.wrapAuth(d.handleStatus))
@@ -265,29 +271,32 @@ func (d *serviceDaemon) handleBypass(w http.ResponseWriter, r *http.Request) {
 	d.opMu.Lock()
 	d.mu.Lock()
 	rt := d.rt
+	prevBlockStun := d.cfg.BlockStunBypass
+	d.cfg.BypassIPs = append([]string(nil), req.BypassIPs...)
+	d.cfg.BypassDomains = append([]string(nil), req.BypassDomains...)
+	d.cfg.BlockStunBypass = req.BlockStunBypass
 	if rt == nil {
 		d.mu.Unlock()
 		d.opMu.Unlock()
 		writeSvcErr(w, http.StatusConflict, "tun not active")
 		return
 	}
-	prevBlockStun := d.cfg.BlockStunBypass
-	d.cfg.BypassIPs = append([]string(nil), req.BypassIPs...)
-	d.cfg.BypassDomains = append([]string(nil), req.BypassDomains...)
-	d.cfg.BlockStunBypass = req.BlockStunBypass
 	d.mu.Unlock()
 	if rt.addByp != nil && len(req.BypassIPs) > 0 {
 		rt.addByp(req.BypassIPs)
 	}
+	var evicted []string
 	if rt.bridge != nil {
+		prevBlockStun = rt.bridge.BlockStunBypass()
 		rt.bridge.SetBypassDomains(req.BypassDomains)
-		rt.bridge.SetBlockStunBypass(req.BlockStunBypass)
+		evicted = rt.bridge.SetBlockStunBypass(req.BlockStunBypass)
 	}
+	removedRoutes := 0
 	if req.BlockStunBypass && rt.cleanStunRoutes != nil {
-		rt.cleanStunRoutes()
+		removedRoutes = rt.cleanStunRoutes()
 	}
-	if prevBlockStun != req.BlockStunBypass {
-		wintun.FlushDNSCache()
+	if prevBlockStun != req.BlockStunBypass || len(evicted) > 0 || removedRoutes > 0 {
+		flushDNSCacheFn()
 	}
 	d.opMu.Unlock()
 	writeSvcJSON(w, http.StatusOK, d.snapshotStatus())

@@ -1069,3 +1069,231 @@ func TestBondUnknownNackRepliesRST(t *testing.T) {
 		t.Fatal("timed out waiting for CmdBondClose(CloseRST) reply to unknown CmdBondNack")
 	}
 }
+
+func TestBondNackAdaptiveRTTAvoidsPrematureRetransmit(t *testing.T) {
+	grp := NewBondGroup(nil)
+	defer grp.CloseAll(ErrSessionClosed)
+
+	grp.SetRTTMs(170)
+	gapInit, gapBackoff, cliCool, srvCool := grp.nackTimings()
+	if gapInit <= 170*time.Millisecond {
+		t.Fatalf("expected gapInit > 170ms RTT, got %v", gapInit)
+	}
+	if gapBackoff <= 170*time.Millisecond || cliCool <= 170*time.Millisecond || srvCool <= 170*time.Millisecond {
+		t.Fatalf("expected all NACK timings > 170ms RTT, got gapBackoff=%v cliCool=%v srvCool=%v", gapBackoff, cliCool, srvCool)
+	}
+
+	var nackCount atomic.Int32
+	c0, s0 := net.Pipe()
+	defer c0.Close()
+	defer s0.Close()
+	ps := NewParamStore(DefaultParams())
+	cli0 := NewSession(c0, true, ps, nil)
+	srv0 := NewSession(s0, false, ps, nil)
+	defer cli0.Close()
+	defer srv0.Close()
+	srv0.SetBondHandler(func(_ *Session, cmd, _ byte, _ []byte) error {
+		if cmd == CmdBondNack {
+			nackCount.Add(1)
+		}
+		return nil
+	})
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+	grp.AddSession(cli0)
+
+	bs := newBondedStream(grp, 9101, "adaptive-rtt.example:443")
+	grp.mu.Lock()
+	grp.streams[9101] = bs
+	grp.mu.Unlock()
+
+	// Out-of-order chunk seq=1 arrives while seq=0 is delayed by 80ms (< gapInit=210ms): must NOT trigger NACK.
+	if err := bs.pushChunk(1, []byte("chunk-1")); err != nil {
+		t.Fatalf("pushChunk(1) failed: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if nackCount.Load() != 0 {
+		t.Fatalf("expected 0 NACKs before adaptive gapInit=%v, got %d", gapInit, nackCount.Load())
+	}
+	if err := bs.pushChunk(0, []byte("chunk-0")); err != nil {
+		t.Fatalf("pushChunk(0) failed: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if nackCount.Load() != 0 {
+		t.Fatalf("expected 0 NACKs after seq=0 arrived within gapInit, got %d", nackCount.Load())
+	}
+}
+
+func TestBondNackDoesNotBlockSessionRunWhenDataQFull(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	srvGrp := NewBondGroup(nil)
+	defer srvGrp.CloseAll(ErrSessionClosed)
+
+	// Carrier 0: healthy pipe receiving CmdBondNack + CmdPing.
+	c0, s0 := net.Pipe()
+	cli0 := NewSession(c0, true, ps, nil)
+	srv0 := NewSession(s0, false, ps, nil)
+	defer cli0.Close()
+	defer srv0.Close()
+
+	// Carrier 1: blocked writer whose dataQ is completely saturated.
+	c1, s1 := net.Pipe()
+	bwc1 := &blockingWriteConn{Conn: s1, unblockCh: make(chan struct{})}
+	defer bwc1.Unblock()
+	defer c1.Close()
+	cli1 := NewSession(c1, true, ps, nil)
+	srv1 := NewSession(bwc1, false, ps, nil)
+	defer cli1.Close()
+	defer srv1.Close()
+
+	srvGrp.AddSession(srv0)
+	srvGrp.AddSession(srv1)
+	go func() { _ = cli0.Run() }()
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli1.Run() }()
+	go func() { _ = srv1.Run() }()
+
+	// Block srv1 writes and saturate its dataQ.
+	bwc1.blockWrites.Store(true)
+	dataQCap := cap(srv1.dataQ)
+	for i := 0; i < dataQCap+2; i++ {
+		_ = srv1.writeFrame(CmdBondData, 0, 0, make([]byte, 12+4096), int64(i+1))
+	}
+
+	// Prepare a bonded stream with unacked chunks attributed to srv0, so handleNack tries alt=srv1.
+	bs := newBondedStream(srvGrp, 9102, "nonblock-nack.example:443")
+	bs.opened = true
+	for seq := uint32(0); seq < 8; seq++ {
+		bs.sentChunks[seq] = sentBondChunk{
+			b:        make([]byte, 4096),
+			sess:     srv0,
+			sentAtNs: time.Now().UnixNano(),
+		}
+	}
+	srvGrp.mu.Lock()
+	srvGrp.streams[9102] = bs
+	srvGrp.mu.Unlock()
+
+	var nackPl [16]byte
+	binary.BigEndian.PutUint64(nackPl[:8], 9102)
+	binary.BigEndian.PutUint32(nackPl[8:12], 0)
+	binary.BigEndian.PutUint32(nackPl[12:16], 8)
+	if err := cli0.writeFrame(CmdBondNack, 0, 0, nackPl[:], 0); err != nil {
+		t.Fatalf("writeFrame CmdBondNack failed: %v", err)
+	}
+
+	// Session.Run() on srv0 must still respond to PingReq immediately even while srv1 is blocked.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := cli0.SendPingReqAndWait(ctx); err != nil {
+		t.Fatalf("srv0 Session.Run() blocked on CmdBondNack: %v", err)
+	}
+}
+
+func TestBondPenaltyGuardPreservesHalfHealthyCarriers(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	grp := NewBondGroup(nil)
+	defer grp.CloseAll(ErrSessionClosed)
+
+	sessions := make([]*Session, 4)
+	for i := 0; i < 4; i++ {
+		c, s := net.Pipe()
+		defer c.Close()
+		defer s.Close()
+		sessions[i] = NewSession(s, false, ps, nil)
+		defer sessions[i].Close()
+		grp.AddSession(sessions[i])
+	}
+
+	nowNs := time.Now().UnixNano()
+	// With 4 healthy sessions: penalizing session 0 leaves 3 healthy (>= half).
+	if !grp.canPenalizeSession(sessions[0], nowNs) {
+		t.Fatal("expected first penalty to be allowed")
+	}
+	sessions[0].NoteBondNackPenalty(5 * time.Second)
+
+	// Penalizing session 1 leaves 2 healthy (>= half of 4).
+	if !grp.canPenalizeSession(sessions[1], nowNs) {
+		t.Fatal("expected second penalty to be allowed (2/4 healthy remain)")
+	}
+	sessions[1].NoteBondNackPenalty(5 * time.Second)
+
+	// Penalizing session 2 would leave only 1 healthy (< half of 4): must be denied.
+	if grp.canPenalizeSession(sessions[2], nowNs) {
+		t.Fatal("expected third penalty to be denied to preserve at least half healthy carriers")
+	}
+}
+
+func TestSessionPoolOpenDataStreamFallsBackUnderBulkConcurrency(t *testing.T) {
+	ps := NewParamStore(DefaultParams())
+	l := &Link{V: 3, Host: "127.0.0.1", Port: 443}
+	pool := NewSessionPool(l, ps, 2, nil)
+	defer pool.Close()
+
+	c0, s0 := net.Pipe()
+	c1, s1 := net.Pipe()
+	defer c0.Close()
+	defer s0.Close()
+	defer c1.Close()
+	defer s1.Close()
+	cli0 := NewSession(c0, true, ps, nil)
+	srv0 := NewSession(s0, false, ps, nil)
+	cli1 := NewSession(c1, true, ps, nil)
+	srv1 := NewSession(s1, false, ps, nil)
+	defer cli0.Close()
+	defer srv0.Close()
+	defer cli1.Close()
+	defer srv1.Close()
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+	go func() { _ = srv1.Run() }()
+	go func() { _ = cli1.Run() }()
+
+	pool.mu.Lock()
+	pool.entries = []*poolEntry{
+		{id: 1, sess: cli0, createdAt: time.Now(), maxAge: time.Hour},
+		{id: 2, sess: cli1, createdAt: time.Now(), maxAge: time.Hour},
+	}
+	pool.mu.Unlock()
+	pool.bond.AddSession(cli0)
+	pool.bond.AddSession(cli1)
+	pool.bondReady.Store(true)
+
+	// Add 50 small/idle bonded streams (<256KB): must NOT disable BondedStream.
+	pool.bond.mu.Lock()
+	for i := uint64(1); i <= 50; i++ {
+		bs := newBondedStream(pool.bond, i, "idle.example:443")
+		bs.Down.Store(1024)
+		pool.bond.streams[i] = bs
+	}
+	pool.bond.mu.Unlock()
+
+	ds1, err := pool.OpenDataStream("low-conc.example:443", nil)
+	if err != nil {
+		t.Fatalf("OpenDataStream with 50 idle streams failed: %v", err)
+	}
+	if _, isBonded := ds1.(*BondedStream); !isBonded {
+		t.Fatalf("expected *BondedStream when only idle streams exist, got %T", ds1)
+	}
+	_ = ds1.Close()
+
+	// Add 4 active bulk bonded streams (>=256KB and recently active): new stream must fall back to *Stream.
+	nowNs := time.Now().UnixNano()
+	pool.bond.mu.Lock()
+	for i := uint64(100); i < 104; i++ {
+		bs := newBondedStream(pool.bond, i, "bulk.example:443")
+		bs.Down.Store(bondBulkStreamMinBytes)
+		bs.lastActiveNs.Store(nowNs)
+		pool.bond.streams[i] = bs
+	}
+	pool.bond.mu.Unlock()
+
+	ds2, err := pool.OpenDataStream("high-conc.example:443", nil)
+	if err != nil {
+		t.Fatalf("OpenDataStream under 4 bulk streams failed: %v", err)
+	}
+	if _, isPlain := ds2.(*Stream); !isPlain {
+		t.Fatalf("expected *Stream fallback under >=4 active bulk streams, got %T", ds2)
+	}
+	_ = ds2.Close()
+}

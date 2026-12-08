@@ -567,6 +567,29 @@ func (s *trafficStore) Overview() TrafficOverview {
 	}
 }
 
+// NodeMonthUsage returns cumulative upload+download bytes per node key for the current Beijing calendar month.
+func (s *trafficStore) NodeMonthUsage() map[string]uint64 {
+	monthKey := s.nowFn().In(beijingLoc).Format("2006-01")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := make(map[string]uint64)
+	for dayKey, b := range s.days {
+		if b == nil || !strings.HasPrefix(dayKey, monthKey) {
+			continue
+		}
+		for nk, pair := range b.Nodes {
+			out[nk] += pair.Up + pair.Down
+		}
+	}
+	if ab := s.archivedMonths[monthKey]; ab != nil {
+		for nk, pair := range ab.Nodes {
+			out[nk] += pair.Up + pair.Down
+		}
+	}
+	return out
+}
+
 func buildNodeStats(
 	totals TrafficTotals,
 	nodeAgg map[string]trafficPair,

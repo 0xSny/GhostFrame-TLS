@@ -66,8 +66,9 @@ type Link struct {
 	UpMbps    int     `json:"up_mbps,omitempty"`   // optional Smart-Brutal upload target Mbps (0 = Auto-Probe)
 	DownMbps  int     `json:"down_mbps,omitempty"` // optional Smart-Brutal download target Mbps (0 = Auto-Probe)
 	Params    *Params `json:"params,omitempty"`
-	Remark    string  `json:"remark,omitempty"`
-	Group     string  `json:"group,omitempty"`
+	Remark         string  `json:"remark,omitempty"`
+	Group          string  `json:"group,omitempty"`
+	MonthlyQuotaGB float64 `json:"monthly_quota_gb,omitempty"`
 }
 
 var hostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?$`)

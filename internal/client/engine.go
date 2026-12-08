@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -23,7 +24,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.22"
+var Version = "v4.2.23"
 
 type ConnState string
 
@@ -702,6 +703,9 @@ func (e *Engine) ImportLinkToGroup(uri string, switchTo bool, group string) (int
 		if existing != nil && existing.Host == link.Host && existing.Port == link.Port && existing.PSK == link.PSK {
 			if cleanGroup == "" && existing.Group != "" {
 				link.Group = existing.Group
+			}
+			if link.MonthlyQuotaGB == 0 && existing.MonthlyQuotaGB > 0 {
+				link.MonthlyQuotaGB = existing.MonthlyQuotaGB
 			}
 			e.config.Nodes[i] = link
 			idx = i
@@ -1590,7 +1594,7 @@ func (e *Engine) SetBlockStunBypass(enabled bool) error {
 	if e.smartCache != nil {
 		e.smartCache.Clear()
 	}
-	stateWord := "关闭 (恢复默认 STUN 直连绕过)"
+	stateWord := "关闭 (允许 STUN/TURN 绕过直连)"
 	if enabled {
 		stateWord = "开启 (强制 STUN/TURN 走代理防泄露)"
 	}
@@ -2340,6 +2344,28 @@ func (e *Engine) SetNodeGroup(idx int, group string) error {
 	e.config.Nodes[idx].Group = clean
 	if idx == e.config.ActiveNode && e.config.Link != nil {
 		e.config.Link.Group = clean
+	}
+	e.mu.Unlock()
+	return e.SaveConfig()
+}
+
+// SetNodeMonthlyQuota sets or clears (<= 0) the monthly traffic quota in GB for node idx.
+func (e *Engine) SetNodeMonthlyQuota(idx int, quotaGB float64) error {
+	if math.IsNaN(quotaGB) || math.IsInf(quotaGB, 0) || quotaGB < 0 || quotaGB > 1000000 {
+		return errors.New("月流量配额无效（需在 0 ~ 1000000 GB 之间）")
+	}
+	clean := math.Round(quotaGB*100) / 100
+	if clean < 0.01 {
+		clean = 0
+	}
+	e.mu.Lock()
+	if idx < 0 || idx >= len(e.config.Nodes) || e.config.Nodes[idx] == nil {
+		e.mu.Unlock()
+		return errors.New("node index out of range")
+	}
+	e.config.Nodes[idx].MonthlyQuotaGB = clean
+	if idx == e.config.ActiveNode && e.config.Link != nil {
+		e.config.Link.MonthlyQuotaGB = clean
 	}
 	e.mu.Unlock()
 	return e.SaveConfig()
@@ -4295,15 +4321,17 @@ func (e *Engine) SetBandwidthLimits(upMbps, downMbps int) error {
 
 // NodeSummary describes a configured server node for UI rendering.
 type NodeSummary struct {
-	Index     int    `json:"index"`
-	Name      string `json:"name"`
-	Host      string `json:"host"`
-	Port      int    `json:"port"`
-	SNI       string `json:"sni,omitempty"`
-	Verify    string `json:"verify"`
-	Transport string `json:"transport"`
-	HopRange  string `json:"hop_range,omitempty"`
-	Group     string `json:"group,omitempty"`
+	Index          int     `json:"index"`
+	Name           string  `json:"name"`
+	Host           string  `json:"host"`
+	Port           int     `json:"port"`
+	SNI            string  `json:"sni,omitempty"`
+	Verify         string  `json:"verify"`
+	Transport      string  `json:"transport"`
+	HopRange       string  `json:"hop_range,omitempty"`
+	Group          string  `json:"group,omitempty"`
+	MonthlyQuotaGB float64 `json:"monthly_quota_gb,omitempty"`
+	MonthUsedBytes uint64  `json:"month_used_bytes,omitempty"`
 }
 
 // ClearLogs clears recorded client log entries.
@@ -4371,6 +4399,10 @@ func (e *Engine) StatusForTab(tab string) map[string]any {
 }
 
 func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool) map[string]any {
+	var nodeMonthUsage map[string]uint64
+	if e.trafficStore != nil {
+		nodeMonthUsage = e.trafficStore.NodeMonthUsage()
+	}
 	e.mu.RLock()
 	state := e.state
 	lastErr := e.lastErr
@@ -4400,16 +4432,19 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		if name == "" {
 			name = fmt.Sprintf("%s:%d", n.Host, n.Port)
 		}
+		nk, _ := linkTrafficIdentity(n)
 		nodes = append(nodes, NodeSummary{
-			Index:     i,
-			Name:      name,
-			Host:      n.Host,
-			Port:      n.Port,
-			SNI:       n.SNI,
-			Verify:    n.EffectiveVerify(),
-			Transport: n.EffectiveTransport(),
-			HopRange:  n.HopRange,
-			Group:     n.Group,
+			Index:          i,
+			Name:           name,
+			Host:           n.Host,
+			Port:           n.Port,
+			SNI:            n.SNI,
+			Verify:         n.EffectiveVerify(),
+			Transport:      n.EffectiveTransport(),
+			HopRange:       n.HopRange,
+			Group:          n.Group,
+			MonthlyQuotaGB: n.MonthlyQuotaGB,
+			MonthUsedBytes: nodeMonthUsage[nk],
 		})
 	}
 	nodeGroups := append([]string(nil), e.config.NodeGroups...)
@@ -4669,6 +4704,15 @@ func linkTrafficIdentity(l *gft.Link) (key, name string) {
 	return key, name
 }
 
+func monotonicDelta(cur uint64, prev *uint64) uint64 {
+	if cur > *prev {
+		delta := cur - *prev
+		*prev = cur
+		return delta
+	}
+	return 0
+}
+
 func (e *Engine) sampleActiveTrafficLocked() (upDelta, downDelta uint64) {
 	if e.sched == nil {
 		return 0, 0
@@ -4679,18 +4723,8 @@ func (e *Engine) sampleActiveTrafficLocked() (upDelta, downDelta uint64) {
 	if st.RTTMs > 0 {
 		e.pingMs = st.RTTMs
 	}
-	if curUp >= e.prevUp {
-		upDelta = curUp - e.prevUp
-	} else {
-		upDelta = curUp
-	}
-	if curDown >= e.prevDown {
-		downDelta = curDown - e.prevDown
-	} else {
-		downDelta = curDown
-	}
-	e.prevUp = curUp
-	e.prevDown = curDown
+	upDelta = monotonicDelta(curUp, &e.prevUp)
+	downDelta = monotonicDelta(curDown, &e.prevDown)
 	if e.trafficStore != nil && (upDelta > 0 || downDelta > 0) {
 		nk, nn := linkTrafficIdentity(e.activeSchedLink)
 		e.trafficStore.Add(nk, nn, upDelta, downDelta)
@@ -4703,19 +4737,8 @@ func (e *Engine) sampleSingleDrainingLocked(ds *drainingScheduler) {
 		return
 	}
 	st := ds.sched.Stats()
-	var upDelta, downDelta uint64
-	if st.TotalUp >= ds.prevUp {
-		upDelta = st.TotalUp - ds.prevUp
-	} else {
-		upDelta = st.TotalUp
-	}
-	if st.TotalDown >= ds.prevDown {
-		downDelta = st.TotalDown - ds.prevDown
-	} else {
-		downDelta = st.TotalDown
-	}
-	ds.prevUp = st.TotalUp
-	ds.prevDown = st.TotalDown
+	upDelta := monotonicDelta(st.TotalUp, &ds.prevUp)
+	downDelta := monotonicDelta(st.TotalDown, &ds.prevDown)
 	if e.trafficStore != nil && (upDelta > 0 || downDelta > 0) {
 		e.trafficStore.Add(ds.nodeKey, ds.nodeName, upDelta, downDelta)
 	}

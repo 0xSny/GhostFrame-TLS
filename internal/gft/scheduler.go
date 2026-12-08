@@ -1843,6 +1843,12 @@ func (a *ApexScheduler) Close() {
 	for _, sl := range a.rtcSlots {
 		if sl != nil && sl.sess != nil {
 			sl.sess.Close()
+			st := sl.sess.Stats()
+			a.retiredRUp += st.UpBytes
+			a.retiredRDown += st.DownBytes
+			a.retiredFEC += st.FECRecovered
+			a.retiredHops += st.HopCount
+			a.retiredRekey += st.RekeyCount
 		}
 	}
 	a.rtcSlots = nil

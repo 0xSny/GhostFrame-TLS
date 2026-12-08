@@ -37,7 +37,7 @@ type StartRequest struct {
 	SocksAddr         string   `json:"socks_addr"`
 	MTU               int      `json:"mtu"`
 	EnableIPv6        bool     `json:"enable_ipv6"`
-	BlockStunBypass   bool     `json:"block_stun_bypass,omitempty"`
+	BlockStunBypass   bool     `json:"block_stun_bypass"`
 	StrictRoute       bool     `json:"strict_route"`
 	StackMode         string   `json:"stack_mode,omitempty"`
 	BypassIPs         []string `json:"bypass_ips,omitempty"`
@@ -56,7 +56,7 @@ type UpstreamRequest struct {
 type BypassRequest struct {
 	BypassIPs       []string `json:"bypass_ips,omitempty"`
 	BypassDomains   []string `json:"bypass_domains,omitempty"`
-	BlockStunBypass bool     `json:"block_stun_bypass,omitempty"`
+	BlockStunBypass bool     `json:"block_stun_bypass"`
 }
 
 // StatusResponse reports live service and TUN adapter telemetry.

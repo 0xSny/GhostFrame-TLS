@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -283,6 +284,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleDeleteNodeGroup)
 	case "/api/nodes/group":
 		s.requirePost(w, r, s.handleSetNodeGroup)
+	case "/api/nodes/quota":
+		s.requirePost(w, r, s.handleSetNodeQuota)
 	case "/api/residential/import":
 		s.requirePost(w, r, s.handleResidentialImport)
 	case "/api/residential/update":
@@ -445,7 +448,19 @@ func (s *uiServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		st["toast"] = t
 	}
 	if s.tunCtrl != nil {
-		st["tun"] = s.tunCtrl.Status()
+		tunSt := s.tunCtrl.Status()
+		if tunSt == nil {
+			tunSt = map[string]any{}
+		}
+		if _, ok := tunSt["block_stun_bypass"]; !ok {
+			tunSt["block_stun_bypass"] = s.eng.BlockStunBypass()
+		}
+		if active, _ := tunSt["tun_active"].(bool); active {
+			if liveBS, ok := tunSt["block_stun_bypass"].(bool); ok {
+				st["block_stun_bypass"] = liveBS
+			}
+		}
+		st["tun"] = tunSt
 	}
 	writeJSON(w, http.StatusOK, st)
 }
@@ -788,15 +803,23 @@ func (s *uiServer) handleSetBlockStun(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.tunCtrl != nil {
 		if err := s.tunCtrl.SyncEngineStateStrict(); err != nil {
-			s.setToast("下发 STUN 防泄露策略失败: "+err.Error(), true)
-			writeJSONError(w, http.StatusBadGateway, err.Error())
-			return
+			tunActive := s.eng.ExternalTunActive()
+			if !tunActive {
+				if st := s.tunCtrl.Status(); st != nil {
+					tunActive, _ = st["tun_active"].(bool)
+				}
+			}
+			if tunActive {
+				s.setToast("下发 STUN 防泄露策略失败: "+err.Error(), true)
+				writeJSONError(w, http.StatusBadGateway, err.Error())
+				return
+			}
 		}
 	}
 	if req.Enabled {
 		s.setToastSuccess("已开启 STUN 防泄露 (强制走代理)")
 	} else {
-		s.setToast("已关闭 STUN 防泄露 (恢复默认直连绕过)", false)
+		s.setToast("已关闭 STUN 防泄露 (允许 STUN/TURN 绕过直连)", false)
 	}
 	s.notifyTray()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -985,6 +1008,28 @@ func (s *uiServer) handleSetNodeGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setToastSuccess("节点分组已更新")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handleSetNodeQuota(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Index          int     `json:"index"`
+		MonthlyQuotaGB float64 `json:"monthly_quota_gb"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.SetNodeMonthlyQuota(req.Index, req.MonthlyQuotaGB); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	clean := math.Round(req.MonthlyQuotaGB*100) / 100
+	if clean < 0.01 {
+		s.setToastSuccess("已取消该节点月流量限额")
+	} else {
+		s.setToastSuccess(fmt.Sprintf("已设置月流量限额: %g GB", clean))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1696,6 +1741,9 @@ func (s *uiServer) handleTunStatus(w http.ResponseWriter, _ *http.Request) {
 	st := s.tunCtrl.Status()
 	if st == nil {
 		st = map[string]any{}
+	}
+	if _, ok := st["block_stun_bypass"]; !ok {
+		st["block_stun_bypass"] = s.eng.BlockStunBypass()
 	}
 	st["ok"] = true
 	st["supported"] = true

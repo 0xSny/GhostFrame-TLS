@@ -32,3 +32,20 @@ func TestBlockStunBypassDefaultsOnAndPersistsOptOut(t *testing.T) {
 		t.Fatal("expected explicit opt-out to persist across restart")
 	}
 }
+
+func TestBuiltinClaudeAndTelemetryProxyRules(t *testing.T) {
+	r := NewRouter()
+	for _, host := range []string{
+		"claude.com",
+		"api.claude.com",
+		"statsigapi.net",
+		"events.statsigapi.net",
+		"featuregates.org",
+		"api.featuregates.org",
+	} {
+		act, tag := r.DecideWithReason(RouteRule, host+":443")
+		if act != ActionProxy || tag != "proxy:ai" {
+			t.Fatalf("expected %s to route ActionProxy(proxy:ai), got action=%v tag=%q", host, act, tag)
+		}
+	}
+}

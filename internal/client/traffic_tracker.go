@@ -202,13 +202,17 @@ func (s *trackedDataStream) App() string {
 	return v
 }
 
+func isProxyAppAction(action string) bool {
+	return action == "PROXY" || action == "CHAIN"
+}
+
 func (s *trackedDataStream) SetApp(app string) {
 	clean := strings.TrimSpace(app)
 	if clean == "" {
 		return
 	}
 	s.app.Store(clean)
-	if s.eng != nil && s.action == "PROXY" && s.appInitCounted.CompareAndSwap(false, true) {
+	if s.eng != nil && isProxyAppAction(s.action) && s.appInitCounted.CompareAndSwap(false, true) {
 		if initUp := s.upBytes.Load(); initUp > 0 {
 			s.eng.RecordAppTraffic(clean, initUp, 0)
 		}
@@ -221,7 +225,7 @@ func (s *trackedDataStream) Read(p []byte) (int, error) {
 		s.downBytes.Add(uint64(n))
 		if s.eng != nil {
 			s.eng.RecordTargetTraffic(s.target, 0, uint64(n))
-			if s.action == "PROXY" {
+			if isProxyAppAction(s.action) {
 				s.eng.RecordAppTraffic(s.App(), 0, uint64(n))
 			}
 		}
@@ -235,7 +239,7 @@ func (s *trackedDataStream) Write(p []byte) (int, error) {
 		s.upBytes.Add(uint64(n))
 		if s.eng != nil {
 			s.eng.RecordTargetTraffic(s.target, uint64(n), 0)
-			if s.action == "PROXY" {
+			if isProxyAppAction(s.action) {
 				s.eng.RecordAppTraffic(s.App(), uint64(n), 0)
 			}
 		}

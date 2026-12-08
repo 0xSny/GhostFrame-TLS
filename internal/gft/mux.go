@@ -142,6 +142,10 @@ type Session struct {
 
 // NewSession creates a GFT v2 session; call Run() to start reading frames.
 func NewSession(c net.Conn, isClient bool, ps *ParamStore, h ConnectHandler) *Session {
+	dataQCap := 24
+	if IsLowMemMode() {
+		dataQCap = 8
+	}
 	s := &Session{
 		conn:       c,
 		isClient:   isClient,
@@ -151,7 +155,7 @@ func NewSession(c net.Conn, isClient bool, ps *ParamStore, h ConnectHandler) *Se
 		udpStreams: make(map[uint16]*UDPStream),
 		nextID:     1,
 		ctrlQ:      make(chan txFrame, 256),
-		dataQ:      make(chan txFrame, 4),
+		dataQ:      make(chan txFrame, dataQCap),
 		done:       make(chan struct{}),
 	}
 	s.lastReal.Store(time.Now().UnixNano())

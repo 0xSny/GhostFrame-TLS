@@ -73,6 +73,7 @@ pub enum Action {
     SetTunMTU(i32),
     SetTunStack(&'static str),
     ToggleTunStrict,
+    ToggleBlockStun,
     EditBypassDomains,
     EditExcludeCIDRs,
     ToggleSysProxy,
@@ -90,6 +91,7 @@ pub enum Action {
     AddGroupModal,
     DeleteGroup(String),
     AssignNodeGroup(usize),
+    SetNodeQuota(usize, f64),
     ImportResidentialClip,
     AddResidentialModal,
     ActivateResidential(String),
@@ -1226,12 +1228,11 @@ fn render_overview(
     let info_y = cur_y + 2.0 * (bh + box_gap) + 4.0;
     if info_y + 28.0 < tun_card.y + tun_card.h - 44.0 {
         let tun_err = tun.map(|t| t.last_error.as_str()).unwrap_or("");
+        let block_stun = effective_block_stun_bypass(st);
         let (msg, msg_col) = if st.tun_enabled && !tun_active && !tun_err.is_empty() {
             (format!("诊断: {}", tun_err), p.amber)
-        } else if st.tun_strict_route {
-            ("NRPT 防 DNS 泄露已启用 · 自动绕过 LAN 与 NCSI/NTP/STUN".to_string(), p.text_muted)
         } else {
-            ("NRPT 严格路由未启用 · 自动绕过 LAN 与 NCSI/NTP/STUN".to_string(), p.text_muted)
+            (overview_tun_policy_text(st.tun_strict_route, block_stun), p.text_muted)
         };
         d2d.draw_text(&msg, FRect::new(tun_card.x + 16.0, info_y, tun_card.w - 32.0, 20.0), TextKind::Small, msg_col, AlignH::Left, true);
     }
@@ -1846,7 +1847,7 @@ fn render_nodes(
     let gap = 14.0_f32;
     let grid_w = cw - sb_reserve;
     let card_w = (grid_w - gap) * 0.5;
-    let card_h = 110.0_f32;
+    let card_h = 140.0_f32;
     let rows = (filtered_nodes.len() + 1) / 2;
     let total_h = (rows as f32) * (card_h + gap) - gap;
     let view_h = (dip_h - top_y - 14.0).max(200.0);
@@ -1939,7 +1940,86 @@ fn render_nodes(
             false,
         );
 
-        let by = cr.y + 70.0;
+        let quota_row_r = FRect::new(cr.x + 14.0, cr.y + 59.0, cr.w - 28.0, 32.0);
+        let quota_btn_w = 48.0_f32;
+        let quota_btn_r = FRect::new(cr.x + cr.w - 14.0 - quota_btn_w, cr.y + 60.0, quota_btn_w, 18.0);
+        let bar_r = FRect::new(cr.x + 16.0, cr.y + 82.0, cr.w - 32.0, 6.0);
+        let row_hov = ui.is_hovered(quota_row_r);
+
+        if node.monthly_quota_gb > 0.0 {
+            let quota_bytes = node.monthly_quota_gb * 1_073_741_824.0;
+            let raw_pct = if quota_bytes > 0.0 {
+                (node.month_used_bytes as f64) * 100.0 / quota_bytes
+            } else {
+                0.0
+            };
+            let fill_ratio = (raw_pct / 100.0).clamp(0.0, 1.0) as f32;
+            let (bar_col, txt_col) = if raw_pct >= 90.0 {
+                (p.red, p.red)
+            } else if raw_pct >= 70.0 {
+                (p.amber, p.amber)
+            } else {
+                (p.brand, p.text_sub)
+            };
+            let quota_lbl = format!("本月 {} / {}", fmt_bytes(node.month_used_bytes), fmt_quota_gb(node.monthly_quota_gb));
+            d2d.draw_text(
+                &quota_lbl,
+                FRect::new(cr.x + 16.0, cr.y + 60.0, (quota_btn_r.x - cr.x - 66.0).max(80.0), 18.0),
+                TextKind::Small,
+                txt_col,
+                AlignH::Left,
+                true,
+            );
+            let pct_txt = if raw_pct > 0.0 && raw_pct < 10.0 {
+                format!("{:.1}%", raw_pct)
+            } else {
+                format!("{:.0}%", raw_pct)
+            };
+            d2d.draw_text(
+                &pct_txt,
+                FRect::new(quota_btn_r.x - 48.0, cr.y + 60.0, 44.0, 18.0),
+                TextKind::Mono,
+                txt_col,
+                AlignH::Right,
+                true,
+            );
+            d2d.fill_rounded(bar_r, 3.0, p.border);
+            if node.month_used_bytes > 0 {
+                let fw = (bar_r.w * fill_ratio).clamp(3.0, bar_r.w);
+                d2d.fill_rounded(FRect::new(bar_r.x, bar_r.y, fw, bar_r.h), 3.0, bar_col);
+            }
+        } else {
+            let quota_lbl = format!("本月已用 {} · 未设限额", fmt_bytes(node.month_used_bytes));
+            d2d.draw_text(
+                &quota_lbl,
+                FRect::new(cr.x + 16.0, cr.y + 60.0, (quota_btn_r.x - cr.x - 22.0).max(80.0), 18.0),
+                TextKind::Small,
+                p.text_muted,
+                AlignH::Left,
+                true,
+            );
+            d2d.fill_rounded(bar_r, 3.0, p.surface_sub);
+            d2d.stroke_rounded(bar_r, 3.0, 1.0, p.border);
+        }
+
+        let (qbg, qfg, qbrd) = if row_hov {
+            (p.brand_tint, p.brand, p.brand_border)
+        } else {
+            (p.surface_sub, p.text_sub, p.border)
+        };
+        d2d.fill_rounded(quota_btn_r, 5.0, qbg);
+        d2d.stroke_rounded(quota_btn_r, 5.0, 1.0, qbrd);
+        d2d.draw_text(
+            if node.monthly_quota_gb > 0.0 { "改配额" } else { "设配额" },
+            quota_btn_r,
+            TextKind::Small,
+            qfg,
+            AlignH::Center,
+            true,
+        );
+        ui.add_hit(quota_row_r, Action::SetNodeQuota(node.index, node.monthly_quota_gb));
+
+        let by = cr.y + 100.0;
         let b_sel = FRect::new(cr.x + 14.0, by, 66.0, 26.0);
         let sel_hov = ui.is_hovered(b_sel);
         let sel_prs = sel_hov && ui.is_pressed(b_sel);
@@ -2335,13 +2415,16 @@ fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, s
     let th_r = FRect::new(box_r.x + 12.0, th_y, box_r.w - 28.0, 24.0);
     d2d.fill_rounded(th_r, 6.0, p.surface_sub);
     let cw = box_r.w;
+    let mid_w = cw - 562.0;
     if ui.traffic_view == TrafficViewMode::Nodes {
         d2d.draw_text("节点名称", FRect::new(box_r.x + 20.0, th_y, 180.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
-        d2d.draw_text("节点地址", FRect::new(box_r.x + 204.0, th_y, (cw - 510.0).max(60.0), 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        if mid_w >= 60.0 {
+            d2d.draw_text("节点地址", FRect::new(box_r.x + 204.0, th_y, mid_w, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        }
     } else if ui.traffic_view == TrafficViewMode::Apps {
         d2d.draw_text("软件进程", FRect::new(box_r.x + 20.0, th_y, 180.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
-        if cw >= 620.0 {
-            d2d.draw_text("占比分布", FRect::new(box_r.x + 204.0, th_y, (cw - 510.0).max(60.0), 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        if mid_w >= 60.0 {
+            d2d.draw_text("占比分布", FRect::new(box_r.x + 204.0, th_y, mid_w, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
         }
     } else {
         let col_title = match ui.traffic_view {
@@ -2350,12 +2433,15 @@ fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, s
             TrafficViewMode::Monthly => "月份",
             TrafficViewMode::Nodes | TrafficViewMode::Apps => "名称",
         };
-        d2d.draw_text(col_title, FRect::new(box_r.x + 20.0, th_y, 200.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        d2d.draw_text(col_title, FRect::new(box_r.x + 20.0, th_y, 180.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        if mid_w >= 60.0 {
+            d2d.draw_text("分布", FRect::new(box_r.x + 204.0, th_y, mid_w, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        }
     }
-    d2d.draw_text("上行", FRect::new(box_r.x + cw - 294.0, th_y, 70.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
-    d2d.draw_text("下行", FRect::new(box_r.x + cw - 218.0, th_y, 70.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
-    d2d.draw_text("合计", FRect::new(box_r.x + cw - 142.0, th_y, 70.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
-    d2d.draw_text("占比", FRect::new(box_r.x + cw - 68.0, th_y, 46.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+    d2d.draw_text("上行", FRect::new(box_r.x + cw - 344.0, th_y, 82.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+    d2d.draw_text("下行", FRect::new(box_r.x + cw - 254.0, th_y, 82.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+    d2d.draw_text("合计", FRect::new(box_r.x + cw - 164.0, th_y, 84.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+    d2d.draw_text("占比", FRect::new(box_r.x + cw - 72.0, th_y, 50.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
 
     let row_h = 28.0_f32;
     let tbl_body_y = th_y + 26.0;
@@ -2389,13 +2475,13 @@ fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, s
                 }
                 let addr_disp = if n.key == "_other" { "历史 <1MB 已归并".to_string() } else { n.key.clone() };
                 d2d.draw_text(&n.name, FRect::new(box_r.x + 20.0, y, 178.0, row_h), TextKind::BodyBold, p.text, AlignH::Left, true);
-                if cw >= 620.0 {
-                    d2d.draw_text(&addr_disp, FRect::new(box_r.x + 204.0, y, (cw - 510.0).max(50.0), row_h), TextKind::Mono, p.text_muted, AlignH::Left, true);
+                if mid_w >= 60.0 {
+                    d2d.draw_text(&addr_disp, FRect::new(box_r.x + 204.0, y, mid_w, row_h), TextKind::Mono, p.text_muted, AlignH::Left, true);
                 }
-                d2d.draw_text(&fmt_bytes(n.up), FRect::new(box_r.x + cw - 294.0, y, 70.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
-                d2d.draw_text(&fmt_bytes(n.down), FRect::new(box_r.x + cw - 218.0, y, 70.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
-                d2d.draw_text(&fmt_bytes(n.total), FRect::new(box_r.x + cw - 142.0, y, 70.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
-                d2d.draw_text(&format!("{:.1}%", n.pct), FRect::new(box_r.x + cw - 68.0, y, 46.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(n.up), FRect::new(box_r.x + cw - 344.0, y, 82.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(n.down), FRect::new(box_r.x + cw - 254.0, y, 82.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(n.total), FRect::new(box_r.x + cw - 164.0, y, 84.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
+                d2d.draw_text(&format!("{:.1}%", n.pct), FRect::new(box_r.x + cw - 72.0, y, 50.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
             }
             d2d.pop_clip();
         }
@@ -2406,7 +2492,6 @@ fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, s
             TrafficNodeScope::Month => &s.apps_month,
             TrafficNodeScope::All => &s.apps_all,
         };
-        let peak_app = apps.iter().map(|a| a.total).max().unwrap_or(0).max(1);
         let total_h = (apps.len() as f32) * row_h;
         ui.max_scroll = (total_h - body_h).max(0.0);
         ui.scroll_y = ui.scroll_y.clamp(0.0, ui.max_scroll);
@@ -2424,19 +2509,14 @@ fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, s
                     d2d.fill_rounded(FRect::new(box_r.x + 12.0, y, box_r.w - 30.0, row_h), 5.0, p.surface_sub);
                 }
                 d2d.draw_text(&a.name, FRect::new(box_r.x + 20.0, y, 178.0, row_h), TextKind::BodyBold, p.text, AlignH::Left, true);
-                if cw >= 620.0 && a.total > 0 {
-                    let bar_max = (cw - 510.0).clamp(40.0, 140.0);
-                    let bw = ((a.total as f64 / peak_app as f64) * bar_max as f64) as f32;
-                    d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, bw.max(4.0), 6.0), 3.0, p.brand_tint);
-                    let down_w = ((a.down as f64 / a.total as f64) * bw as f64) as f32;
-                    if down_w > 1.0 {
-                        d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, down_w.max(3.0), 6.0), 3.0, p.brand);
-                    }
+                if mid_w >= 60.0 {
+                    let track_w = mid_w.clamp(60.0, 240.0);
+                    draw_traffic_split_bar(d2d, box_r.x + 204.0, y + 10.5, track_w, a.pct / 100.0, a.up, a.down, &p);
                 }
-                d2d.draw_text(&fmt_bytes(a.up), FRect::new(box_r.x + cw - 294.0, y, 70.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
-                d2d.draw_text(&fmt_bytes(a.down), FRect::new(box_r.x + cw - 218.0, y, 70.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
-                d2d.draw_text(&fmt_bytes(a.total), FRect::new(box_r.x + cw - 142.0, y, 70.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
-                d2d.draw_text(&format!("{:.1}%", a.pct), FRect::new(box_r.x + cw - 68.0, y, 46.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(a.up), FRect::new(box_r.x + cw - 344.0, y, 82.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(a.down), FRect::new(box_r.x + cw - 254.0, y, 82.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(a.total), FRect::new(box_r.x + cw - 164.0, y, 84.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
+                d2d.draw_text(&format!("{:.1}%", a.pct), FRect::new(box_r.x + cw - 72.0, y, 50.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
             }
             d2d.pop_clip();
         }
@@ -2462,20 +2542,16 @@ fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, s
                 d2d.fill_rounded(FRect::new(box_r.x + 12.0, y, box_r.w - 30.0, row_h), 5.0, p.surface_sub);
             }
             d2d.draw_text(&r.label, FRect::new(box_r.x + 20.0, y, 180.0, row_h), TextKind::Mono, p.text, AlignH::Left, true);
-            if cw >= 620.0 && r.total > 0 {
-                let bar_max = (cw - 510.0).clamp(40.0, 140.0);
-                let bw = ((r.total as f64 / peak_row as f64) * bar_max as f64) as f32;
-                d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, bw.max(4.0), 6.0), 3.0, p.brand_tint);
-                let down_w = ((r.down as f64 / r.total as f64) * bw as f64) as f32;
-                if down_w > 1.0 {
-                    d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, down_w.max(3.0), 6.0), 3.0, p.brand);
-                }
+            if mid_w >= 60.0 {
+                let track_w = mid_w.clamp(60.0, 240.0);
+                let ratio = if r.total > 0 { r.total as f64 / peak_row as f64 } else { 0.0 };
+                draw_traffic_split_bar(d2d, box_r.x + 204.0, y + 10.5, track_w, ratio, r.up, r.down, &p);
             }
             let pct = if peak_row > 0 && r.total > 0 { (r.total as f64 / peak_row as f64) * 100.0 } else { 0.0 };
-            d2d.draw_text(&fmt_bytes(r.up), FRect::new(box_r.x + cw - 294.0, y, 70.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
-            d2d.draw_text(&fmt_bytes(r.down), FRect::new(box_r.x + cw - 218.0, y, 70.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
-            d2d.draw_text(&fmt_bytes(r.total), FRect::new(box_r.x + cw - 142.0, y, 70.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
-            d2d.draw_text(&format!("{:.0}%", pct), FRect::new(box_r.x + cw - 68.0, y, 46.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
+            d2d.draw_text(&fmt_bytes(r.up), FRect::new(box_r.x + cw - 344.0, y, 82.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
+            d2d.draw_text(&fmt_bytes(r.down), FRect::new(box_r.x + cw - 254.0, y, 82.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
+            d2d.draw_text(&fmt_bytes(r.total), FRect::new(box_r.x + cw - 164.0, y, 84.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
+            d2d.draw_text(&format!("{:.0}%", pct), FRect::new(box_r.x + cw - 72.0, y, 50.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
         }
         d2d.pop_clip();
     }
@@ -2496,6 +2572,46 @@ fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, s
     tbl_body_y
 }
 
+fn draw_traffic_split_bar(
+    d2d: &D2DRenderer,
+    x: f32,
+    y: f32,
+    track_w: f32,
+    ratio: f64,
+    up: u64,
+    down: u64,
+    p: &Palette,
+) {
+    let h = 7.0_f32;
+    let rad = 3.5_f32;
+    d2d.fill_rounded(FRect::new(x, y, track_w, h), rad, p.border);
+    let tot = up.saturating_add(down);
+    if tot == 0 || ratio <= 0.0 {
+        return;
+    }
+    let fill_w = ((ratio.clamp(0.0, 1.0) as f32) * track_w).clamp(3.0, track_w);
+    if up == 0 {
+        d2d.fill_rounded(FRect::new(x, y, fill_w, h), rad, p.brand);
+        return;
+    }
+    if down == 0 {
+        d2d.fill_rounded(FRect::new(x, y, fill_w, h), rad, p.green);
+        return;
+    }
+    let up_w = (fill_w * (up as f64 / tot as f64) as f32).clamp(0.0, fill_w);
+    let down_w = (fill_w - up_w).max(0.0);
+    if fill_w < 6.0 || up_w < 2.5 || down_w < 2.5 {
+        let dom_col = if up >= down { p.green } else { p.brand };
+        d2d.fill_rounded(FRect::new(x, y, fill_w, h), rad, dom_col);
+        return;
+    }
+    let gap = 1.5_f32;
+    let left_w = (up_w - gap * 0.5).max(2.0);
+    let right_w = (down_w - gap * 0.5).max(2.0);
+    d2d.fill_rounded(FRect::new(x, y, left_w, h), rad, p.green);
+    d2d.fill_rounded(FRect::new(x + left_w + gap, y, right_w, h), rad, p.brand);
+}
+
 fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_h: f32, st: &StatusSnapshot) {
     let p = ui.palette;
     d2d.draw_text("系统设置", FRect::new(cx, 16.0, 200.0, 26.0), TextKind::H1, p.text, AlignH::Left, false);
@@ -2512,7 +2628,7 @@ fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, di
     let body_w = cw - sb_reserve;
     let top_y = 74.0_f32;
     let view_h = (dip_h - top_y - 14.0).max(280.0);
-    let content_h = 506.0_f32;
+    let content_h = 546.0_f32;
     ui.max_scroll = (content_h - view_h).max(0.0);
     ui.scroll_y = ui.scroll_y.clamp(0.0, ui.max_scroll);
     ui.scrollbar_view_h = view_h;
@@ -2524,7 +2640,7 @@ fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, di
     let y0 = top_y - ui.scroll_y;
 
     // Card 1: TUN Service & Config
-    let c1 = FRect::new(cx, y0, body_w, 276.0);
+    let c1 = FRect::new(cx, y0, body_w, 316.0);
     d2d.draw_card(c1, &p, false);
     d2d.draw_text("TUN 虚拟网卡与特权守护服务 (KestrelMaxService)", FRect::new(c1.x + 18.0, c1.y + 14.0, 380.0, 22.0), TextKind::CardTitle, p.text, AlignH::Left, false);
 
@@ -2590,28 +2706,47 @@ fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, di
     d2d.draw_toggle_switch(sr_sw.x, sr_sw.y, st.tun_strict_route, ui.is_hovered(sr_sw), &p);
     ui.add_hit(sr_sw, Action::ToggleTunStrict);
 
-    d2d.draw_line(c1.x + 18.0, c1.y + 172.0, c1.x + c1.w - 18.0, c1.y + 172.0, 1.0, p.border_soft);
+    let block_stun = effective_block_stun_bypass(st);
+    d2d.draw_text("STUN / WebRTC 防泄露:", FRect::new(c1.x + 18.0, c1.y + 174.0, 162.0, 28.0), TextKind::Body, p.text_sub, AlignH::Left, true);
+    let stun_sw = FRect::new(c1.x + 184.0, c1.y + 176.0, 44.0, 24.0);
+    d2d.draw_toggle_switch(stun_sw.x, stun_sw.y, block_stun, ui.is_hovered(stun_sw), &p);
+    ui.add_hit(stun_sw, Action::ToggleBlockStun);
+    let (stun_desc, stun_col) = if block_stun {
+        ("已开启（强制 STUN/TURN 走代理，防 WebRTC 泄露）", p.text_muted)
+    } else {
+        ("已关闭（STUN 允许绕过直连，可能暴露真实 IP）", p.amber)
+    };
+    d2d.draw_text(
+        stun_desc,
+        FRect::new(c1.x + 240.0, c1.y + 174.0, (c1.w - 258.0).max(160.0), 28.0),
+        TextKind::Small,
+        stun_col,
+        AlignH::Left,
+        true,
+    );
+
+    d2d.draw_line(c1.x + 18.0, c1.y + 212.0, c1.x + c1.w - 18.0, c1.y + 212.0, 1.0, p.border_soft);
 
     d2d.draw_text(
-        &format!("Fake-IP 过滤域名: {}", if st.tun_bypass_domains.is_empty() { "(已内置 NCSI/NTP/STUN/LAN 通配符)".to_string() } else { st.tun_bypass_domains.join(", ") }),
-        FRect::new(c1.x + 18.0, c1.y + 182.0, c1.w - 148.0, 28.0),
+        &settings_bypass_domains_text(&st.tun_bypass_domains, block_stun),
+        FRect::new(c1.x + 18.0, c1.y + 222.0, c1.w - 148.0, 28.0),
         TextKind::Small,
         p.text_sub,
         AlignH::Left,
         true,
     );
-    let b_byp = FRect::new(c1.x + c1.w - 120.0, c1.y + 182.0, 102.0, 28.0);
+    let b_byp = FRect::new(c1.x + c1.w - 120.0, c1.y + 222.0, 102.0, 28.0);
     ui.draw_btn(d2d, b_byp, "编辑过滤域名", false, false, Action::EditBypassDomains);
 
     d2d.draw_text(
         &format!("路由排除网段: {}", if st.tun_exclude_cidrs.is_empty() { "(默认绕过 10/8, 172.16/12, 192.168/16, 100.64/10)".to_string() } else { st.tun_exclude_cidrs.join(", ") }),
-        FRect::new(c1.x + 18.0, c1.y + 224.0, c1.w - 148.0, 28.0),
+        FRect::new(c1.x + 18.0, c1.y + 264.0, c1.w - 148.0, 28.0),
         TextKind::Small,
         p.text_sub,
         AlignH::Left,
         true,
     );
-    let b_exc = FRect::new(c1.x + c1.w - 120.0, c1.y + 224.0, 102.0, 28.0);
+    let b_exc = FRect::new(c1.x + c1.w - 120.0, c1.y + 264.0, 102.0, 28.0);
     ui.draw_btn(d2d, b_exc, "编辑排除网段", false, false, Action::EditExcludeCIDRs);
 
     // Card 2: Ports, Failover, System Integration
@@ -2848,6 +2983,9 @@ pub fn dispatch_action(
                 }),
             );
         }
+        Action::ToggleBlockStun => {
+            client.set_block_stun_bypass(!effective_block_stun_bypass(st));
+        }
         Action::EditBypassDomains => {
             let init = st.tun_bypass_domains.join(", ");
             if let Some(val) = prompt_text_dialog(hwnd_raw, "编辑 Fake-IP 过滤域名", "请输入域名或通配符后缀（逗号分隔，如 *.msftncsi.com, nas.example.com；* 只匹配一级）:", &init, false) {
@@ -3006,6 +3144,31 @@ pub fn dispatch_action(
                     st.node_groups.get(sel - 1).cloned().unwrap_or_default()
                 };
                 client.post_json("/api/nodes/group", serde_json::json!({ "index": idx, "group": next_group }));
+            }
+        }
+        Action::SetNodeQuota(idx, cur_gb) => {
+            let init = if cur_gb > 0.0 {
+                fmt_quota_number(cur_gb)
+            } else {
+                String::new()
+            };
+            if let Some(val) = prompt_text_dialog(
+                hwnd_raw,
+                "设置节点月流量配额",
+                "请输入每月流量上限（单位 GB，支持如 800、1T，输入 0 或留空取消限额）:",
+                &init,
+                false,
+            ) {
+                match parse_quota_gb_input(&val) {
+                    Ok(gb) => {
+                        client.post_json("/api/nodes/quota", serde_json::json!({ "index": idx, "monthly_quota_gb": gb }));
+                    }
+                    Err(msg) => {
+                        if let Ok(mut g) = client.shared.lock() {
+                            g.push_toast(msg, true);
+                        }
+                    }
+                }
             }
         }
         Action::ImportResidentialClip => {
@@ -3846,5 +4009,142 @@ pub fn pick_option_dialog(
         } else {
             None
         }
+    }
+}
+
+fn effective_block_stun_bypass(st: &StatusSnapshot) -> bool {
+    if let Some(tun) = st.tun.as_ref() {
+        if tun.tun_active {
+            return tun.block_stun_bypass;
+        }
+    }
+    st.block_stun_bypass
+}
+
+fn overview_tun_policy_text(strict_route: bool, block_stun: bool) -> String {
+    let nrpt = if strict_route {
+        "NRPT 防 DNS 泄露已启用"
+    } else {
+        "NRPT 严格路由未启用"
+    };
+    if block_stun {
+        format!("{} · STUN 防泄露已开启（强制走代理） · 绕过 LAN/NCSI/NTP", nrpt)
+    } else {
+        format!("{} · STUN 允许绕过直连 · 绕过 LAN/NCSI/NTP", nrpt)
+    }
+}
+
+fn settings_bypass_domains_text(domains: &[String], block_stun: bool) -> String {
+    if domains.is_empty() {
+        if block_stun {
+            "Fake-IP 过滤域名: (已内置 NCSI/NTP/LAN 通配符；STUN 防泄露已开启，强制走代理)".to_string()
+        } else {
+            "Fake-IP 过滤域名: (已内置 NCSI/NTP/LAN 通配符；STUN 允许绕过直连)".to_string()
+        }
+    } else {
+        let stun_state = if block_stun {
+            "STUN 防泄露已开启，强制走代理"
+        } else {
+            "STUN 允许绕过直连"
+        };
+        format!("Fake-IP 过滤域名: {} ({})", domains.join(", "), stun_state)
+    }
+}
+
+fn fmt_quota_number(gb: f64) -> String {
+    let rounded = (gb * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 0.005 {
+        format!("{:.0}", rounded.round())
+    } else if (rounded * 10.0 - (rounded * 10.0).round()).abs() < 0.05 {
+        format!("{:.1}", rounded)
+    } else {
+        format!("{:.2}", rounded)
+    }
+}
+
+fn fmt_quota_gb(gb: f64) -> String {
+    format!("{} GB", fmt_quota_number(gb))
+}
+
+fn parse_quota_gb_input(raw: &str) -> Result<f64, &'static str> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "0" || s == "不限" || s == "无" || s == "none" {
+        return Ok(0.0);
+    }
+    let (num_str, mult) = if let Some(v) = s.strip_suffix("tb").or_else(|| s.strip_suffix('t')) {
+        (v.trim(), 1024.0)
+    } else if let Some(v) = s.strip_suffix("gb").or_else(|| s.strip_suffix('g')) {
+        (v.trim(), 1.0)
+    } else if let Some(v) = s.strip_suffix("mb").or_else(|| s.strip_suffix('m')) {
+        (v.trim(), 1.0 / 1024.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let n: f64 = num_str.parse().map_err(|_| "请输入有效的数字，例如 800、1T 或 0")?;
+    if !n.is_finite() || n < 0.0 {
+        return Err("月流量配额不能为负数");
+    }
+    let gb = n * mult;
+    if gb > 1_000_000.0 {
+        return Err("月流量配额不能超过 1000000 GB");
+    }
+    if gb < 0.01 {
+        return Ok(0.0);
+    }
+    Ok((gb * 100.0).round() / 100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_bridge::TunStatus;
+
+    #[test]
+    fn effective_block_stun_prefers_active_tun() {
+        let mut st = StatusSnapshot::default();
+        st.block_stun_bypass = false;
+        st.tun = Some(TunStatus {
+            tun_active: true,
+            block_stun_bypass: true,
+            ..Default::default()
+        });
+        assert!(effective_block_stun_bypass(&st));
+
+        st.tun.as_mut().unwrap().tun_active = false;
+        assert!(!effective_block_stun_bypass(&st));
+    }
+
+    #[test]
+    fn stun_copy_reflects_policy_without_hardcoded_bypass() {
+        let on_ov = overview_tun_policy_text(true, true);
+        assert!(on_ov.contains("STUN 防泄露已开启（强制走代理）"));
+        assert!(!on_ov.contains("自动绕过 STUN"));
+
+        let off_ov = overview_tun_policy_text(false, false);
+        assert!(off_ov.contains("STUN 允许绕过直连"));
+
+        let on_set = settings_bypass_domains_text(&[], true);
+        assert!(on_set.contains("STUN 防泄露已开启，强制走代理"));
+        assert!(!on_set.contains("NCSI/NTP/STUN/LAN"));
+
+        let off_set = settings_bypass_domains_text(&[], false);
+        assert!(off_set.contains("STUN 允许绕过直连"));
+    }
+
+    #[test]
+    fn quota_input_parser_and_formatter_work() {
+        assert_eq!(parse_quota_gb_input("").unwrap(), 0.0);
+        assert_eq!(parse_quota_gb_input("0").unwrap(), 0.0);
+        assert_eq!(parse_quota_gb_input("不限").unwrap(), 0.0);
+        assert_eq!(parse_quota_gb_input("800").unwrap(), 800.0);
+        assert_eq!(parse_quota_gb_input("800G").unwrap(), 800.0);
+        assert_eq!(parse_quota_gb_input("1.5T").unwrap(), 1536.0);
+        assert_eq!(parse_quota_gb_input("512MB").unwrap(), 0.5);
+        assert!(parse_quota_gb_input("-10").is_err());
+        assert!(parse_quota_gb_input("abc").is_err());
+
+        assert_eq!(fmt_quota_gb(800.0), "800 GB");
+        assert_eq!(fmt_quota_gb(1.5), "1.5 GB");
+        assert_eq!(fmt_quota_gb(10.25), "10.25 GB");
     }
 }

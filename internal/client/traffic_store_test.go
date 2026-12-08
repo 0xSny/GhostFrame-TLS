@@ -2,11 +2,15 @@ package client
 
 import (
 	"encoding/json"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"ghostframe/internal/gft"
 )
 
 func TestTrafficStoreDailyWeeklyMonthlyAndNodeAggregation(t *testing.T) {
@@ -296,5 +300,191 @@ func TestTrafficStoreFixedBeijingTimezone(t *testing.T) {
 	}
 	if !strings.HasSuffix(disk.UpdatedAt, "+08:00") {
 		t.Fatalf("expected disk updated_at to use +08:00 offset, got %q", disk.UpdatedAt)
+	}
+}
+
+func TestMonotonicTrafficDeltaNoDoubleCountOnDip(t *testing.T) {
+	var prev uint64
+	if d := monotonicDelta(1000, &prev); d != 1000 || prev != 1000 {
+		t.Fatalf("step1: got delta=%d prev=%d, want 1000/1000", d, prev)
+	}
+	if d := monotonicDelta(1000, &prev); d != 0 || prev != 1000 {
+		t.Fatalf("step2: got delta=%d prev=%d, want 0/1000", d, prev)
+	}
+	// Counter dips below high-water mark: must return 0 and preserve high-water mark.
+	if d := monotonicDelta(600, &prev); d != 0 || prev != 1000 {
+		t.Fatalf("step3 dip: got delta=%d prev=%d, want 0/1000", d, prev)
+	}
+	// Counter rebounds back to high-water mark: must still return 0.
+	if d := monotonicDelta(1000, &prev); d != 0 || prev != 1000 {
+		t.Fatalf("step4 rebound: got delta=%d prev=%d, want 0/1000", d, prev)
+	}
+	// Counter grows past high-water mark: only the new 250 bytes are counted.
+	if d := monotonicDelta(1250, &prev); d != 250 || prev != 1250 {
+		t.Fatalf("step5 growth: got delta=%d prev=%d, want 250/1250", d, prev)
+	}
+}
+
+func TestTrackedDataStreamRecordsChainAppTraffic(t *testing.T) {
+	t.Setenv("KSL_NO_SYSPROXY", "1")
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Disconnect()
+
+	// 1. CHAIN stream should record initUp (on SetApp), Write, and Read into AppsToday.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	ts := eng.registerTrackedStream(&trackedDataStream{
+		DataStream: &stubDataStream{Conn: c1, target: "example.org:443"},
+		eng:        eng,
+		source:     "main",
+		target:     "example.org:443",
+		action:     "CHAIN",
+	}, 64)
+	ts.SetApp("chain-app.exe")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 64)
+		_, _ = c2.Read(buf)
+		_, _ = c2.Write([]byte("reply-bytes"))
+	}()
+	if _, err := ts.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	rbuf := make([]byte, 32)
+	if _, err := ts.Read(rbuf); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	_ = ts.Close()
+
+	// 2. DIRECT stream should NOT be attributed into proxy AppsToday.
+	d1, d2 := net.Pipe()
+	defer d2.Close()
+	ds := eng.registerTrackedStream(&trackedDataStream{
+		DataStream: &stubDataStream{Conn: d1, target: "direct.cn:443"},
+		eng:        eng,
+		source:     "main",
+		target:     "direct.cn:443",
+		action:     "DIRECT",
+	}, 32)
+	ds.SetApp("direct-app.exe")
+	doneDirect := make(chan struct{})
+	go func() {
+		defer close(doneDirect)
+		buf := make([]byte, 64)
+		_, _ = d2.Read(buf)
+		_, _ = d2.Write([]byte("ok"))
+	}()
+	if _, err := ds.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.Read(rbuf); err != nil {
+		t.Fatal(err)
+	}
+	<-doneDirect
+	_ = ds.Close()
+
+	snap := eng.TrafficStatsSnapshot()
+	var foundChain, foundDirect bool
+	for _, a := range snap.AppsToday {
+		if a.Name == "chain-app.exe" {
+			foundChain = true
+			if a.Up != 69 || a.Down != 11 {
+				t.Fatalf("unexpected chain-app.exe stats: %+v (want up=69 down=11)", a)
+			}
+		}
+		if a.Name == "direct-app.exe" {
+			foundDirect = true
+		}
+	}
+	if !foundChain {
+		t.Fatalf("expected chain-app.exe in AppsToday, got %+v", snap.AppsToday)
+	}
+	if foundDirect {
+		t.Fatalf("did not expect DIRECT app in AppsToday, got %+v", snap.AppsToday)
+	}
+}
+
+func TestNodeMonthUsageAndEngineMonthlyQuota(t *testing.T) {
+	t.Setenv("KSL_NO_SYSPROXY", "1")
+	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
+	eng, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uri := (&gft.Link{
+		V:      3,
+		Host:   "38.105.30.170",
+		Port:   443,
+		SNI:    "ftp.tsukuba.wide.ad.jp",
+		PSK:    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		Verify: "ca",
+		Remark: "GIA",
+	}).Encode()
+	idx, err := eng.ImportLink(uri, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Record traffic for this node in the current month and in a previous month.
+	now := eng.trafficStore.nowFn().In(beijingLoc)
+	eng.trafficStore.Add("38.105.30.170:443", "GIA", 100*1024*1024, 200*1024*1024)
+	prevMonth := now.AddDate(0, -1, 0)
+	eng.trafficStore.nowFn = func() time.Time { return prevMonth }
+	eng.trafficStore.Add("38.105.30.170:443", "GIA", 50*1024*1024, 50*1024*1024)
+	eng.trafficStore.nowFn = func() time.Time { return now }
+
+	usage := eng.trafficStore.NodeMonthUsage()
+	const wantUsed = uint64(300 * 1024 * 1024)
+	if usage["38.105.30.170:443"] != wantUsed {
+		t.Fatalf("expected current month usage=%d, got %d", wantUsed, usage["38.105.30.170:443"])
+	}
+
+	// Validation checks.
+	if err := eng.SetNodeMonthlyQuota(idx, -1); err == nil {
+		t.Fatal("expected error for negative quota")
+	}
+	if err := eng.SetNodeMonthlyQuota(idx, math.NaN()); err == nil {
+		t.Fatal("expected error for NaN quota")
+	}
+	if err := eng.SetNodeMonthlyQuota(idx, 800); err != nil {
+		t.Fatal(err)
+	}
+
+	st := eng.StatusForTab("nodes")
+	nodes, _ := st["nodes"].([]NodeSummary)
+	if len(nodes) != 1 || nodes[0].MonthlyQuotaGB != 800 || nodes[0].MonthUsedBytes != wantUsed {
+		t.Fatalf("unexpected NodeSummary in status: %+v", nodes)
+	}
+
+	// Re-importing the same node URI must preserve existing MonthlyQuotaGB.
+	if _, err := eng.ImportLink(uri, false); err != nil {
+		t.Fatal(err)
+	}
+	st2 := eng.StatusForTab("nodes")
+	nodes2, _ := st2["nodes"].([]NodeSummary)
+	if len(nodes2) != 1 || nodes2[0].MonthlyQuotaGB != 800 {
+		t.Fatalf("expected re-import to preserve MonthlyQuotaGB=800, got %+v", nodes2)
+	}
+	_ = eng.FlushTrafficStats()
+	eng.Close()
+
+	// Reload from disk and verify MonthlyQuotaGB + MonthUsedBytes persist.
+	eng2, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	st3 := eng2.StatusForTab("nodes")
+	nodes3, _ := st3["nodes"].([]NodeSummary)
+	if len(nodes3) != 1 || nodes3[0].MonthlyQuotaGB != 800 || nodes3[0].MonthUsedBytes != wantUsed {
+		t.Fatalf("expected persisted quota=800 and used=%d after reload, got %+v", wantUsed, nodes3)
 	}
 }

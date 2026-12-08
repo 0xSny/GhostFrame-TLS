@@ -14,18 +14,22 @@ const (
 	bondChunkSize          = 32 * 1024        // 32 KB striping chunk across pooled TCP sessions
 	bondInitWindow         = 8 * 1024 * 1024  // 8 MB initial bonded stream window
 	bondMaxWindow          = 16 * 1024 * 1024 // 16 MB max dynamic bonded window
-	bondMaxNackCount       = 32               // max contiguous missing chunks requested per CmdBondNack
+	bondMaxNackCount       = 8                // max contiguous missing chunks requested per CmdBondNack
 	bondRetransmitMaxCap   = 512              // hard per-stream unacked chunk cache cap (16 MB max)
-	bondGapTimerInit      = 35 * time.Millisecond
-	bondGapTimerBackoff   = 60 * time.Millisecond
-	bondNackMinCooldownNs = int64(40 * time.Millisecond)
-	bondPenaltyDur        = 1500 * time.Millisecond
-	bondDelayedAckDur     = 150 * time.Millisecond
-	bondTailCheckInterval = 1500 * time.Millisecond
-	bondTailMaxRetries    = 3
-	bondTailWatchMaxAge   = 20 * time.Second
-	bondNackMaxGapAge     = 12 * time.Second
-	bondNackMaxShift      = 4
+	bondGapTimerInit       = 120 * time.Millisecond
+	bondGapTimerBackoff    = 180 * time.Millisecond
+	bondNackMinCooldownNs  = int64(180 * time.Millisecond)
+	bondPenaltyDur         = 600 * time.Millisecond
+	bondDelayedAckDur      = 150 * time.Millisecond
+	bondTailCheckInterval  = 1500 * time.Millisecond
+	bondTailMaxRetries     = 3
+	bondTailWatchMaxAge    = 20 * time.Second
+	bondNackMaxGapAge      = 12 * time.Second
+	bondNackMaxShift       = 4
+	bondFastNackReorderMin = 16
+	bondNackQueueCap       = 64
+	bondBulkStreamMinBytes = 256 * 1024
+	bondBulkActiveWindow   = 3 * time.Second
 )
 
 var bondChunkPool = sync.Pool{
@@ -81,6 +85,12 @@ func effectiveBondMaxWindow() int {
 // BondOpenHandler is invoked when a remote client opens a Multi-TCP BondedStream.
 type BondOpenHandler func(s DataStream, target string, first []byte)
 
+type bondNackReq struct {
+	bs       *BondedStream
+	seqStart uint32
+	count    uint32
+}
+
 // BondGroup coordinates multi-TCP stream striping across all active gft.Session
 // sockets belonging to a single ClientID / SessionPool. Each stream stripes ordered
 // 32KB chunks across non-stalled TCP sockets to bypass single-flow CWND limits.
@@ -94,6 +104,14 @@ type BondGroup struct {
 	closedRing     []uint64
 	onOpen         BondOpenHandler
 	rr             atomic.Uint64
+
+	cachedRTTMs   atomic.Int64
+	observedRTTMs atomic.Int64
+
+	nackCh        chan bondNackReq
+	nackDone      chan struct{}
+	nackStartOnce sync.Once
+	nackCloseOnce sync.Once
 }
 
 // NewBondGroup creates a BondGroup (server passes onOpen handler; client passes nil).
@@ -103,7 +121,154 @@ func NewBondGroup(onOpen BondOpenHandler) *BondGroup {
 		linger:         make(map[uint64]*BondedStream),
 		recentlyClosed: make(map[uint64]struct{}),
 		onOpen:         onOpen,
+		nackCh:         make(chan bondNackReq, bondNackQueueCap),
+		nackDone:       make(chan struct{}),
 	}
+}
+
+// SetRTTMs records the latest pool-measured RTT (ms) lock-free for NACK timing adaptation.
+func (g *BondGroup) SetRTTMs(ms int64) {
+	if g == nil || ms <= 0 {
+		return
+	}
+	if ms > 2000 {
+		ms = 2000
+	}
+	g.cachedRTTMs.Store(ms)
+}
+
+func (g *BondGroup) recordObservedRTTMs(sampleMs int64) {
+	if g == nil || sampleMs <= 0 {
+		return
+	}
+	if sampleMs < 5 {
+		sampleMs = 5
+	} else if sampleMs > 1000 {
+		sampleMs = 1000
+	}
+	for {
+		prev := g.observedRTTMs.Load()
+		var next int64
+		if prev == 0 {
+			next = sampleMs
+		} else if sampleMs < prev {
+			next = (prev*3 + sampleMs) / 4
+		} else {
+			next = (prev*15 + sampleMs) / 16
+		}
+		if g.observedRTTMs.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}
+
+func (g *BondGroup) effectiveRTTMs() int64 {
+	if g == nil {
+		return 0
+	}
+	if r := g.cachedRTTMs.Load(); r > 0 {
+		return r
+	}
+	return g.observedRTTMs.Load()
+}
+
+func clampDuration(d, lo, hi time.Duration) time.Duration {
+	if d < lo {
+		return lo
+	}
+	if d > hi {
+		return hi
+	}
+	return d
+}
+
+func (g *BondGroup) nackTimings() (gapInit, gapBackoff, clientCooldown, serverCooldown time.Duration) {
+	rtt := g.effectiveRTTMs()
+	if rtt <= 0 {
+		return bondGapTimerInit, bondGapTimerBackoff, time.Duration(bondNackMinCooldownNs), 220 * time.Millisecond
+	}
+	rttDur := time.Duration(rtt) * time.Millisecond
+	gapInit = clampDuration(rttDur+40*time.Millisecond, 120*time.Millisecond, 450*time.Millisecond)
+	gapBackoff = clampDuration(rttDur+80*time.Millisecond, 180*time.Millisecond, 600*time.Millisecond)
+	clientCooldown = clampDuration(rttDur+60*time.Millisecond, 180*time.Millisecond, 600*time.Millisecond)
+	serverCooldown = clampDuration(rttDur+80*time.Millisecond, 220*time.Millisecond, 800*time.Millisecond)
+	return gapInit, gapBackoff, clientCooldown, serverCooldown
+}
+
+func (g *BondGroup) enqueueNack(bs *BondedStream, seqStart, count uint32) {
+	if g == nil || bs == nil || g.isClosed() {
+		return
+	}
+	g.nackStartOnce.Do(func() {
+		go g.nackWorker()
+	})
+	select {
+	case <-g.nackDone:
+		return
+	case g.nackCh <- bondNackReq{bs: bs, seqStart: seqStart, count: count}:
+	default:
+		// Drop excess NACK bursts instead of blocking Session.Run().
+	}
+}
+
+func (g *BondGroup) nackWorker() {
+	for {
+		select {
+		case <-g.nackDone:
+			return
+		case req := <-g.nackCh:
+			if req.bs != nil {
+				req.bs.handleNack(req.seqStart, req.count)
+			}
+		}
+	}
+}
+
+func (g *BondGroup) canPenalizeSession(target *Session, nowNs int64) bool {
+	if g == nil || target == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	total := 0
+	otherHealthy := 0
+	for _, s := range g.sessions {
+		if s == nil || s.draining.Load() {
+			continue
+		}
+		select {
+		case <-s.Done():
+			continue
+		default:
+		}
+		total++
+		if s != target && !s.BondPenaltyActive(nowNs) {
+			otherHealthy++
+		}
+	}
+	return otherHealthy >= 1 && otherHealthy*2 >= total
+}
+
+// ActiveBulkStreams returns the count of active bonded streams that have transferred
+// at least 256 KB and seen activity within the last 3 seconds.
+func (g *BondGroup) ActiveBulkStreams() int {
+	if g == nil {
+		return 0
+	}
+	nowNs := time.Now().UnixNano()
+	cutoff := nowNs - int64(bondBulkActiveWindow)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := 0
+	for _, bs := range g.streams {
+		if bs == nil {
+			continue
+		}
+		if bs.Up.Load()+bs.Down.Load() >= bondBulkStreamMinBytes && bs.lastActiveNs.Load() >= cutoff {
+			n++
+		}
+	}
+	return n
 }
 
 // AddSession registers s as an available carrier socket for this BondGroup.
@@ -314,6 +479,11 @@ func (g *BondGroup) CloseAll(err error) {
 	if err == nil {
 		err = ErrSessionClosed
 	}
+	g.nackCloseOnce.Do(func() {
+		if g.nackDone != nil {
+			close(g.nackDone)
+		}
+	})
 	g.mu.Lock()
 	g.closed = true
 	toAbort := make([]*BondedStream, 0, len(g.streams)+len(g.linger))
@@ -379,6 +549,9 @@ func (g *BondGroup) pickSendSession(exclude *Session) *Session {
 		if r := s.LastRTTMs(); r > 0 && (minHealthyRTT == 0 || r < minHealthyRTT) {
 			minHealthyRTT = r
 		}
+	}
+	if minHealthyRTT > 0 {
+		g.SetRTTMs(minHealthyRTT)
 	}
 
 	var best *Session
@@ -724,7 +897,7 @@ func (g *BondGroup) HandleFrame(s *Session, cmd, flags byte, pl []byte) error {
 		seqStart := binary.BigEndian.Uint32(pl[8:12])
 		count := binary.BigEndian.Uint32(pl[12:16])
 		if bs := g.getStream(bondID); bs != nil {
-			bs.handleNack(seqStart, count)
+			g.enqueueNack(bs, seqStart, count)
 		} else if !g.isClosed() && s != nil {
 			_ = g.sendControl(s, CmdBondClose, CloseRST, bondID, 0)
 		}
@@ -810,10 +983,11 @@ type BondedStream struct {
 	Target      string
 	openSess    *Session
 	openPayload []byte
-	opened      bool
-	orphanTimer *time.Timer
-	Up          atomic.Uint64
-	Down        atomic.Uint64
+	opened       bool
+	orphanTimer  *time.Timer
+	Up           atomic.Uint64
+	Down         atomic.Uint64
+	lastActiveNs atomic.Int64
 
 	mu             sync.Mutex
 	rcond          *sync.Cond
@@ -865,6 +1039,7 @@ func newBondedStream(g *BondGroup, id uint64, target string) *BondedStream {
 	}
 	bs.rcond = sync.NewCond(&bs.mu)
 	bs.wcond = sync.NewCond(&bs.mu)
+	bs.lastActiveNs.Store(time.Now().UnixNano())
 	return bs
 }
 
@@ -1105,6 +1280,8 @@ func (bs *BondedStream) missingRunLocked() uint32 {
 }
 
 func (bs *BondedStream) onNackTimer() {
+	_, gapBackoff, clientCooldown, _ := bs.g.nackTimings()
+
 	bs.mu.Lock()
 	bs.openPayload = nil
 	if bs.aborted != nil || bs.rEOF {
@@ -1128,8 +1305,8 @@ func (bs *BondedStream) onNackTimer() {
 		bs.g.removeStreamIf(bs.id, bs)
 		return
 	}
-	if bs.lastNackSeq == bs.recvNextSeq && nowNs-bs.lastNackSentNs < bondNackMinCooldownNs {
-		bs.armNackTimerLocked(bondGapTimerBackoff)
+	if bs.lastNackSeq == bs.recvNextSeq && nowNs-bs.lastNackSentNs < int64(clientCooldown) {
+		bs.armNackTimerLocked(gapBackoff)
 		bs.mu.Unlock()
 		return
 	}
@@ -1140,7 +1317,7 @@ func (bs *BondedStream) onNackTimer() {
 	if shift > bondNackMaxShift {
 		shift = bondNackMaxShift
 	}
-	nextDelay := bondGapTimerBackoff << shift
+	nextDelay := gapBackoff << shift
 	if bs.nackAttempts < 255 {
 		bs.nackAttempts++
 	}
@@ -1171,6 +1348,7 @@ func (bs *BondedStream) onNackTimer() {
 func (bs *BondedStream) pushChunk(seq uint32, data []byte) error {
 	var nackSeq, nackCount uint32
 	var sendNack bool
+	gapInit, gapBackoff, clientCooldown, _ := bs.g.nackTimings()
 
 	bs.mu.Lock()
 	bs.openPayload = nil
@@ -1204,20 +1382,21 @@ func (bs *BondedStream) pushChunk(seq uint32, data []byte) error {
 	bs.reorder[seq] = bondBufEntry{bp: bp, b: cp}
 	bs.buffered += len(cp)
 	bs.Down.Add(uint64(len(cp)))
+	nowNs := time.Now().UnixNano()
+	bs.lastActiveNs.Store(nowNs)
 
 	if _, headReady := bs.reorder[bs.recvNextSeq]; !headReady && len(bs.reorder) > 0 {
-		nowNs := time.Now().UnixNano()
 		if bs.gapSinceNs == 0 {
 			bs.gapSinceNs = nowNs
-			bs.armNackTimerLocked(bondGapTimerInit)
-		} else if len(bs.reorder) >= 4 && nowNs-bs.gapSinceNs >= int64(70*time.Millisecond) {
-			if bs.lastNackSeq != bs.recvNextSeq || nowNs-bs.lastNackSentNs >= bondNackMinCooldownNs {
+			bs.armNackTimerLocked(gapInit)
+		} else if len(bs.reorder) >= bondFastNackReorderMin && nowNs-bs.gapSinceNs >= int64(gapInit) {
+			if bs.lastNackSeq != bs.recvNextSeq || nowNs-bs.lastNackSentNs >= int64(clientCooldown) {
 				nackSeq = bs.recvNextSeq
 				nackCount = bs.missingRunLocked()
 				bs.lastNackSeq = nackSeq
 				bs.lastNackSentNs = nowNs
 				sendNack = true
-				bs.armNackTimerLocked(bondGapTimerBackoff)
+				bs.armNackTimerLocked(gapBackoff)
 			}
 		}
 	} else if headReady && len(bs.reorder) == 1 {
@@ -1236,6 +1415,7 @@ func (bs *BondedStream) pushChunk(seq uint32, data []byte) error {
 }
 
 func (bs *BondedStream) remoteClose(finalSeq uint32) {
+	gapInit, _, _, _ := bs.g.nackTimings()
 	bs.mu.Lock()
 	bs.openPayload = nil
 	bs.finKnown = true
@@ -1250,7 +1430,7 @@ func (bs *BondedStream) remoteClose(finalSeq uint32) {
 		if bs.gapSinceNs == 0 {
 			bs.gapSinceNs = time.Now().UnixNano()
 		}
-		bs.armNackTimerLocked(bondGapTimerInit)
+		bs.armNackTimerLocked(gapInit)
 	}
 	bs.rcond.Broadcast()
 	bs.mu.Unlock()
@@ -1261,6 +1441,7 @@ func (bs *BondedStream) remoteClose(finalSeq uint32) {
 
 func (bs *BondedStream) onRemoteWindow(add int64, hasAck bool, ackSeq uint32) {
 	var doneLinger bool
+	var rttSampleMs int64
 	bs.mu.Lock()
 	bs.openPayload = nil
 	if add > 0 {
@@ -1268,6 +1449,13 @@ func (bs *BondedStream) onRemoteWindow(add int64, hasAck bool, ackSeq uint32) {
 		bs.wcond.Broadcast()
 	}
 	if hasAck && ackSeq > bs.ackedSeq {
+		if add > 0 && ackSeq > 0 {
+			if sc, ok := bs.sentChunks[ackSeq-1]; ok && sc.sentAtNs > 0 {
+				if sample := (time.Now().UnixNano() - sc.sentAtNs) / int64(time.Millisecond); sample > 0 {
+					rttSampleMs = sample
+				}
+			}
+		}
 		if add == 0 && ackSeq-bs.ackedSeq < 32 {
 			bs.peerSmallAck = true
 		}
@@ -1286,6 +1474,9 @@ func (bs *BondedStream) onRemoteWindow(add int64, hasAck bool, ackSeq uint32) {
 		}
 	}
 	bs.mu.Unlock()
+	if rttSampleMs > 0 {
+		bs.g.recordObservedRTTMs(rttSampleMs)
+	}
 	if doneLinger {
 		bs.g.finishLinger(bs.id, bs)
 	}
@@ -1306,6 +1497,7 @@ func (bs *BondedStream) handleNack(seqStart, count uint32) {
 	}
 	var items []retransmitItem
 	nowNs := time.Now().UnixNano()
+	_, _, _, serverCooldown := bs.g.nackTimings()
 
 	bs.mu.Lock()
 	if bs.aborted != nil {
@@ -1318,7 +1510,7 @@ func (bs *BondedStream) handleNack(seqStart, count uint32) {
 		if !ok {
 			continue
 		}
-		if sc.lastNackNs != 0 && nowNs-sc.lastNackNs < int64(140*time.Millisecond) {
+		if sc.lastNackNs != 0 && nowNs-sc.lastNackNs < int64(serverCooldown) {
 			continue
 		}
 		sc.lastNackNs = nowNs
@@ -1334,13 +1526,15 @@ func (bs *BondedStream) handleNack(seqStart, count uint32) {
 	if len(items) == 0 {
 		return
 	}
-	// Penalize the carrier session(s) blamed for missing chunks so new traffic routes around them.
+	// Penalize the carrier session(s) blamed for missing chunks while preserving at least half healthy carriers.
 	penalized := make(map[*Session]struct{}, 2)
 	for _, it := range items {
 		if it.orig != nil {
 			if _, seen := penalized[it.orig]; !seen {
 				penalized[it.orig] = struct{}{}
-				it.orig.NoteBondNackPenalty(bondPenaltyDur)
+				if bs.g.canPenalizeSession(it.orig, nowNs) {
+					it.orig.NoteBondNackPenalty(bondPenaltyDur)
+				}
 			}
 		}
 	}
@@ -1352,15 +1546,31 @@ func (bs *BondedStream) handleNack(seqStart, count uint32) {
 		if alt == nil {
 			alt = bs.g.pickSendSession(nil)
 		}
+		var usedSess *Session
 		if alt != nil {
 			binary.BigEndian.PutUint64(frameBuf[:8], bs.id)
 			binary.BigEndian.PutUint32(frameBuf[8:12], it.seq)
 			copy(frameBuf[12:], it.b)
-			if err := alt.writeFrame(CmdBondData, 0, 0, frameBuf[:12+len(it.b)], int64(it.seq)+1); err != nil {
-				if alt2 := bs.g.pickSendSession(alt); alt2 != nil {
-					_ = alt2.writeFrame(CmdBondData, 0, 0, frameBuf[:12+len(it.b)], int64(it.seq)+1)
+			pl := frameBuf[:12+len(it.b)]
+			if err := alt.writeFrame(CmdBondData, 0, 0, pl, int64(it.seq)+1); err == nil {
+				usedSess = alt
+			} else if alt2 := bs.g.pickSendSession(alt); alt2 != nil {
+				if alt2.writeFrame(CmdBondData, 0, 0, pl, int64(it.seq)+1) == nil {
+					usedSess = alt2
 				}
 			}
+		}
+		if usedSess != nil {
+			reNs := time.Now().UnixNano()
+			bs.mu.Lock()
+			if bs.aborted == nil {
+				if sc, ok := bs.sentChunks[it.seq]; ok {
+					sc.sess = usedSess
+					sc.sentAtNs = reNs
+					bs.sentChunks[it.seq] = sc
+				}
+			}
+			bs.mu.Unlock()
 		}
 		putBondChunk(it.bp)
 	}
@@ -1411,9 +1621,10 @@ func (bs *BondedStream) Read(p []byte) (int, error) {
 				bs.nackAttempts = 0
 				bs.stopNackTimerLocked()
 			} else if _, nextOK := bs.reorder[bs.recvNextSeq]; !nextOK {
+				gapInit, _, _, _ := bs.g.nackTimings()
 				bs.gapSinceNs = time.Now().UnixNano()
 				bs.nackAttempts = 0
-				bs.armNackTimerLocked(bondGapTimerInit)
+				bs.armNackTimerLocked(gapInit)
 			}
 			break
 		}
@@ -1588,6 +1799,7 @@ func (bs *BondedStream) Write(p []byte) (int, error) {
 			s = alt
 		}
 		bs.Up.Add(uint64(n))
+		bs.lastActiveNs.Store(time.Now().UnixNano())
 		s.UpBytes.Add(uint64(n))
 		if s.OnBytes != nil {
 			s.OnBytes(n, 0)

@@ -251,6 +251,9 @@ func (p *SessionPool) dialOne(timeout time.Duration) (*poolEntry, time.Duration,
 			ms = 1
 		}
 		p.rttMs.Store(ms)
+		if p.bond != nil {
+			p.bond.SetRTTMs(ms)
+		}
 	})
 	if p.bond != nil {
 		p.bond.AddSession(sess)
@@ -619,6 +622,9 @@ func (p *SessionPool) probeAllHealth() {
 	wg.Wait()
 	if b := bestMs.Load(); b > 0 {
 		p.rttMs.Store(b)
+		if p.bond != nil {
+			p.bond.SetRTTMs(b)
+		}
 	}
 }
 
@@ -709,6 +715,9 @@ func (p *SessionPool) PingNow(ctx context.Context) (int64, error) {
 			ms = 1
 		}
 		p.rttMs.Store(ms)
+		if p.bond != nil {
+			p.bond.SetRTTMs(ms)
+		}
 		return ms, nil
 	}
 
@@ -732,6 +741,9 @@ func (p *SessionPool) PingNow(ctx context.Context) (int64, error) {
 				ms = 1
 			}
 			p.rttMs.Store(ms)
+			if p.bond != nil {
+				p.bond.SetRTTMs(ms)
+			}
 			return ms, nil
 		}
 		lastErr = r.err
@@ -864,9 +876,10 @@ func (p *SessionPool) OpenStream(target string, first []byte) (*Stream, error) {
 }
 
 // OpenDataStream opens a Multi-TCP BondedStream when the server advertises CmdBondCap
-// (and low-memory mode is off), falling back transparently to a single-session Stream.
+// (and low-memory mode is off), falling back transparently to a single-session Stream
+// when >=4 bulk bonded streams are already active to avoid multi-flow NACK contention.
 func (p *SessionPool) OpenDataStream(target string, first []byte) (DataStream, error) {
-	if !IsLowMemMode() && p.bondReady.Load() && p.bond != nil {
+	if !IsLowMemMode() && p.bondReady.Load() && p.bond != nil && p.bond.ActiveBulkStreams() < 4 {
 		bondID := (uint64(p.poolEpoch) << 32) | uint64(p.nextBondSeq.Add(1))
 		if bs, err := p.bond.OpenStream(bondID, target, first); err == nil {
 			p.NoteDemand()
@@ -903,6 +916,8 @@ func (p *SessionPool) Stats() PoolStats {
 		LastErr:     p.lastErr,
 	}
 	for _, e := range p.entries {
+		st.TotalUp += e.sess.UpBytes.Load()
+		st.TotalDown += e.sess.DownBytes.Load()
 		select {
 		case <-e.sess.Done():
 			continue
@@ -914,8 +929,6 @@ func (p *SessionPool) Stats() PoolStats {
 			st.ActiveConns++
 		}
 		st.ActiveStreams += e.sess.NumStreams()
-		st.TotalUp += e.sess.UpBytes.Load()
-		st.TotalDown += e.sess.DownBytes.Load()
 	}
 	if p.bond != nil {
 		st.ActiveStreams += p.bond.NumStreams()
@@ -931,6 +944,10 @@ func (p *SessionPool) Close() {
 	}
 	p.mu.Lock()
 	entries := p.entries
+	for _, e := range entries {
+		p.retiredUp += e.sess.UpBytes.Load()
+		p.retiredDown += e.sess.DownBytes.Load()
+	}
 	p.entries = nil
 	p.mu.Unlock()
 	for _, e := range entries {

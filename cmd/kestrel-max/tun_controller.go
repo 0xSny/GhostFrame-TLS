@@ -27,10 +27,12 @@ type maxTunController struct {
 	lastS5       string
 	lastStack    string
 	lastExclude  string
-	lastPhysLUID uint64
-	lastPhysGW   string
-	lastErr      string
-	stopWD       chan struct{}
+	lastPhysLUID      uint64
+	lastPhysGW        string
+	lastErr           string
+	idlePolicySynced  bool
+	lastIdleBlockStun bool
+	stopWD            chan struct{}
 	wdOnce       sync.Once
 	closeOnce    sync.Once
 }
@@ -176,7 +178,56 @@ func (c *maxTunController) SyncEngineState() {
 }
 
 func (c *maxTunController) SyncEngineStateStrict() error {
+	enabled, _, _, domains := c.eng.TunConfig()
+	svcState := tunsvc.QueryServiceState()
+	c.mu.Lock()
+	wasRunning := c.running
+	c.mu.Unlock()
+
+	if !enabled || svcState != tunsvc.StateRunning {
+		if !wasRunning && !c.eng.ExternalTunActive() {
+			if svcState == tunsvc.StateRunning {
+				c.mu.Lock()
+				c.syncIdleBypassLocked(domains)
+				c.mu.Unlock()
+			}
+			return nil
+		}
+		return c.syncInternal(false)
+	}
+
+	if !wasRunning && !c.eng.ExternalTunActive() {
+		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		st, err := c.cli.Status(ctx)
+		cancel()
+		if err != nil || !st.TunActive {
+			if err == nil {
+				c.mu.Lock()
+				c.syncIdleBypassLocked(domains)
+				c.mu.Unlock()
+			}
+			return nil
+		}
+	}
 	return c.syncInternal(false)
+}
+
+func (c *maxTunController) syncIdleBypassLocked(domains []string) {
+	if tunsvc.QueryServiceState() != tunsvc.StateRunning {
+		return
+	}
+	blockStun := c.eng.BlockStunBypass()
+	if c.idlePolicySynced && c.lastIdleBlockStun == blockStun {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	_ = c.cli.UpdateBypass(ctx, tunsvc.BypassRequest{
+		BypassDomains:   domains,
+		BlockStunBypass: blockStun,
+	})
+	cancel()
+	c.idlePolicySynced = true
+	c.lastIdleBlockStun = blockStun
 }
 
 func (c *maxTunController) StartWatchdog() {
@@ -298,6 +349,7 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 			c.running = false
 		}
 		c.eng.SetExternalTunActive(false)
+		c.syncIdleBypassLocked(domains)
 		return nil
 	}
 
@@ -362,6 +414,8 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 			if berr == nil {
 				c.eng.SetExternalTunActive(true)
 				c.lastErr = ""
+				c.idlePolicySynced = true
+				c.lastIdleBlockStun = blockStun
 				return nil
 			}
 		}
@@ -403,6 +457,8 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 	c.lastPhysLUID = curPhysLUID
 	c.lastPhysGW = curPhysGW
 	c.lastErr = strings.TrimSpace(resp.LastError)
+	c.idlePolicySynced = true
+	c.lastIdleBlockStun = blockStun
 	c.eng.SetExternalTunActive(c.running)
 	if c.running {
 		c.eng.Logf("[TUN] Wintun active (%s, stack=%s, MTU=%d, strict=%v, phys=%s)", resp.AdapterIP, resp.EffectiveStack, mtu, strict, resp.PhysicalIface)
