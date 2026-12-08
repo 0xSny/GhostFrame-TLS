@@ -90,8 +90,6 @@ jobs:
           VER_X="-X ghostframe/internal/tui.CurrentVersion=${REL_VER} -X ghostframe/internal/client.Version=${REL_VER} -X ghostframe/internal/server.Version=${REL_VER} -X main.version=${REL_VER}"
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w ${VER_X}" -o /tmp/ksl-ci-build/kestrel-server-amd64 ./cmd/gft-server
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w ${VER_X}" -o /tmp/ksl-ci-build/kestrel-server-arm64 ./cmd/gft-server
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w ${VER_X}" -o /tmp/ksl-ci-build/kestrel-core-amd64 ./cmd/gft-core
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w ${VER_X}" -o /tmp/ksl-ci-build/kestrel-core-arm64 ./cmd/gft-core
           rm -rf /tmp/ksl-ci-build
 
       - name: Verify install.sh Syntax (Linux)

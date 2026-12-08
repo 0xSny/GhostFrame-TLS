@@ -28,13 +28,12 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
 
     println!("cargo:rerun-if-changed=installer.manifest");
-    println!("cargo:rerun-if-changed=../cmd/gft-client-gui/kestrel.ico");
+    println!("cargo:rerun-if-changed=../desktop-max/kestrel.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     let icon_path = manifest_dir
         .join("..")
-        .join("cmd")
-        .join("gft-client-gui")
+        .join("desktop-max")
         .join("kestrel.ico");
     let manifest_path = manifest_dir.join("installer.manifest");
     let rc_path = out_dir.join("installer_res.rc");

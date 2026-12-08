@@ -6,13 +6,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
-	"unsafe"
 
 	"ghostframe/internal/client"
 	"ghostframe/internal/gft"
@@ -48,42 +45,7 @@ func TestUIServerAuthAndEndpoints(t *testing.T) {
 
 	base := "http://" + srv.addr
 
-	// 1. Root page without valid token must return 403 Forbidden.
-	rNoTok, err := http.Get(base + "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = rNoTok.Body.Close()
-	if rNoTok.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for missing root token, got %d", rNoTok.StatusCode)
-	}
-
-	// 2. Root page with valid token serves Porcelain Light UI without waveform charts.
-	rOK, err := http.Get(srv.URL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var htmlBuf bytes.Buffer
-	_, _ = htmlBuf.ReadFrom(rOK.Body)
-	_ = rOK.Body.Close()
-	if rOK.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 with valid token, got %d", rOK.StatusCode)
-	}
-	html := htmlBuf.String()
-	if !strings.Contains(html, srv.Token()) || !strings.Contains(html, "#F4F6F9") {
-		t.Fatal("rendered HTML missing injected session token or Porcelain palette")
-	}
-	if strings.Contains(html, "TrafficWaveform") {
-		t.Fatal("desktop UI must not contain TrafficWaveform chart")
-	}
-	if strings.Contains(html, "setInterval(pollStatus, 450)") {
-		t.Fatal("desktop UI must not use hardcoded 450ms background polling")
-	}
-	if !strings.Contains(html, "visibilitychange") || !strings.Contains(html, "document.hidden") || !strings.Contains(html, "setInterval(pollStatus, 1000)") {
-		t.Fatal("desktop UI must use visibilitychange-aware 1000ms polling")
-	}
-
-	// 3. API without X-Kestrel-Token must return 403.
+	// 1. API without X-Kestrel-Token must return 403.
 	rAPINoTok, err := http.Get(base + "/api/status")
 	if err != nil {
 		t.Fatal(err)
@@ -184,133 +146,7 @@ func TestUIServerAuthAndEndpoints(t *testing.T) {
 	}
 }
 
-func TestWebView2HostInitializationSmoke(t *testing.T) {
-	if _, err := findEmbeddedWebViewDLL(); err != nil {
-		t.Skipf("Edge WebView2 runtime unavailable in test environment: %v", err)
-	}
-	// Isolate WebView2 userDataFolder so the smoke test does not collide with a live Kestrel Pro instance (0x800700AA).
-	t.Setenv("LOCALAPPDATA", t.TempDir())
-
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	_, _, _ = pCoInitializeEx.Call(0, coinitApartmentThreaded)
-	defer pCoUninitialize.Call()
-
-	hInst, _, _ := pGetModuleHandleW.Call(0)
-	cls := utf16Ptr("KestrelWV2TestWndClass")
-	wcx := wndClassExW{
-		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		LpfnWndProc:   pDefWindowProcW.Addr(),
-		HInstance:     hInst,
-		LpszClassName: cls,
-	}
-	_, _, _ = pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcx)))
-	runtime.KeepAlive(&wcx)
-	runtime.KeepAlive(cls)
-
-	hwnd, _, err := pCreateWindowExW.Call(
-		0,
-		uintptr(unsafe.Pointer(cls)),
-		uintptr(unsafe.Pointer(utf16Ptr("WV2Test"))),
-		wsOverlappedWindow,
-		0, 0, 640, 480,
-		0, 0, hInst, 0,
-	)
-	if hwnd == 0 {
-		t.Fatalf("CreateWindowExW failed: %v", err)
-	}
-	defer func() {
-		_, _, _ = user32.NewProc("DestroyWindow").Call(hwnd)
-	}()
-
-	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
-	eng, err := client.NewEngine(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer eng.Close()
-
-	srv, err := startUIServer(eng, hwnd, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-
-	wv, err := newWebView2Host(hwnd, srv.URL(), func(reason string) {
-		t.Logf("WebView2 async failure callback: %s", reason)
-	}, nil)
-	if err != nil {
-		t.Fatalf("newWebView2Host failed: %v", err)
-	}
-	defer wv.Close()
-
-	pPeek := user32.NewProc("PeekMessageW")
-	deadline := time.Now().Add(8 * time.Second)
-	var msg msgW
-	for time.Now().Before(deadline) {
-		wv.mu.Lock()
-		ready := wv.ready
-		failed := wv.failed
-		failErr := wv.failErr
-		wv.mu.Unlock()
-		if failed {
-			t.Fatalf("WebView2 initialization reported error: %s", failErr)
-		}
-		if ready {
-			break
-		}
-		for {
-			r, _, _ := pPeek.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1) // PM_REMOVE=1
-			if r == 0 {
-				break
-			}
-			_, _, _ = pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-			_, _, _ = pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	wv.mu.Lock()
-	ready := wv.ready
-	ctrl := wv.ctrl
-	wvPtr := wv.webview
-	wv.mu.Unlock()
-	if !ready || ctrl == 0 || wvPtr == 0 {
-		t.Fatalf("WebView2 controller did not become ready in time (ready=%v ctrl=0x%x webview=0x%x)", ready, ctrl, wvPtr)
-	}
-	wv.Resize()
-	wv.mu.Lock()
-	pfTok := wv.procFailedToken
-	wv.mu.Unlock()
-	if pfTok.Value == 0 {
-		t.Fatalf("expected non-zero EventRegistrationToken from ICoreWebView2::add_ProcessFailed (slot 25)")
-	}
-}
-
-func TestEnsureWebView2BrowserArgsAndTabScopedStatus(t *testing.T) {
-	origVal, hadOrig := os.LookupEnv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-	defer func() {
-		if hadOrig {
-			_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", origVal)
-		} else {
-			_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-		}
-	}()
-
-	_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-	ensureWebView2BrowserArgs()
-	if got := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); got != defaultWebView2BrowserArgs {
-		t.Fatalf("expected default software rendering args %q, got %q", defaultWebView2BrowserArgs, got)
-	}
-
-	// Explicit caller value must be preserved.
-	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--custom-flag")
-	ensureWebView2BrowserArgs()
-	if got := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); got != "--custom-flag" {
-		t.Fatalf("expected explicit browser args preserved, got %q", got)
-	}
-
+func TestTabScopedStatusAndAppInfo(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
 	eng, err := client.NewEngine(cfgPath)
 	if err != nil {

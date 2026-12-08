@@ -45,10 +45,7 @@ go_updates = [
     ("internal/client/engine.go", r'(var\s+Version\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2'),
     ("internal/server/server.go", r'(var\s+Version\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2'),
     ("internal/tui/upgrade.go", r'(var\s+CurrentVersion\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2'),
-    ("cmd/gft-core/main.go", r'(var\s+version\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2'),
     ("cmd/0ghost/main.go", r'(var\s+gatewayVersion\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2'),
-    ("cmd/kestrel-setup/main_windows.go", r'(var\s+Version\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2'),
-    ("cmd/kestrel-setup/main_other.go", r'(var\s+Version\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2'),
 ]
 
 for rel, pat, repl in go_updates:
@@ -63,7 +60,6 @@ plist_updates = [
     "ios/vpn/AppInfo.plist",
     "ios/vpn/TunnelInfo.plist",
     "ios/vpn/ControlInfo.plist",
-    "ios/companion/CompanionInfo.plist",
 ]
 
 for rel in plist_updates:

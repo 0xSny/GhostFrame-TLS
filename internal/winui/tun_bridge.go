@@ -3,7 +3,7 @@
 package winui
 
 // TunController abstracts the privileged Windows TUN service bridge for Kestrel Max.
-// When nil (Kestrel Pro), all TUN UI/API endpoints remain inactive.
+// When nil, all TUN UI/API endpoints remain inactive.
 type TunController interface {
 	Status() map[string]any
 	InstallService() error

@@ -5,15 +5,12 @@
 *.so
 *.dylib
 *.syso
-*.payload.zlib
 internal/wintun/wintun_*.zlib
 desktop-max/target/
 desktop-max-installer/target/
 *-linux-*
 *.tar.gz
-/gft-client-gui
 /gft-server
-/gft-core
 /0ghost
 /kestrel-server
 /kestrel-core

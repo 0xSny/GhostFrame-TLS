@@ -1,8 +1,6 @@
 //go:build ignore
 
-// Generates cmd/gft-client-gui/kestrel.ico and cmd/gft-client-gui/rsrc_windows_amd64.syso
-// containing multi-resolution Kestrel Pro icons (RT_ICON + RT_GROUP_ICON ID 1) and
-// a PerMonitorV2 DPI-aware + CommonControls v6 application manifest (RT_MANIFEST ID 1).
+// Generates desktop-max/kestrel.ico containing multi-resolution Kestrel icons.
 package main
 
 import (
@@ -602,11 +600,9 @@ const appManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 func main() {
 	sizes := []int{16, 24, 32, 48, 64, 256}
 	var frames []iconFrame
-	var entries []rsrcEntry
-	const langENUS = 0x0409
 
 	masterIcon := loadMasterIconPNG()
-	for i, sz := range sizes {
+	for _, sz := range sizes {
 		var img *image.NRGBA
 		if masterIcon != nil {
 			img = renderKestrelIconFromMaster(masterIcon, sz)
@@ -618,46 +614,12 @@ func main() {
 			panic(err)
 		}
 		frames = append(frames, iconFrame{size: sz, data: data})
-		entries = append(entries, rsrcEntry{
-			typeID: 3, // RT_ICON
-			id:     uint32(i + 1),
-			langID: langENUS,
-			data:   data,
-		})
 	}
-	entries = append(entries,
-		rsrcEntry{
-			typeID: 14, // RT_GROUP_ICON
-			id:     1,
-			langID: langENUS,
-			data:   buildGroupIconData(frames),
-		},
-		rsrcEntry{
-			typeID: 24, // RT_MANIFEST
-			id:     1,
-			langID: langENUS,
-			data:   []byte(appManifestXML),
-		},
-	)
 
 	icoBytes := buildICO(frames)
-	sysoBytes, err := buildCOFFResourceAMD64(entries)
-	if err != nil {
+	outPath := filepath.Join("desktop-max", "kestrel.ico")
+	if err := os.WriteFile(outPath, icoBytes, 0o644); err != nil {
 		panic(err)
 	}
-
-	outDir := filepath.Join("cmd", "gft-client-gui")
-	if err := os.WriteFile(filepath.Join(outDir, "kestrel.ico"), icoBytes, 0o644); err != nil {
-		panic(err)
-	}
-	if err := os.WriteFile(filepath.Join(outDir, "rsrc_windows_amd64.syso"), sysoBytes, 0o644); err != nil {
-		panic(err)
-	}
-	setupDir := filepath.Join("cmd", "kestrel-setup")
-	if st, err := os.Stat(setupDir); err == nil && st.IsDir() {
-		if err := os.WriteFile(filepath.Join(setupDir, "rsrc_windows_amd64.syso"), sysoBytes, 0o644); err != nil {
-			panic(err)
-		}
-	}
-	fmt.Printf("Generated kestrel.ico (%d bytes) and rsrc_windows_amd64.syso (%d bytes)\n", len(icoBytes), len(sysoBytes))
+	fmt.Printf("Generated %s (%d bytes)\n", outPath, len(icoBytes))
 }

@@ -34,10 +34,9 @@
 | Component | Entry Point / Packages | Key Highlights |
 | :--- | :--- | :--- |
 | **Linux Server & TUI** | `cmd/gft-server`, `internal/{server,sni,qr,tui}` | `kestrel-server` / `ksl` TUI, OTA upgrade/rollback, `ksl4://` QR sharing, SSRF guard (`198.18.0.0/15`, `100.64.0.0/10` & private ranges) |
-| **Headless CLI Core** | `cmd/gft-core`, `internal/client` | `kestrel-core` lightweight SOCKS5/HTTP daemon with `-low-mem` mode for Linux / ARM64 routers |
 | **Windows Desktop GUI (`Kestrel Max`)** | `desktop-max/`, `cmd/kestrel-max`, `cmd/kestrel-max-svc`, `desktop-max-installer/`, `internal/{winui,wininstall,wintun,tunsvc}` | Rust Direct2D/DirectWrite native GPU client + Go core (`kestrel-max-core.exe`) + Wintun L3/L4 TUN service (`kestrel-max-svc.exe`), `Kestrel-Max-Setup` installer, GitHub OTA updater (`SHA-256` + `MZ`), Registry backup |
 | **Android Client** | `android/`, `mobile/`, `internal/tunstack/` | Kotlin/Compose UI + `VpnService` + GoMobile AAR + `gVisor` L3/L4 TUN stack (`Rule \| Global \| Core`) |
-| **iOS Dual Editions** | `ios/`, `mobile/`, `internal/tunstack/` | **Kestrel Duo** (`NEPacketTunnelProvider` True TUN L3/L4 `gVisor` stack + Fake-IP persistence + iOS 18 Control Center `AudioPlaybackIntent` widget) & **Kestrel Air** (portable single-process mode) |
+| **iOS Client (`Kestrel Duo`)** | `ios/`, `mobile/`, `internal/tunstack/` | **Kestrel Duo** (`NEPacketTunnelProvider` True TUN L3/L4 `gVisor` stack + Fake-IP persistence + iOS 18 Control Center `AudioPlaybackIntent` widget) |
 | **iStoreOS / OpenWrt (`KestrelBox`)** | `cmd/0ghost`, `internal/tproxy`, `openwrt/luci-app-0ghost/` | Phicomm N1 (`linux/arm64`) `kbox` `fw4 nftables` TPROXY / `REDIRECT` fallback, Split-DNS (`:7853`), full APNIC `@cn_ipv4` set + `/etc/kbox/cn_ipv4.txt` override, `hotplug.d` + 12s watchdog, bootstrap-token/password-gated WebUI (`127.0.0.1:19080` + `/kbox/`), LuCI top-pinned `KestrelBox` panel |
 
 > Note: `gvisor.dev/gvisor` is strictly isolated inside `internal/tunstack` and `mobile` so server, Windows `Kestrel-Max` core, and `KestrelBox` builds never link `gvisor`.
@@ -58,11 +57,8 @@
 .
 ├── cmd/
 │   ├── gft-server/             # Dual-stack server & `ksl` TUI control center (`kestrel-server`)
-│   ├── gft-core/               # Headless SOCKS5/HTTP Linux/router daemon (`kestrel-core`)
 │   ├── kestrel-max/            # Windows Kestrel-Max Go core (`kestrel-max-core.exe`)
 │   ├── kestrel-max-svc/        # Windows privileged Wintun TUN service (`kestrel-max-svc.exe`)
-│   ├── gft-client-gui/         # Shared Windows icon resources & legacy WebView2 GUI
-│   ├── kestrel-setup/          # Legacy Pro setup stub
 │   └── 0ghost/                 # iStoreOS arm64 transparent side-router daemon (`kbox`) & WebUI (:19080)
 ├── desktop-max/                # Windows Kestrel-Max native Direct2D/DirectWrite GUI (Rust)
 ├── desktop-max-installer/      # Windows Kestrel-Max native installer stub (Rust)
@@ -72,12 +68,12 @@
 │   ├── netbind/                # SO_MARK, Darwin IP_BOUND_IF, RFC 7050/6052 NAT64 synthesis
 │   ├── client/                 # Engine, RuleSet, embedded APNIC CN IPv4/IPv6 CIDR, smart DNS probe, proxies
 │   ├── server/, sni/, qr/, tui/# Server outbound, non-CDN prober, QR renderer, TUI menu
-│   ├── winui/, wininstall/     # Pure-Go WebView2/Win32 UI, tray, shortcut & registry installer
+│   ├── winui/, wininstall/     # Headless loopback API server & Windows installer/registry helpers
 │   ├── tproxy/                 # Linux nftables/iptables TPROXY, Split-DNS, conflict detection
 │   └── tunstack/               # gVisor L3/L4 Netstack & persistent Fake-IP DNS (iOS Duo & Android VpnService)
 ├── mobile/                     # GoMobile bindings (`GhostMobile.xcframework` & `GhostMobile.aar`)
 ├── android/                    # Kotlin/Compose Android client (`KestrelVpnService`)
-├── ios/                        # XcodeGen specs & Swift sources (`Kestrel Duo`, `Kestrel Air`, `KestrelControlWidget`)
+├── ios/                        # XcodeGen specs & Swift sources (`Kestrel Duo`, `KestrelControlWidget`)
 ├── openwrt/luci-app-0ghost/    # iStoreOS LuCI JS view (`kbox`), procd init, ACLs & hotplug hooks
 ├── tools/
 │   ├── gen-ios-icon/           # Procedural AppIcon generator

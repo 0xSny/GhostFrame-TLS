@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,9 +25,6 @@ import (
 	"ghostframe/internal/wininstall"
 )
 
-//go:embed ui_assets/index.html
-var indexHTMLTemplate string
-
 type toastState struct {
 	Text    string `json:"text"`
 	Err     bool   `json:"err"`
@@ -46,12 +42,11 @@ type updateUIState struct {
 	CheckedAt  string                    `json:"checked_at,omitempty"`
 }
 
-// uiServer serves the Porcelain & Slate Light WebView2 UI over a strictly authenticated
-// 127.0.0.1 loopback listener and dispatches all mutating Engine calls off the Win32 UI thread.
+// uiServer serves the strictly authenticated 127.0.0.1 loopback JSON API
+// and dispatches all mutating Engine calls off the UI thread.
 type uiServer struct {
 	eng           *client.Engine
 	tunCtrl       TunController
-	htmlTemplate  string
 	autostartName string
 	autostartExe  string
 	hwnd          uintptr
@@ -138,10 +133,6 @@ func (s *uiServer) triggerQuit() {
 	}
 }
 
-func (s *uiServer) URL() string {
-	return fmt.Sprintf("http://%s/?token=%s", s.addr, s.token)
-}
-
 func (s *uiServer) Token() string {
 	return s.token
 }
@@ -150,8 +141,11 @@ func (s *uiServer) SetHWND(hwnd uintptr) {
 	s.hwnd = hwnd
 }
 
-func (s *uiServer) SetHTMLTemplate(tpl string) {
-	s.htmlTemplate = tpl
+func strVal(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
 }
 
 // StartHeadlessAPIServer starts the loopback authenticated JSON API server without
@@ -252,26 +246,6 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-
-	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		tok := r.URL.Query().Get("token")
-		if !s.tokenValid(tok) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		tpl := indexHTMLTemplate
-		if s.htmlTemplate != "" {
-			tpl = s.htmlTemplate
-		}
-		html := strings.Replace(tpl, "__KESTREL_TOKEN__", s.token, 1)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(html))
-		return
-	}
 
 	if !s.tokenValid(r.Header.Get("X-Kestrel-Token")) {
 		writeJSONError(w, http.StatusForbidden, "forbidden: invalid session token")

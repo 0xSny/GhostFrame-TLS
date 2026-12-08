@@ -26,7 +26,7 @@ fn find_rc_exe() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
-    println!("cargo:rerun-if-changed=../cmd/gft-client-gui/kestrel.ico");
+    println!("cargo:rerun-if-changed=kestrel.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -34,11 +34,7 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let ico_path = manifest_dir
-        .join("..")
-        .join("cmd")
-        .join("gft-client-gui")
-        .join("kestrel.ico");
+    let ico_path = manifest_dir.join("kestrel.ico");
     let manifest_path = manifest_dir.join("app.manifest");
 
     if !ico_path.is_file() || !manifest_path.is_file() {
