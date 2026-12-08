@@ -23,7 +23,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.21"
+var Version = "v4.2.22"
 
 type ConnState string
 
@@ -113,6 +113,7 @@ type Engine struct {
 	smartCache         *smartRouteCache
 	recentRoutes       *recentRouteRing
 	trafficTracker     *targetTrafficTracker
+	trafficStore       *trafficStore
 	directCNResolveFn  DirectCNDNSFunc
 	tunnelDNSResolveFn TunnelDNSFunc
 	fakeIPLookupMu     sync.RWMutex
@@ -174,7 +175,10 @@ type Engine struct {
 type drainingScheduler struct {
 	id        uint64
 	sched     *gft.ApexScheduler
+	nodeKey   string
 	nodeName  string
+	prevUp    uint64
+	prevDown  uint64
 	startedAt time.Time
 }
 
@@ -191,6 +195,7 @@ type ActiveStreamInfo struct {
 	Source    string `json:"source"`
 	Target    string `json:"target"`
 	Action    string `json:"action"`
+	App       string `json:"app"`
 	StartedAt int64  `json:"started_at"`
 	DurationS int64  `json:"duration_s"`
 	UpBytes   uint64 `json:"up_bytes"`
@@ -216,9 +221,11 @@ func (d *directStreamConn) RemoteTarget() string { return d.target }
 func NewEngine(cfgPath string) (*Engine, error) {
 	backupPath := ""
 	ruleDir := ""
+	trafficPath := ""
 	if cfgPath != "" {
 		ruleDir = filepath.Dir(cfgPath)
 		backupPath = filepath.Join(ruleDir, "sysproxy_backup.json")
+		trafficPath = filepath.Join(ruleDir, "traffic_stats.json")
 	}
 
 	e := &Engine{
@@ -233,6 +240,7 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		smartCache:      newSmartRouteCache(smartRouteCacheCap),
 		recentRoutes:      newRecentRouteRing(defaultRecentRouteCap),
 		trafficTracker:    newTargetTrafficTracker(),
+		trafficStore:      newTrafficStore(trafficPath),
 		activeStreams:     make(map[uint64]*trackedDataStream),
 		failoverCooldown:  60 * time.Second,
 		failoverTickLimit: 3,
@@ -299,15 +307,7 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		e.paramStore.Set(*active.Params)
 	}
 
-	var combinedRules []CustomRule
-	if cfgPath != "" {
-		rulesFile := filepath.Join(filepath.Dir(cfgPath), "rules.txt")
-		combinedRules = append(combinedRules, LoadCustomRulesFile(rulesFile)...)
-	}
-	if len(e.config.CustomRules) > 0 {
-		combinedRules = append(combinedRules, ParseCustomRules(e.config.CustomRules)...)
-	}
-	if len(combinedRules) > 0 {
+	if combinedRules := e.compileCustomRules(e.config.CustomRules); len(combinedRules) > 0 {
 		e.router.SetCustomRules(combinedRules)
 	}
 
@@ -876,11 +876,21 @@ func (e *Engine) SelectNode(idx int) error {
 	}
 	prevSched := e.sched
 	prevLink := e.activeSchedLink
+	var prevSchedUp, prevSchedDown uint64
+	if prevSched != nil {
+		_, _ = e.sampleActiveTrafficLocked()
+		prevSchedUp = e.prevUp
+		prevSchedDown = e.prevDown
+	}
 	e.sched = newSched
 	e.activeSchedLink = targetLink
 	e.state = StateConnected
 	e.lastErr = ""
 	e.pingMs = st.RTTMs
+	if e.trafficStore != nil && (st.TotalUp > 0 || st.TotalDown > 0) {
+		tk, tn := linkTrafficIdentity(targetLink)
+		e.trafficStore.Add(tk, tn, st.TotalUp, st.TotalDown)
+	}
 	e.prevUp = st.TotalUp
 	e.prevDown = st.TotalDown
 	e.switchingNode = -1
@@ -913,22 +923,18 @@ func (e *Engine) SelectNode(idx int) error {
 	}
 
 	if prevSched != nil && prevSched != newSched {
-		prevName := "previous"
-		if prevLink != nil {
-			if prevLink.Remark != "" {
-				prevName = prevLink.Remark
-			} else {
-				prevName = fmt.Sprintf("%s:%d", prevLink.Host, prevLink.Port)
-			}
+		prevKey, prevName := linkTrafficIdentity(prevLink)
+		if prevName == "" {
+			prevName = "previous"
 		}
-		e.enqueueDrainingScheduler(prevSched, prevName)
+		e.enqueueDrainingScheduler(prevSched, prevKey, prevName, prevSchedUp, prevSchedDown)
 	}
 
 	e.Logf("Losslessly switched to #%d (%s) via [%s] (RTT=%dms)", newIdx+1, targetName, st.Mode, st.RTTMs)
 	return nil
 }
 
-func (e *Engine) enqueueDrainingScheduler(old *gft.ApexScheduler, nodeName string) {
+func (e *Engine) enqueueDrainingScheduler(old *gft.ApexScheduler, nodeKey, nodeName string, prevUp, prevDown uint64) {
 	if old == nil {
 		return
 	}
@@ -939,7 +945,10 @@ func (e *Engine) enqueueDrainingScheduler(old *gft.ApexScheduler, nodeName strin
 	ds := &drainingScheduler{
 		id:        e.drainSeq.Add(1),
 		sched:     old,
+		nodeKey:   nodeKey,
 		nodeName:  nodeName,
+		prevUp:    prevUp,
+		prevDown:  prevDown,
 		startedAt: time.Now(),
 	}
 	e.drainingMu.Lock()
@@ -973,6 +982,9 @@ func (e *Engine) monitorDrainingScheduler(ds *drainingScheduler) {
 				return
 			}
 			if ds.sched.Stats().ActiveStreams <= 0 {
+				e.drainingMu.Lock()
+				e.sampleSingleDrainingLocked(ds)
+				e.drainingMu.Unlock()
 				e.removeDrainingScheduler(ds)
 				ds.sched.Close()
 				return
@@ -1023,6 +1035,7 @@ func (e *Engine) DisconnectDrainingNode(id uint64) bool {
 	kept := e.drainingScheds[:0]
 	for _, ds := range e.drainingScheds {
 		if id == 0 || ds.id == id {
+			e.sampleSingleDrainingLocked(ds)
 			toClose = append(toClose, ds)
 		} else {
 			kept = append(kept, ds)
@@ -1483,6 +1496,32 @@ func (e *Engine) RecordTargetTraffic(target string, upBytes, downBytes uint64) {
 	}
 	if alert := e.trafficTracker.Record(target, upBytes, downBytes); alert != "" {
 		e.Logf("%s", alert)
+	}
+}
+
+// RecordAppTraffic attributes proxy upload/download bytes to a local process/app.
+func (e *Engine) RecordAppTraffic(app string, upBytes, downBytes uint64) {
+	if e.trafficStore == nil {
+		return
+	}
+	e.trafficStore.AddApp(app, upBytes, downBytes)
+}
+
+func attachStreamApp(st gft.DataStream, app string) {
+	if st == nil || app == "" {
+		return
+	}
+	if setter, ok := st.(interface{ SetApp(string) }); ok {
+		setter.SetApp(app)
+	}
+}
+
+func recordBackendAppTraffic(b proxyBackend, app string, up, down uint64) {
+	if b == nil {
+		return
+	}
+	if rec, ok := b.(interface{ RecordAppTraffic(string, uint64, uint64) }); ok {
+		rec.RecordAppTraffic(app, up, down)
 	}
 }
 
@@ -3240,6 +3279,17 @@ func (e *Engine) SetHopRange(hopRange string) error {
 	return nil
 }
 
+// compileCustomRules merges <config dir>/rules.txt (evaluated first) with the configured custom rule
+// lines. Used both at startup and on every runtime update so file-based rules are never dropped;
+// a runtime update also picks up edits made to rules.txt since the last load.
+func (e *Engine) compileCustomRules(configLines []string) []CustomRule {
+	var combined []CustomRule
+	if e.cfgPath != "" {
+		combined = append(combined, LoadCustomRulesFile(filepath.Join(filepath.Dir(e.cfgPath), "rules.txt"))...)
+	}
+	return append(combined, ParseCustomRules(configLines)...)
+}
+
 // SetCustomRules updates, compiles, and persists user-defined custom routing rules.
 func (e *Engine) SetCustomRules(lines []string) error {
 	cp := make([]string, 0, len(lines))
@@ -3248,7 +3298,7 @@ func (e *Engine) SetCustomRules(lines []string) error {
 			cp = append(cp, ln)
 		}
 	}
-	parsed := ParseCustomRules(cp)
+	parsed := e.compileCustomRules(cp)
 	e.mu.Lock()
 	e.config.CustomRules = cp
 	e.router.SetCustomRules(parsed)
@@ -3632,6 +3682,7 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 	e.failoverBadTicks = 0
 	e.switchingNode = -1
 	e.switchingName = ""
+	_, _ = e.sampleActiveTrafficLocked()
 	e.prevUp = 0
 	e.prevDown = 0
 	e.curUpBps = 0
@@ -3650,6 +3701,7 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 		_ = DisableAndRestoreSystemProxyFor(e.proxyBackupPath, httpAddr)
 		e.Logf("System proxy restored cleanly")
 	}
+	e.sampleDrainingTraffic()
 	closeScheds := func() {
 		if connSched != nil {
 			connSched.Close()
@@ -3690,24 +3742,7 @@ func (e *Engine) statsLoop() {
 				e.checkSysProxyDrift()
 			}
 			e.mu.Lock()
-			var curUp, curDown uint64
-			if e.sched != nil {
-				st := e.sched.Stats()
-				curUp = st.TotalUp
-				curDown = st.TotalDown
-				if st.RTTMs > 0 {
-					e.pingMs = st.RTTMs
-				}
-			}
-			var upDelta, downDelta uint64
-			if curUp >= e.prevUp {
-				upDelta = curUp - e.prevUp
-			}
-			if curDown >= e.prevDown {
-				downDelta = curDown - e.prevDown
-			}
-			e.prevUp = curUp
-			e.prevDown = curDown
+			upDelta, downDelta := e.sampleActiveTrafficLocked()
 			e.curUpBps = upDelta
 			e.curDownBps = downDelta
 
@@ -3718,6 +3753,10 @@ func (e *Engine) statsLoop() {
 				e.history = append(e.history, pt)
 			}
 			e.mu.Unlock()
+			e.sampleDrainingTraffic()
+			if e.trafficStore != nil {
+				_ = e.trafficStore.MaybePeriodicFlush()
+			}
 			if tickCount%5 == 0 {
 				e.evaluateAutoFailoverTick(time.Now())
 			}
@@ -3735,6 +3774,9 @@ func (e *Engine) registerTrackedStream(ts *trackedDataStream, initUp uint64) *tr
 	}
 	if initUp > 0 {
 		ts.upBytes.Add(initUp)
+	}
+	if e.trafficTracker != nil && ts.target != "" {
+		e.trafficTracker.RecordHit(ts.target)
 	}
 	e.activeStreamsMu.Lock()
 	if e.activeStreams == nil {
@@ -3771,6 +3813,7 @@ func (e *Engine) ActiveStreams() []ActiveStreamInfo {
 			Source:    ts.source,
 			Target:    ts.target,
 			Action:    ts.action,
+			App:       ts.App(),
 			StartedAt: ts.startedAt.Unix(),
 			DurationS: dur,
 			UpBytes:   ts.upBytes.Load(),
@@ -4607,5 +4650,126 @@ func (e *Engine) Close() {
 	}
 	e.closePortBindings()
 	e.disconnectWithWait(1200 * time.Millisecond)
+	_ = e.FlushTrafficStats()
 	_, _ = e.RecoverSystemProxyIfDirty()
+}
+
+func linkTrafficIdentity(l *gft.Link) (key, name string) {
+	if l == nil {
+		return "", ""
+	}
+	host := strings.TrimSpace(l.Host)
+	if host != "" || l.Port > 0 {
+		key = fmt.Sprintf("%s:%d", host, l.Port)
+	}
+	name = strings.TrimSpace(l.Remark)
+	if name == "" {
+		name = key
+	}
+	return key, name
+}
+
+func (e *Engine) sampleActiveTrafficLocked() (upDelta, downDelta uint64) {
+	if e.sched == nil {
+		return 0, 0
+	}
+	st := e.sched.Stats()
+	curUp := st.TotalUp
+	curDown := st.TotalDown
+	if st.RTTMs > 0 {
+		e.pingMs = st.RTTMs
+	}
+	if curUp >= e.prevUp {
+		upDelta = curUp - e.prevUp
+	} else {
+		upDelta = curUp
+	}
+	if curDown >= e.prevDown {
+		downDelta = curDown - e.prevDown
+	} else {
+		downDelta = curDown
+	}
+	e.prevUp = curUp
+	e.prevDown = curDown
+	if e.trafficStore != nil && (upDelta > 0 || downDelta > 0) {
+		nk, nn := linkTrafficIdentity(e.activeSchedLink)
+		e.trafficStore.Add(nk, nn, upDelta, downDelta)
+	}
+	return upDelta, downDelta
+}
+
+func (e *Engine) sampleSingleDrainingLocked(ds *drainingScheduler) {
+	if ds == nil || ds.sched == nil {
+		return
+	}
+	st := ds.sched.Stats()
+	var upDelta, downDelta uint64
+	if st.TotalUp >= ds.prevUp {
+		upDelta = st.TotalUp - ds.prevUp
+	} else {
+		upDelta = st.TotalUp
+	}
+	if st.TotalDown >= ds.prevDown {
+		downDelta = st.TotalDown - ds.prevDown
+	} else {
+		downDelta = st.TotalDown
+	}
+	ds.prevUp = st.TotalUp
+	ds.prevDown = st.TotalDown
+	if e.trafficStore != nil && (upDelta > 0 || downDelta > 0) {
+		e.trafficStore.Add(ds.nodeKey, ds.nodeName, upDelta, downDelta)
+	}
+}
+
+func (e *Engine) sampleDrainingTraffic() {
+	e.drainingMu.Lock()
+	for _, ds := range e.drainingScheds {
+		e.sampleSingleDrainingLocked(ds)
+	}
+	e.drainingMu.Unlock()
+}
+
+// TrafficOverview returns compact today/week/month/all-time persistent traffic totals.
+func (e *Engine) TrafficOverview() TrafficOverview {
+	if e.trafficStore == nil {
+		return TrafficOverview{}
+	}
+	return e.trafficStore.Overview()
+}
+
+// TrafficStatsSnapshot returns full daily/weekly/monthly/per-node persistent traffic stats.
+func (e *Engine) TrafficStatsSnapshot() TrafficStatsSnapshot {
+	if e.trafficStore == nil {
+		return TrafficStatsSnapshot{}
+	}
+	e.mu.RLock()
+	liveNames := make(map[string]string, len(e.config.Nodes))
+	for _, n := range e.config.Nodes {
+		nk, nn := linkTrafficIdentity(n)
+		if nk != "" && nn != "" {
+			liveNames[nk] = nn
+		}
+	}
+	e.mu.RUnlock()
+	return e.trafficStore.Snapshot(liveNames)
+}
+
+// FlushTrafficStats samples any pending in-flight deltas and persists dirty stats to disk.
+func (e *Engine) FlushTrafficStats() error {
+	e.mu.Lock()
+	_, _ = e.sampleActiveTrafficLocked()
+	e.mu.Unlock()
+	e.sampleDrainingTraffic()
+	if e.trafficStore == nil {
+		return nil
+	}
+	return e.trafficStore.Flush()
+}
+
+// ResetTrafficStats clears all persistent and in-memory historical traffic statistics.
+func (e *Engine) ResetTrafficStats() error {
+	if e.trafficStore == nil {
+		return nil
+	}
+	return e.trafficStore.Reset()
 }

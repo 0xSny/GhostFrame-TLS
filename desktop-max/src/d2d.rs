@@ -994,4 +994,112 @@ impl D2DRenderer {
             }
         }
     }
+
+    pub fn draw_traffic_bars(
+        &self,
+        r: FRect,
+        items: &[(String, u64, u64)],
+        p: &Palette,
+    ) {
+        self.fill_rounded(r, 10.0, p.surface_sub);
+        self.stroke_rounded(r, 10.0, 1.0, p.border);
+
+        let plot_top = r.y + 26.0;
+        let plot_bot = r.y + r.h - 22.0;
+        let plot_h = (plot_bot - plot_top).max(16.0);
+
+        for i in 1..=3 {
+            let y = plot_top + plot_h * (i as f32 / 4.0);
+            self.draw_line(r.x + 12.0, y, r.x + r.w - 12.0, y, 1.0, p.border_soft);
+        }
+
+        let mut peak: u64 = 0;
+        for &(_, up, down) in items {
+            let tot = up.saturating_add(down);
+            if tot > peak {
+                peak = tot;
+            }
+        }
+        self.draw_text(
+            &format!("峰值 {}", crate::theme::fmt_bytes(peak)),
+            FRect::new(r.x + 12.0, r.y + 5.0, 180.0, 18.0),
+            TextKind::Small,
+            p.text_muted,
+            AlignH::Left,
+            false,
+        );
+        self.draw_circle_dot(r.x + r.w - 118.0, r.y + 13.0, 3.2, p.brand);
+        self.draw_text(
+            "下行",
+            FRect::new(r.x + r.w - 112.0, r.y + 5.0, 36.0, 18.0),
+            TextKind::Small,
+            p.text_sub,
+            AlignH::Left,
+            false,
+        );
+        self.draw_circle_dot(r.x + r.w - 64.0, r.y + 13.0, 3.2, p.green);
+        self.draw_text(
+            "上行",
+            FRect::new(r.x + r.w - 58.0, r.y + 5.0, 44.0, 18.0),
+            TextKind::Small,
+            p.text_sub,
+            AlignH::Left,
+            false,
+        );
+
+        if items.is_empty() {
+            return;
+        }
+        let n = items.len() as f32;
+        let inner_x = r.x + 14.0;
+        let inner_w = (r.w - 28.0).max(20.0);
+        let slot_w = inner_w / n;
+        let bar_w = (slot_w * 0.52).clamp(6.0, 28.0);
+        let scale_max = (peak as f64).max(1024.0) * 1.1;
+
+        for (idx, (lbl, up, down)) in items.iter().enumerate() {
+            let cx = inner_x + (idx as f32 + 0.5) * slot_w;
+            let bx = cx - bar_w * 0.5;
+            let tot = up.saturating_add(*down);
+
+            if tot == 0 {
+                self.fill_rounded(FRect::new(bx, plot_bot - 2.0, bar_w, 2.0), 1.0, p.border);
+            } else {
+                let total_h = ((tot as f64 / scale_max) * plot_h as f64) as f32;
+                let total_h = total_h.clamp(3.0, plot_h);
+                let down_h = if *down > 0 {
+                    (total_h * (*down as f64 / tot as f64) as f32).max(if *up > 0 { 2.0 } else { total_h })
+                } else {
+                    0.0
+                };
+                let up_h = (total_h - down_h).max(if *up > 0 { 2.0 } else { 0.0 });
+                let down_h = (total_h - up_h).max(0.0);
+
+                if down_h > 0.5 {
+                    self.fill_rounded(
+                        FRect::new(bx, plot_bot - down_h, bar_w, down_h),
+                        2.5,
+                        p.brand,
+                    );
+                }
+                if up_h > 0.5 {
+                    self.fill_rounded(
+                        FRect::new(bx, plot_bot - down_h - up_h, bar_w, up_h),
+                        2.5,
+                        p.green,
+                    );
+                }
+            }
+
+            let lw = slot_w.max(36.0);
+            self.draw_text(
+                lbl,
+                FRect::new(cx - lw * 0.5, plot_bot + 2.0, lw, 16.0),
+                TextKind::Small,
+                p.text_muted,
+                AlignH::Center,
+                true,
+            );
+        }
+    }
 }

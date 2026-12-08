@@ -399,6 +399,16 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleTunServiceUninstall)
 	case "/api/tun/settings":
 		s.requirePost(w, r, s.handleTunSettings)
+	case "/api/traffic/stats":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleTrafficStats(w, r)
+	case "/api/traffic/flush":
+		s.requirePost(w, r, s.handleTrafficFlush)
+	case "/api/traffic/reset":
+		s.requirePost(w, r, s.handleTrafficReset)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found")
 	}
@@ -433,8 +443,10 @@ func decodeJSON(r *http.Request, dst any) error {
 func (s *uiServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	tab := r.URL.Query().Get("tab")
 	st := s.eng.StatusForTab(tab)
+	st["traffic_overview"] = s.eng.TrafficOverview()
 	if tab == "routes" {
 		st["top_uploads"] = s.eng.TopUploadTargets(20)
+		st["traffic_stats"] = s.eng.TrafficStatsSnapshot()
 		st["logs"] = s.eng.Logs()
 	}
 	st["rules_updating"] = s.rulesUpdate.Load()
@@ -1831,7 +1843,29 @@ func (s *uiServer) handlePowerWake(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 
+func (s *uiServer) handleTrafficStats(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.eng.TrafficStatsSnapshot())
+}
+
+func (s *uiServer) handleTrafficFlush(w http.ResponseWriter, _ *http.Request) {
+	if err := s.eng.FlushTrafficStats(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "写入流量统计失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handleTrafficReset(w http.ResponseWriter, _ *http.Request) {
+	if err := s.eng.ResetTrafficStats(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "清空流量统计失败: "+err.Error())
+		return
+	}
+	s.setToastSuccess("历史流量统计已清空")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *uiServer) handleAppQuit(w http.ResponseWriter, _ *http.Request) {
+	_ = s.eng.FlushTrafficStats()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	go func() {
 		time.Sleep(40 * time.Millisecond)

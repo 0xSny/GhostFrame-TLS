@@ -50,6 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_APP_TRAY: u32 = 0x8002;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const PBT_APMSUSPEND: u32 = 0x0004;
 const TIMER_REPAINT: usize = 1;
 
 const CMD_OPEN: u32 = 1001;
@@ -610,7 +611,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_POWERBROADCAST => {
             let ev = wparam.0 as u32;
-            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+            if ev == PBT_APMSUSPEND {
+                if let Ok(app) = (*ptr).try_borrow() {
+                    app.client.flush_traffic_sync();
+                }
+            } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 if let Ok(app) = (*ptr).try_borrow() {
                     app.client.post_empty("/api/power/wake");
                 }
@@ -618,11 +623,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(1);
         }
         WM_QUERYENDSESSION => {
+            if let Ok(app) = (*ptr).try_borrow() {
+                app.client.flush_traffic_sync();
+            }
             return LRESULT(1);
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                    app.client.flush_traffic_sync();
                     app.force_quit = true;
                 }
                 let _ = DestroyWindow(hwnd);

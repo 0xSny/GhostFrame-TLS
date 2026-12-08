@@ -47,7 +47,7 @@ type ipRange struct {
 // Router classifies destinations without triggering local DNS lookups for domains.
 type Router struct {
 	cnRanges        []ipRange
-	cnIPv6          []ipv6Range
+	cnIPv6          []ipv6Span
 	lanSuffixMap    map[string]string
 	proxySuffixMap  map[string]string
 	directSuffixMap map[string]string
@@ -175,7 +175,7 @@ func NewRouterWithDataDir(dataDir string) *Router {
 
 	r := &Router{
 		cnRanges:        merged,
-		cnIPv6:          appendBuiltinCNIPv6Ranges(nil),
+		cnIPv6:          buildIPv6Spans(appendBuiltinCNIPv6Ranges(nil)),
 		lanSuffixMap:    lanMap,
 		proxySuffixMap:  proxyMap,
 		directSuffixMap: directMap,
@@ -325,12 +325,35 @@ func (r *Router) isDirectIPv6(ip net.IP) bool {
 	if ip16 == nil || ip.To4() != nil {
 		return false
 	}
-	for _, n := range r.cnIPv6 {
-		if n.contains(ip16) {
-			return true
+	return containsIPv6(r.cnIPv6, ip16)
+}
+
+// lookupSuffixMapsMostSpecific walks hostLower from the full name up through its parent suffixes
+// and returns the first level found in either map (Proxy wins only on an exact-level tie).
+func lookupSuffixMapsMostSpecific(hostLower string, proxyM, directM map[string]string) (RouteAction, string, bool) {
+	if hostLower == "" {
+		return ActionProxy, "", false
+	}
+	check := func(suffix string) (RouteAction, string, bool) {
+		if tag, ok := proxyM[suffix]; ok {
+			return ActionProxy, tag, true
+		}
+		if tag, ok := directM[suffix]; ok {
+			return ActionDirect, tag, true
+		}
+		return ActionProxy, "", false
+	}
+	if act, tag, ok := check(hostLower); ok {
+		return act, tag, true
+	}
+	for i := 0; i < len(hostLower); i++ {
+		if hostLower[i] == '.' && i+1 < len(hostLower) {
+			if act, tag, ok := check(hostLower[i+1:]); ok {
+				return act, tag, true
+			}
 		}
 	}
-	return false
+	return ActionProxy, "", false
 }
 
 func lookupSuffixMap(hostLower string, m map[string]string) (string, bool) {
@@ -488,24 +511,24 @@ func (r *Router) evaluateStatic(mode RouteMode, hostport string) (act RouteActio
 		if r.BlockStunBypass() && isStunBypassHost(hostLower) {
 			return ActionProxy, "proxy:block-stun", false
 		}
-		// Evaluate curated Proxy & Direct overrides before 100K compact hash tables.
-		if tag, ok := lookupSuffixMap(hostLower, r.proxySuffixMap); ok {
-			return ActionProxy, tag, false
-		}
-		if tag, ok := lookupSuffixMap(hostLower, r.directSuffixMap); ok {
-			return ActionDirect, tag, false
+		// Curated Proxy & Direct overrides are evaluated before the 100K compact hash tables. Within
+		// each tier the most specific matching suffix wins, so a narrower Direct entry is never
+		// shadowed by a broader Proxy parent (and vice versa).
+		if act, tag, ok := lookupSuffixMapsMostSpecific(hostLower, r.proxySuffixMap, r.directSuffixMap); ok {
+			return act, tag, false
 		}
 		if b := r.compact.Load(); b != nil {
-			if b.ContainsProxySuffix(hostLower) {
-				return ActionProxy, "proxy:ruleset", false
-			}
-			if strings.HasSuffix(hostLower, ".cn") {
-				return ActionDirect, "direct:cn", false
-			}
-			if b.ContainsDirectSuffix(hostLower) {
+			if act, ok := b.MatchMostSpecific(hostLower); ok {
+				if act == ActionProxy {
+					return ActionProxy, "proxy:ruleset", false
+				}
+				if strings.HasSuffix(hostLower, ".cn") {
+					return ActionDirect, "direct:cn", false
+				}
 				return ActionDirect, "direct:cn-ruleset", false
 			}
-		} else if strings.HasSuffix(hostLower, ".cn") {
+		}
+		if strings.HasSuffix(hostLower, ".cn") {
 			return ActionDirect, "direct:cn", false
 		}
 		// Unknown hostname: caller runs Tunnel-First GeoIP pre-probe or falls back directly to proxy.

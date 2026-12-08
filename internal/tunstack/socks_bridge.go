@@ -15,6 +15,7 @@ import (
 
 	"ghostframe/internal/gft"
 	"ghostframe/internal/netbind"
+	"ghostframe/internal/procinfo"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -475,7 +476,8 @@ func (b *Bridge) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	b.tcpConns.Add(1)
-	go b.relayTCP(conn, id.LocalAddress, id.LocalPort)
+	appName := procinfo.LookupTCP(net.IP(id.RemoteAddress.AsSlice()), id.RemotePort)
+	go b.relayTCP(conn, id.LocalAddress, id.LocalPort, appName)
 }
 
 func (b *Bridge) handleTCPDNS(conn *gonet.TCPConn) {
@@ -512,12 +514,12 @@ func (b *Bridge) handleTCPDNS(conn *gonet.TCPConn) {
 	}
 }
 
-func (b *Bridge) relayTCP(conn *gonet.TCPConn, dstAddr tcpip.Address, dstPort uint16) {
+func (b *Bridge) relayTCP(conn *gonet.TCPConn, dstAddr tcpip.Address, dstPort uint16, appName string) {
 	defer b.activeTCP.Add(-1)
-	b.relayTCPConn(conn, net.IP(dstAddr.AsSlice()), dstPort)
+	b.relayTCPConn(conn, net.IP(dstAddr.AsSlice()), dstPort, appName)
 }
 
-func (b *Bridge) relayTCPConn(conn net.Conn, dstIP net.IP, dstPort uint16) {
+func (b *Bridge) relayTCPConn(conn net.Conn, dstIP net.IP, dstPort uint16, appName string) {
 	defer conn.Close()
 
 	target, isFake, hitFakeRange := b.resolveDestination(dstIP, dstPort)
@@ -540,7 +542,7 @@ func (b *Bridge) relayTCPConn(conn net.Conn, dstIP net.IP, dstPort uint16) {
 	if upstream == "" {
 		return
 	}
-	socksConn, err := dialSOCKS5TCP(b.ctx, upstream, target)
+	socksConn, err := dialSOCKS5TCP(b.ctx, upstream, target, appName)
 	if err != nil {
 		return
 	}
@@ -602,7 +604,8 @@ func (b *Bridge) handleUDP(r *udp.ForwarderRequest) bool {
 	}
 	conn := gonet.NewUDPConn(&wq, ep)
 	b.udpConns.Add(1)
-	go b.relayUDP(conn, id.LocalAddress, id.LocalPort)
+	appName := procinfo.LookupUDP(dstIP, id.RemotePort)
+	go b.relayUDP(conn, id.LocalAddress, id.LocalPort, appName)
 	return true
 }
 
@@ -623,7 +626,7 @@ func (b *Bridge) handleUDPDNS(conn *gonet.UDPConn) {
 	}
 }
 
-func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort uint16) {
+func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort uint16, appName string) {
 	defer b.activeUDP.Add(-1)
 	defer conn.Close()
 
@@ -636,7 +639,7 @@ func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort ui
 		return
 	}
 
-	ctrlConn, relayAddr, err := dialSOCKS5UDPAssociate(b.ctx, upstream)
+	ctrlConn, relayAddr, err := dialSOCKS5UDPAssociate(b.ctx, upstream, appName)
 	if err != nil {
 		return
 	}
@@ -730,14 +733,14 @@ func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort ui
 	<-done
 }
 
-func dialSOCKS5TCP(ctx context.Context, upstream, target string) (net.Conn, error) {
+func dialSOCKS5TCP(ctx context.Context, upstream, target, appName string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 5 * time.Second}
 	c, err := d.DialContext(ctx, "tcp", upstream)
 	if err != nil {
 		return nil, err
 	}
 	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
-	if err := socks5Handshake(c); err != nil {
+	if err := socks5Handshake(c, appName); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
@@ -761,14 +764,14 @@ func dialSOCKS5TCP(ctx context.Context, upstream, target string) (net.Conn, erro
 	return c, nil
 }
 
-func dialSOCKS5UDPAssociate(ctx context.Context, upstream string) (net.Conn, *net.UDPAddr, error) {
+func dialSOCKS5UDPAssociate(ctx context.Context, upstream, appName string) (net.Conn, *net.UDPAddr, error) {
 	d := net.Dialer{Timeout: 5 * time.Second}
 	c, err := d.DialContext(ctx, "tcp", upstream)
 	if err != nil {
 		return nil, nil, err
 	}
 	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
-	if err := socks5Handshake(c); err != nil {
+	if err := socks5Handshake(c, appName); err != nil {
 		_ = c.Close()
 		return nil, nil, err
 	}
@@ -839,16 +842,72 @@ func dialSOCKS5UDPAssociate(ctx context.Context, upstream string) (net.Conn, *ne
 	return c, &net.UDPAddr{IP: ip, Port: port}, nil
 }
 
-func socks5Handshake(c net.Conn) error {
-	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+func cleanAppAttr(appName string) string {
+	appName = strings.TrimSpace(appName)
+	if appName == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(appName))
+	for i := 0; i < len(appName) && b.Len() < 120; i++ {
+		ch := appName[i]
+		if ch >= 0x20 && ch != 0x7F {
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
+}
+
+func socks5Handshake(c net.Conn, appName string) error {
+	cleanApp := cleanAppAttr(appName)
+	if cleanApp == "" {
+		if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			return err
+		}
+		var resp [2]byte
+		if _, err := io.ReadFull(c, resp[:]); err != nil {
+			return err
+		}
+		if resp[0] != 0x05 || resp[1] != 0x00 {
+			return fmt.Errorf("socks5 auth rejected: %v", resp)
+		}
+		return nil
+	}
+
+	if _, err := c.Write([]byte{0x05, 0x02, 0x81, 0x00}); err != nil {
 		return err
 	}
 	var resp [2]byte
 	if _, err := io.ReadFull(c, resp[:]); err != nil {
 		return err
 	}
-	if resp[0] != 0x05 || resp[1] != 0x00 {
+	if resp[0] != 0x05 {
+		return fmt.Errorf("socks5 auth invalid version: %v", resp)
+	}
+	if resp[1] == 0x00 {
+		return nil
+	}
+	if resp[1] != 0x81 {
 		return fmt.Errorf("socks5 auth rejected: %v", resp)
+	}
+	user := "ksl-app:" + cleanApp
+	if len(user) > 255 {
+		user = user[:255]
+	}
+	authReq := make([]byte, 3+len(user))
+	authReq[0] = 0x01
+	authReq[1] = byte(len(user))
+	copy(authReq[2:], user)
+	authReq[2+len(user)] = 0x00
+	if _, err := c.Write(authReq); err != nil {
+		return err
+	}
+	var authResp [2]byte
+	if _, err := io.ReadFull(c, authResp[:]); err != nil {
+		return err
+	}
+	if authResp[1] != 0x00 {
+		return fmt.Errorf("socks5 user/pass auth rejected: %v", authResp)
 	}
 	return nil
 }

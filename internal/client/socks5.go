@@ -7,11 +7,13 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"ghostframe/internal/gft"
 	"ghostframe/internal/netbind"
+	"ghostframe/internal/procinfo"
 )
 
 // SOCKS5Server handles SOCKS5 CONNECT (0x01) and UDP ASSOCIATE (0x03) requests.
@@ -147,18 +149,62 @@ func (s *SOCKS5Server) handleConn(c net.Conn) {
 		return
 	}
 	hasNoAuth := false
+	hasKslAppAttr := false
 	for _, m := range methods {
 		if m == 0x00 {
 			hasNoAuth = true
-			break
+		} else if m == 0x81 {
+			hasKslAppAttr = true
 		}
 	}
-	if !hasNoAuth {
+	isLoopback := isLoopbackRemote(c.RemoteAddr())
+	var appName string
+	if isLoopback && hasKslAppAttr {
+		if _, err := c.Write([]byte{0x05, 0x81}); err != nil {
+			return
+		}
+		var uver [2]byte
+		if _, err := io.ReadFull(c, uver[:]); err != nil || uver[0] != 0x01 {
+			_, _ = c.Write([]byte{0x01, 0x01})
+			return
+		}
+		ubuf := make([]byte, uver[1])
+		if _, err := io.ReadFull(c, ubuf); err != nil {
+			_, _ = c.Write([]byte{0x01, 0x01})
+			return
+		}
+		var plen [1]byte
+		if _, err := io.ReadFull(c, plen[:]); err != nil {
+			_, _ = c.Write([]byte{0x01, 0x01})
+			return
+		}
+		if plen[0] > 0 {
+			pbuf := make([]byte, plen[0])
+			if _, err := io.ReadFull(c, pbuf); err != nil {
+				_, _ = c.Write([]byte{0x01, 0x01})
+				return
+			}
+		}
+		if _, err := c.Write([]byte{0x01, 0x00}); err != nil {
+			return
+		}
+		uname := string(ubuf)
+		if strings.HasPrefix(uname, "ksl-app:") {
+			appName = strings.TrimSpace(strings.TrimPrefix(uname, "ksl-app:"))
+		}
+	} else if hasNoAuth {
+		if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+			return
+		}
+	} else {
 		_, _ = c.Write([]byte{0x05, 0xFF})
 		return
 	}
-	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
-		return
+
+	if appName == "" && isLoopback {
+		if ra, ok := c.RemoteAddr().(*net.TCPAddr); ok && ra.Port > 0 {
+			appName = procinfo.LookupTCP(ra.IP, uint16(ra.Port))
+		}
 	}
 
 	var reqHead [4]byte
@@ -194,6 +240,7 @@ func (s *SOCKS5Server) handleConn(c net.Conn) {
 			return
 		}
 		defer st.Close()
+		attachStreamApp(st, appName)
 
 		if !ackSent {
 			if err := sendOK(); err != nil {
@@ -204,14 +251,14 @@ func (s *SOCKS5Server) handleConn(c net.Conn) {
 		gft.Relay(st, c, relayIdleTimeout())
 
 	case 0x03: // UDP ASSOCIATE (RFC 1928)
-		s.handleUDPAssociate(c)
+		s.handleUDPAssociate(c, appName)
 
 	default:
 		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 	}
 }
 
-func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
+func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn, appName string) {
 	if !s.engine.IsConnected() {
 		_, _ = ctrl.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -286,7 +333,7 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 		}
 	}()
 
-	sendBackToClient := func(srcTarget string, payload []byte) {
+	sendBackToClient := func(srcTarget string, payload []byte, isProxy bool) {
 		clientAddrMu.RLock()
 		ca := clientAddr
 		clientAddrMu.RUnlock()
@@ -303,6 +350,9 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 		copy(pkt[3+len(ab):], payload)
 		if _, werr := udpConn.WriteTo(pkt, ca); werr == nil && len(payload) > 0 {
 			s.engine.RecordTargetTraffic(srcTarget, 0, uint64(len(payload)))
+			if isProxy {
+				recordBackendAppTraffic(s.engine, appName, 0, uint64(len(payload)))
+			}
 		}
 	}
 
@@ -343,7 +393,7 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 						assocMu.Unlock()
 						return
 					}
-					sendBackToClient(pkt.Target, pkt.Data)
+					sendBackToClient(pkt.Target, pkt.Data, true)
 				}
 			}
 		}(a)
@@ -370,7 +420,7 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 					if derr != nil {
 						return
 					}
-					sendBackToClient(da.String(), dbuf[:dn])
+					sendBackToClient(da.String(), dbuf[:dn], false)
 				}
 			}()
 			return pc, nil
@@ -391,13 +441,14 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 				if derr != nil {
 					return
 				}
-				sendBackToClient(da.String(), dbuf[:dn])
+				sendBackToClient(da.String(), dbuf[:dn], false)
 			}
 		}()
 		return pc, nil
 	}
 
 	buf := make([]byte, 64*1024)
+	udpRoutes := make(map[string]udpRouteEntry, 16) // per-association; only touched by this loop
 	for {
 		n, fromAddr, err := udpConn.ReadFrom(buf)
 		if err != nil {
@@ -418,29 +469,22 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 			s.engine.logAntiLoopThrottled("UDP", target)
 			continue
 		}
-		act, resolvedTarget, reason := s.engine.DecideSmartRoute(target, target)
-		if act == ActionReject {
-			if reason == "anti-loop:node-host" {
-				s.engine.logAntiLoopThrottled("UDP", target)
+		rt, cached := udpRoutes[target]
+		if !cached || time.Since(rt.at) > udpRouteCacheTTL {
+			var ok bool
+			if rt, ok = s.decideUDPRoute(target); !ok {
+				continue // transient failure: not cached, retried on the next datagram
 			}
+			if len(udpRoutes) >= udpRouteCacheMax {
+				clear(udpRoutes)
+			}
+			udpRoutes[target] = rt
+		}
+		if rt.act == ActionReject {
 			continue
 		}
-		if act == ActionDirect {
-			recovered, rerr := s.engine.RecoverFakeIPTarget(resolvedTarget)
-			if rerr != nil {
-				continue
-			}
-			allowV6 := s.engine.IPv6Enabled() || netbind.IsPureIPv6Physical()
-			dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, uaDst, err := netbind.ResolveDirectUDPAddr(dctx, recovered, allowV6)
-			dcancel()
-			if err != nil || uaDst == nil || uaDst.IP == nil || netbind.IsFakeIP(uaDst.IP) {
-				continue
-			}
-			isV6 := uaDst.IP.To4() == nil
-			if isV6 && !allowV6 {
-				continue
-			}
+		if rt.act == ActionDirect {
+			uaDst, isV6 := rt.dst, rt.dst.IP.To4() == nil
 			pc, err := ensureDirectUDP(isV6)
 			if err != nil {
 				continue
@@ -455,8 +499,55 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn) {
 			}
 			if serr := a.SendTo(target, payload); serr == nil && len(payload) > 0 {
 				s.engine.RecordTargetTraffic(target, uint64(len(payload)), 0)
+				recordBackendAppTraffic(s.engine, appName, uint64(len(payload)), 0)
 			}
 		}
+	}
+}
+
+const (
+	// udpRouteCacheTTL bounds how long a UDP association reuses a per-target routing decision
+	// (and resolved direct address) before re-evaluating rules, instead of deciding per datagram.
+	udpRouteCacheTTL = 30 * time.Second
+	udpRouteCacheMax = 512
+)
+
+type udpRouteEntry struct {
+	act RouteAction
+	dst *net.UDPAddr // resolved physical destination when act == ActionDirect
+	at  time.Time
+}
+
+// decideUDPRoute classifies a SOCKS5 UDP target once and, for direct targets, resolves the physical
+// destination. ok is false for transient failures that must not be cached.
+func (s *SOCKS5Server) decideUDPRoute(target string) (rt udpRouteEntry, ok bool) {
+	act, resolvedTarget, reason := s.engine.DecideSmartRoute(target, target)
+	rt = udpRouteEntry{act: act, at: time.Now()}
+	switch act {
+	case ActionReject:
+		if reason == "anti-loop:node-host" {
+			s.engine.logAntiLoopThrottled("UDP", target)
+		}
+		return rt, true
+	case ActionDirect:
+		recovered, rerr := s.engine.RecoverFakeIPTarget(resolvedTarget)
+		if rerr != nil {
+			return rt, false
+		}
+		allowV6 := s.engine.IPv6Enabled() || netbind.IsPureIPv6Physical()
+		dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, uaDst, err := netbind.ResolveDirectUDPAddr(dctx, recovered, allowV6)
+		dcancel()
+		if err != nil || uaDst == nil || uaDst.IP == nil || netbind.IsFakeIP(uaDst.IP) {
+			return rt, false
+		}
+		if uaDst.IP.To4() == nil && !allowV6 {
+			return rt, false
+		}
+		rt.dst = uaDst
+		return rt, true
+	default:
+		return rt, true
 	}
 }
 

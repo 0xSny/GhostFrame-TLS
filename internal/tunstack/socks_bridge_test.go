@@ -145,7 +145,7 @@ func TestDialSOCKS5TCPDomainName(t *testing.T) {
 	}
 	defer b.Close()
 
-	conn, err := dialSOCKS5TCP(b.ctx, ln.Addr().String(), "example.com:443")
+	conn, err := dialSOCKS5TCP(b.ctx, ln.Addr().String(), "example.com:443", "")
 	if err != nil {
 		t.Fatalf("dialSOCKS5TCP: %v", err)
 	}

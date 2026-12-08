@@ -75,17 +75,23 @@ impl Palette {
 }
 
 pub fn fmt_bytes(n: u64) -> String {
-    fmt_bytes_f32(n as f32)
+    fmt_bytes_f64(n as f64)
 }
 
 pub fn fmt_bytes_f32(n: f32) -> String {
+    fmt_bytes_f64(n as f64)
+}
+
+pub fn fmt_bytes_f64(n: f64) -> String {
     if n < 1024.0 {
         format!("{:.0} B", n)
     } else if n < 1_048_576.0 {
         format!("{:.1} KB", n / 1024.0)
     } else if n < 1_073_741_824.0 {
         format!("{:.2} MB", n / 1_048_576.0)
-    } else {
+    } else if n < 1_099_511_627_776.0 {
         format!("{:.2} GB", n / 1_073_741_824.0)
+    } else {
+        format!("{:.2} TB", n / 1_099_511_627_776.0)
     }
 }

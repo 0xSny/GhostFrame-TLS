@@ -1384,7 +1384,8 @@ func TestTopUploadTargetsJSONSerialization(t *testing.T) {
 	if heavy["target"] != "heavy.example.com:443" {
 		t.Fatalf("expected heavy target first, got %v", heavy)
 	}
-	if uint64(heavy["total_up"].(float64)) != threshold+512 ||
+	if uint64(heavy["hits"].(float64)) != 1 ||
+		uint64(heavy["total_up"].(float64)) != threshold+512 ||
 		uint64(heavy["total_down"].(float64)) != 4096 ||
 		uint64(heavy["window_10s_up"].(float64)) != threshold+512 ||
 		heavy["high_upload"] != true {
@@ -1393,6 +1394,7 @@ func TestTopUploadTargetsJSONSerialization(t *testing.T) {
 
 	light := decoded[1]
 	if light["target"] != "light.example.com:443" ||
+		uint64(light["hits"].(float64)) != 1 ||
 		uint64(light["window_10s_up"].(float64)) != 1024 ||
 		light["high_upload"] != false {
 		t.Fatalf("unexpected light TargetTrafficStat JSON fields: %v", light)

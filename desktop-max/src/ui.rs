@@ -26,9 +26,27 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SubRoute {
     Streams,
+    Stats,
     Top,
     Rules,
     Logs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrafficViewMode {
+    Daily,
+    Weekly,
+    Monthly,
+    Nodes,
+    Apps,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrafficNodeScope {
+    Today,
+    Week,
+    Month,
+    All,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -85,6 +103,11 @@ pub enum Action {
     CopyResidential(String),
     DeleteResidential(String),
     SetSubRoute(SubRoute),
+    SetTrafficView(TrafficViewMode),
+    SetTrafficNodeScope(TrafficNodeScope),
+    FlushTrafficStats,
+    ResetTrafficStats,
+    OpenTrafficStats,
     UpdateRules,
     EditRulesModal,
     AppendRuleClip,
@@ -123,6 +146,9 @@ pub struct UIState {
     pub confirm_delete_group: Option<(String, Instant)>,
     pub confirm_delete_res: Option<(String, Instant)>,
     pub res_check_modal: Option<String>,
+    pub traffic_view: TrafficViewMode,
+    pub traffic_node_scope: TrafficNodeScope,
+    pub confirm_reset_traffic: Option<Instant>,
 }
 
 impl UIState {
@@ -146,6 +172,9 @@ impl UIState {
             confirm_delete_group: None,
             confirm_delete_res: None,
             res_check_modal: None,
+            traffic_view: TrafficViewMode::Daily,
+            traffic_node_scope: TrafficNodeScope::Month,
+            confirm_reset_traffic: None,
         }
     }
 
@@ -240,6 +269,11 @@ pub fn render_ui(
     if let Some((_, until)) = &ui.confirm_delete_res {
         if Instant::now() >= *until {
             ui.confirm_delete_res = None;
+        }
+    }
+    if let Some(until) = ui.confirm_reset_traffic {
+        if Instant::now() >= until {
+            ui.confirm_reset_traffic = None;
         }
     }
 
@@ -1304,6 +1338,13 @@ fn render_overview(
     );
     let all_r = FRect::new(tel_card.x + tel_card.w - 92.0, pv_y + 5.0, 76.0, 22.0);
     ui.draw_btn(d2d, all_r, "查看全部 →", false, false, Action::SwitchTab(Tab::Routes));
+    let month_lbl = format!("本月 {}", fmt_bytes(st.traffic_overview.month.total));
+    let (mw, _) = d2d.measure_text(&month_lbl, TextKind::SmallBold, 140.0);
+    let m_btn_w = (mw + 16.0).max(74.0);
+    let m_btn_r = FRect::new(all_r.x - m_btn_w - 6.0, pv_y + 5.0, m_btn_w, 22.0);
+    if m_btn_r.x >= tel_card.x + 150.0 {
+        ui.draw_btn(d2d, m_btn_r, &month_lbl, false, false, Action::OpenTrafficStats);
+    }
 
     let row_y0 = pv_y + 30.0;
     let row_h = 24.0_f32;
@@ -1325,8 +1366,13 @@ fn render_overview(
             if i % 2 == 1 {
                 d2d.fill_rounded(FRect::new(tel_card.x + 12.0, ry, tel_card.w - 24.0, row_h), 5.0, p.surface_sub);
             }
+            let disp_target = if s.app.is_empty() {
+                s.target.clone()
+            } else {
+                format!("[{}] {}", s.app, s.target)
+            };
             d2d.draw_text(
-                &s.target,
+                &disp_target,
                 FRect::new(tel_card.x + 18.0, ry, (tel_card.w - 190.0).max(100.0), row_h),
                 TextKind::Mono,
                 p.text,
@@ -1949,11 +1995,12 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
 
     let cur_sub = match ui.sub_route {
         SubRoute::Streams => "streams",
+        SubRoute::Stats => "stats",
         SubRoute::Top => "top",
         SubRoute::Rules => "rules",
         SubRoute::Logs => "logs",
     };
-    let seg_w = d2d.measure_segmented_width(&["实时连接", "流量排行", "分流规则", "运行日志"]);
+    let seg_w = d2d.measure_segmented_width(&["实时连接", "流量统计", "流量排行", "分流规则", "运行日志"]);
     draw_segmented_left_to_right(
         d2d,
         ui,
@@ -1961,6 +2008,7 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
         22.0,
         &[
             ("streams", "实时连接", Action::SetSubRoute(SubRoute::Streams)),
+            ("stats", "流量统计", Action::SetSubRoute(SubRoute::Stats)),
             ("top", "流量排行", Action::SetSubRoute(SubRoute::Top)),
             ("rules", "分流规则", Action::SetSubRoute(SubRoute::Rules)),
             ("logs", "运行日志", Action::SetSubRoute(SubRoute::Logs)),
@@ -1979,6 +2027,7 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
     let body_h = (raw_body_h / row_h).floor() * row_h;
     let body_clip = FRect::new(box_r.x + 4.0, body_y, box_r.w - 18.0, body_h.max(row_h));
     ui.scrollbar_view_h = body_h;
+    let mut scroll_top_y = body_y;
 
     match ui.sub_route {
         SubRoute::Streams => {
@@ -1993,7 +2042,8 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
             // Fixed table header
             let th_y = box_r.y + 44.0;
             d2d.fill_rounded(FRect::new(box_r.x + 12.0, th_y, box_r.w - 28.0, 24.0), 6.0, p.surface_sub);
-            d2d.draw_text("目标地址", FRect::new(box_r.x + 20.0, th_y, 200.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+            d2d.draw_text("目标地址", FRect::new(box_r.x + 20.0, th_y, (cw - 416.0).max(120.0), 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+            d2d.draw_text("软件", FRect::new(box_r.x + cw - 392.0, th_y, 100.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
             d2d.draw_text("策略", FRect::new(box_r.x + cw - 286.0, th_y, 64.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
             d2d.draw_text("时长", FRect::new(box_r.x + cw - 208.0, th_y, 54.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
             d2d.draw_text("上行", FRect::new(box_r.x + cw - 146.0, th_y, 60.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
@@ -2012,7 +2062,9 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
                 if i % 2 == 1 {
                     d2d.fill_rounded(FRect::new(box_r.x + 12.0, y, box_r.w - 30.0, row_h), 5.0, p.surface_sub);
                 }
-                d2d.draw_text(&s.target, FRect::new(box_r.x + 20.0, y, cw - 320.0, row_h), TextKind::Mono, p.text, AlignH::Left, true);
+                d2d.draw_text(&s.target, FRect::new(box_r.x + 20.0, y, (cw - 416.0).max(120.0), row_h), TextKind::Mono, p.text, AlignH::Left, true);
+                let app_lbl = if s.app.is_empty() { "-" } else { &s.app };
+                d2d.draw_text(app_lbl, FRect::new(box_r.x + cw - 392.0, y, 100.0, row_h), TextKind::Small, p.text_sub, AlignH::Left, true);
                 let (fg, bg) = if s.action == "PROXY" { (p.brand, p.brand_tint) } else { (p.green, p.green_tint) };
                 d2d.draw_pill(box_r.x + cw - 286.0, y + 3.0, &s.action, fg, bg, None);
                 d2d.draw_text(&format!("{}s", s.duration_s), FRect::new(box_r.x + cw - 208.0, y, 54.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
@@ -2020,6 +2072,9 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
                 d2d.draw_text(&fmt_bytes(s.down_bytes), FRect::new(box_r.x + cw - 82.0, y, 60.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
             }
             d2d.pop_clip();
+        }
+        SubRoute::Stats => {
+            scroll_top_y = render_traffic_stats(d2d, ui, box_r, st);
         }
         SubRoute::Top => {
             d2d.draw_text(
@@ -2052,7 +2107,8 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
                 }
                 d2d.draw_text(&t.target, FRect::new(box_r.x + 20.0, y, cw - 250.0, row_h), TextKind::Mono, p.text, AlignH::Left, true);
                 d2d.draw_text(&format!("{} 次", t.hits), FRect::new(box_r.x + cw - 220.0, y, 64.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
-                d2d.draw_text(&fmt_bytes(t.up_bytes), FRect::new(box_r.x + cw - 148.0, y, 62.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
+                let up_col = if t.high_upload { p.red } else { p.green };
+                d2d.draw_text(&fmt_bytes(t.up_bytes), FRect::new(box_r.x + cw - 148.0, y, 62.0, row_h), TextKind::Mono, up_col, AlignH::Right, true);
                 d2d.draw_text(&fmt_bytes(t.down_bytes), FRect::new(box_r.x + cw - 82.0, y, 62.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
             }
             d2d.pop_clip();
@@ -2123,12 +2179,321 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
     }
 
     if ui.max_scroll > 0.5 {
-        let track = FRect::new(box_r.x + box_r.w - 10.0, body_y, 6.0, ui.scrollbar_view_h);
+        let track = FRect::new(box_r.x + box_r.w - 10.0, scroll_top_y, 6.0, ui.scrollbar_view_h);
         let hov = ui.hover_pos.map(|(mx, my)| track.contains(mx, my)).unwrap_or(false);
         let drag = ui.scrollbar_drag.is_some();
         ui.scrollbar_track = Some(track);
         ui.scrollbar_thumb = d2d.draw_scrollbar(track, ui.scroll_y, ui.max_scroll, ui.scrollbar_view_h, hov, drag, &p);
     }
+}
+
+fn render_traffic_stats(d2d: &mut D2DRenderer, ui: &mut UIState, box_r: FRect, st: &StatusSnapshot) -> f32 {
+    let p = ui.palette;
+    let snap = st.traffic_stats.as_ref();
+    let ov = &st.traffic_overview;
+
+    let today = snap.map(|s| &s.today).unwrap_or(&ov.today);
+    let week = snap.map(|s| &s.week).unwrap_or(&ov.week);
+    let month = snap.map(|s| &s.month).unwrap_or(&ov.month);
+    let all = snap.map(|s| &s.all_time).unwrap_or(&ov.all_time);
+
+    // 1. Top 1x4 Summary Cards
+    let gap = 10.0_f32;
+    let card_w = (box_r.w - 32.0 - 3.0 * gap) * 0.25;
+    let card_h = 62.0_f32;
+    let card_y = box_r.y + 14.0;
+    let cards = [
+        ("今日流量", today, p.brand, Action::SetTrafficNodeScope(TrafficNodeScope::Today)),
+        ("本周流量", week, p.green, Action::SetTrafficNodeScope(TrafficNodeScope::Week)),
+        ("本月流量", month, p.brand_hi, Action::SetTrafficNodeScope(TrafficNodeScope::Month)),
+        ("历史总计", all, p.text, Action::SetTrafficNodeScope(TrafficNodeScope::All)),
+    ];
+    for (idx, (lbl, tot, accent, act)) in cards.iter().enumerate() {
+        let cr = FRect::new(box_r.x + 16.0 + (idx as f32) * (card_w + gap), card_y, card_w, card_h);
+        let is_active_scope = matches!(ui.traffic_view, TrafficViewMode::Nodes | TrafficViewMode::Apps)
+            && matches!(
+                (&ui.traffic_node_scope, idx),
+                (TrafficNodeScope::Today, 0)
+                    | (TrafficNodeScope::Week, 1)
+                    | (TrafficNodeScope::Month, 2)
+                    | (TrafficNodeScope::All, 3)
+            );
+        d2d.fill_rounded(cr, 9.0, if is_active_scope { p.brand_tint } else { p.surface_sub });
+        d2d.stroke_rounded(cr, 9.0, if is_active_scope { 1.3 } else { 1.0 }, if is_active_scope { p.brand_border } else { p.border });
+        d2d.draw_text(lbl, FRect::new(cr.x + 10.0, cr.y + 6.0, cr.w - 20.0, 15.0), TextKind::Small, p.text_sub, AlignH::Left, false);
+        d2d.draw_text(&fmt_bytes(tot.total), FRect::new(cr.x + 10.0, cr.y + 22.0, cr.w - 20.0, 20.0), TextKind::MonoBold, *accent, AlignH::Left, true);
+        let sub = format!("↓ {} · ↑ {}", fmt_bytes(tot.down), fmt_bytes(tot.up));
+        d2d.draw_text(&sub, FRect::new(cr.x + 10.0, cr.y + 42.0, cr.w - 20.0, 14.0), TextKind::Small, p.text_muted, AlignH::Left, true);
+        ui.add_hit(cr, act.clone());
+    }
+
+    // 2. Toolbar: Mode Switcher + Node/App Scope + Flush/Reset
+    let bar_y = card_y + card_h + 12.0;
+    let cur_mode = match ui.traffic_view {
+        TrafficViewMode::Daily => "daily",
+        TrafficViewMode::Weekly => "weekly",
+        TrafficViewMode::Monthly => "monthly",
+        TrafficViewMode::Nodes => "nodes",
+        TrafficViewMode::Apps => "apps",
+    };
+    let mode_w = draw_segmented_left_to_right(
+        d2d,
+        ui,
+        box_r.x + 16.0,
+        bar_y,
+        &[
+            ("daily", "按日", Action::SetTrafficView(TrafficViewMode::Daily)),
+            ("weekly", "按周", Action::SetTrafficView(TrafficViewMode::Weekly)),
+            ("monthly", "按月", Action::SetTrafficView(TrafficViewMode::Monthly)),
+            ("nodes", "按节点", Action::SetTrafficView(TrafficViewMode::Nodes)),
+            ("apps", "按软件", Action::SetTrafficView(TrafficViewMode::Apps)),
+        ],
+        cur_mode,
+    );
+
+    if matches!(ui.traffic_view, TrafficViewMode::Nodes | TrafficViewMode::Apps) {
+        let cur_scope = match ui.traffic_node_scope {
+            TrafficNodeScope::Today => "today",
+            TrafficNodeScope::Week => "week",
+            TrafficNodeScope::Month => "month",
+            TrafficNodeScope::All => "all",
+        };
+        let scope_x = box_r.x + 16.0 + mode_w + 10.0;
+        let scope_w = d2d.measure_segmented_width(&["今日", "本周", "本月", "全部"]);
+        if scope_x + scope_w <= box_r.x + box_r.w - 172.0 {
+            draw_segmented_left_to_right(
+                d2d,
+                ui,
+                scope_x,
+                bar_y,
+                &[
+                    ("today", "今日", Action::SetTrafficNodeScope(TrafficNodeScope::Today)),
+                    ("week", "本周", Action::SetTrafficNodeScope(TrafficNodeScope::Week)),
+                    ("month", "本月", Action::SetTrafficNodeScope(TrafficNodeScope::Month)),
+                    ("all", "全部", Action::SetTrafficNodeScope(TrafficNodeScope::All)),
+                ],
+                cur_scope,
+            );
+        }
+    }
+
+    let confirming_reset = ui.confirm_reset_traffic.map(|u| Instant::now() < u).unwrap_or(false);
+    let b_rst = FRect::new(box_r.x + box_r.w - 92.0, bar_y + 1.0, 76.0, 26.0);
+    ui.draw_btn(d2d, b_rst, if confirming_reset { "确认清空" } else { "清空统计" }, false, true, Action::ResetTrafficStats);
+
+    let b_fls = FRect::new(b_rst.x - 84.0, bar_y + 1.0, 76.0, 26.0);
+    ui.draw_btn(d2d, b_fls, "立即存盘", false, false, Action::FlushTrafficStats);
+
+    let footer_h = 24.0_f32;
+    let footer_y = box_r.y + box_r.h - footer_h - 4.0;
+    let mut cur_y = bar_y + 36.0;
+
+    // 3. Optional Bar Chart for Period Modes
+    let Some(s) = snap else {
+        d2d.draw_text("正在加载持久化流量统计...", FRect::new(box_r.x + 16.0, cur_y + 40.0, box_r.w - 32.0, 24.0), TextKind::Body, p.text_muted, AlignH::Center, true);
+        ui.max_scroll = 0.0;
+        ui.scroll_y = 0.0;
+        return cur_y;
+    };
+
+    if !matches!(ui.traffic_view, TrafficViewMode::Nodes | TrafficViewMode::Apps) {
+        let chart_h = ((footer_y - cur_y) * 0.36).clamp(112.0, 152.0);
+        let chart_r = FRect::new(box_r.x + 16.0, cur_y, box_r.w - 32.0, chart_h);
+        let chart_items: Vec<(String, u64, u64)> = match ui.traffic_view {
+            TrafficViewMode::Daily => s
+                .daily
+                .iter()
+                .take(14)
+                .rev()
+                .map(|b| (b.key.get(5..).unwrap_or(&b.key).replace('-', "/"), b.up, b.down))
+                .collect(),
+            TrafficViewMode::Weekly => s
+                .weekly
+                .iter()
+                .take(8)
+                .rev()
+                .map(|b| {
+                    let short = b.key.split('-').nth(1).unwrap_or(&b.key).to_string();
+                    (short, b.up, b.down)
+                })
+                .collect(),
+            TrafficViewMode::Monthly => s
+                .monthly
+                .iter()
+                .take(12)
+                .rev()
+                .map(|b| (b.key.clone(), b.up, b.down))
+                .collect(),
+            TrafficViewMode::Nodes | TrafficViewMode::Apps => Vec::new(),
+        };
+        d2d.draw_traffic_bars(chart_r, &chart_items, &p);
+        cur_y += chart_h + 10.0;
+    }
+
+    // 4. Table Header
+    let th_y = cur_y;
+    let th_r = FRect::new(box_r.x + 12.0, th_y, box_r.w - 28.0, 24.0);
+    d2d.fill_rounded(th_r, 6.0, p.surface_sub);
+    let cw = box_r.w;
+    if ui.traffic_view == TrafficViewMode::Nodes {
+        d2d.draw_text("节点名称", FRect::new(box_r.x + 20.0, th_y, 180.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        d2d.draw_text("节点地址", FRect::new(box_r.x + 204.0, th_y, (cw - 510.0).max(60.0), 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+    } else if ui.traffic_view == TrafficViewMode::Apps {
+        d2d.draw_text("软件进程", FRect::new(box_r.x + 20.0, th_y, 180.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        if cw >= 620.0 {
+            d2d.draw_text("占比分布", FRect::new(box_r.x + 204.0, th_y, (cw - 510.0).max(60.0), 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+        }
+    } else {
+        let col_title = match ui.traffic_view {
+            TrafficViewMode::Daily => "日期",
+            TrafficViewMode::Weekly => "周期",
+            TrafficViewMode::Monthly => "月份",
+            TrafficViewMode::Nodes | TrafficViewMode::Apps => "名称",
+        };
+        d2d.draw_text(col_title, FRect::new(box_r.x + 20.0, th_y, 200.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Left, true);
+    }
+    d2d.draw_text("上行", FRect::new(box_r.x + cw - 294.0, th_y, 70.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+    d2d.draw_text("下行", FRect::new(box_r.x + cw - 218.0, th_y, 70.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+    d2d.draw_text("合计", FRect::new(box_r.x + cw - 142.0, th_y, 70.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+    d2d.draw_text("占比", FRect::new(box_r.x + cw - 68.0, th_y, 46.0, 24.0), TextKind::SmallBold, p.text_sub, AlignH::Right, true);
+
+    let row_h = 28.0_f32;
+    let tbl_body_y = th_y + 26.0;
+    let raw_h = (footer_y - tbl_body_y - 4.0).max(row_h);
+    let body_h = (raw_h / row_h).floor().max(1.0) * row_h;
+    ui.scrollbar_view_h = body_h;
+    let clip_r = FRect::new(box_r.x + 4.0, tbl_body_y, box_r.w - 18.0, body_h);
+
+    if ui.traffic_view == TrafficViewMode::Nodes {
+        let nodes = match ui.traffic_node_scope {
+            TrafficNodeScope::Today => &s.nodes_today,
+            TrafficNodeScope::Week => &s.nodes_week,
+            TrafficNodeScope::Month => &s.nodes_month,
+            TrafficNodeScope::All => &s.nodes_all,
+        };
+        let total_h = (nodes.len() as f32) * row_h;
+        ui.max_scroll = (total_h - body_h).max(0.0);
+        ui.scroll_y = ui.scroll_y.clamp(0.0, ui.max_scroll);
+
+        if nodes.is_empty() {
+            d2d.draw_text("该时间范围内暂无节点流量记录", FRect::new(box_r.x + 16.0, tbl_body_y + 24.0, box_r.w - 32.0, 22.0), TextKind::Small, p.text_muted, AlignH::Center, true);
+        } else {
+            d2d.push_clip(clip_r);
+            for (i, n) in nodes.iter().enumerate() {
+                let y = tbl_body_y + (i as f32) * row_h - ui.scroll_y;
+                if y + row_h < tbl_body_y || y > tbl_body_y + body_h {
+                    continue;
+                }
+                if i % 2 == 1 {
+                    d2d.fill_rounded(FRect::new(box_r.x + 12.0, y, box_r.w - 30.0, row_h), 5.0, p.surface_sub);
+                }
+                let addr_disp = if n.key == "_other" { "历史 <1MB 已归并".to_string() } else { n.key.clone() };
+                d2d.draw_text(&n.name, FRect::new(box_r.x + 20.0, y, 178.0, row_h), TextKind::BodyBold, p.text, AlignH::Left, true);
+                if cw >= 620.0 {
+                    d2d.draw_text(&addr_disp, FRect::new(box_r.x + 204.0, y, (cw - 510.0).max(50.0), row_h), TextKind::Mono, p.text_muted, AlignH::Left, true);
+                }
+                d2d.draw_text(&fmt_bytes(n.up), FRect::new(box_r.x + cw - 294.0, y, 70.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(n.down), FRect::new(box_r.x + cw - 218.0, y, 70.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(n.total), FRect::new(box_r.x + cw - 142.0, y, 70.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
+                d2d.draw_text(&format!("{:.1}%", n.pct), FRect::new(box_r.x + cw - 68.0, y, 46.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
+            }
+            d2d.pop_clip();
+        }
+    } else if ui.traffic_view == TrafficViewMode::Apps {
+        let apps = match ui.traffic_node_scope {
+            TrafficNodeScope::Today => &s.apps_today,
+            TrafficNodeScope::Week => &s.apps_week,
+            TrafficNodeScope::Month => &s.apps_month,
+            TrafficNodeScope::All => &s.apps_all,
+        };
+        let peak_app = apps.iter().map(|a| a.total).max().unwrap_or(0).max(1);
+        let total_h = (apps.len() as f32) * row_h;
+        ui.max_scroll = (total_h - body_h).max(0.0);
+        ui.scroll_y = ui.scroll_y.clamp(0.0, ui.max_scroll);
+
+        if apps.is_empty() {
+            d2d.draw_text("该时间范围内暂无代理软件流量记录（仅统计走代理通道的进程）", FRect::new(box_r.x + 16.0, tbl_body_y + 24.0, box_r.w - 32.0, 22.0), TextKind::Small, p.text_muted, AlignH::Center, true);
+        } else {
+            d2d.push_clip(clip_r);
+            for (i, a) in apps.iter().enumerate() {
+                let y = tbl_body_y + (i as f32) * row_h - ui.scroll_y;
+                if y + row_h < tbl_body_y || y > tbl_body_y + body_h {
+                    continue;
+                }
+                if i % 2 == 1 {
+                    d2d.fill_rounded(FRect::new(box_r.x + 12.0, y, box_r.w - 30.0, row_h), 5.0, p.surface_sub);
+                }
+                d2d.draw_text(&a.name, FRect::new(box_r.x + 20.0, y, 178.0, row_h), TextKind::BodyBold, p.text, AlignH::Left, true);
+                if cw >= 620.0 && a.total > 0 {
+                    let bar_max = (cw - 510.0).clamp(40.0, 140.0);
+                    let bw = ((a.total as f64 / peak_app as f64) * bar_max as f64) as f32;
+                    d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, bw.max(4.0), 6.0), 3.0, p.brand_tint);
+                    let down_w = ((a.down as f64 / a.total as f64) * bw as f64) as f32;
+                    if down_w > 1.0 {
+                        d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, down_w.max(3.0), 6.0), 3.0, p.brand);
+                    }
+                }
+                d2d.draw_text(&fmt_bytes(a.up), FRect::new(box_r.x + cw - 294.0, y, 70.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(a.down), FRect::new(box_r.x + cw - 218.0, y, 70.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
+                d2d.draw_text(&fmt_bytes(a.total), FRect::new(box_r.x + cw - 142.0, y, 70.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
+                d2d.draw_text(&format!("{:.1}%", a.pct), FRect::new(box_r.x + cw - 68.0, y, 46.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
+            }
+            d2d.pop_clip();
+        }
+    } else {
+        let rows: &[crate::core_bridge::TrafficPeriodBucket] = match ui.traffic_view {
+            TrafficViewMode::Daily => &s.daily,
+            TrafficViewMode::Weekly => &s.weekly,
+            TrafficViewMode::Monthly => &s.monthly,
+            TrafficViewMode::Nodes | TrafficViewMode::Apps => &[],
+        };
+        let peak_row = rows.iter().map(|r| r.total).max().unwrap_or(0).max(1);
+        let total_h = (rows.len() as f32) * row_h;
+        ui.max_scroll = (total_h - body_h).max(0.0);
+        ui.scroll_y = ui.scroll_y.clamp(0.0, ui.max_scroll);
+
+        d2d.push_clip(clip_r);
+        for (i, r) in rows.iter().enumerate() {
+            let y = tbl_body_y + (i as f32) * row_h - ui.scroll_y;
+            if y + row_h < tbl_body_y || y > tbl_body_y + body_h {
+                continue;
+            }
+            if i % 2 == 1 {
+                d2d.fill_rounded(FRect::new(box_r.x + 12.0, y, box_r.w - 30.0, row_h), 5.0, p.surface_sub);
+            }
+            d2d.draw_text(&r.label, FRect::new(box_r.x + 20.0, y, 180.0, row_h), TextKind::Mono, p.text, AlignH::Left, true);
+            if cw >= 620.0 && r.total > 0 {
+                let bar_max = (cw - 510.0).clamp(40.0, 140.0);
+                let bw = ((r.total as f64 / peak_row as f64) * bar_max as f64) as f32;
+                d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, bw.max(4.0), 6.0), 3.0, p.brand_tint);
+                let down_w = ((r.down as f64 / r.total as f64) * bw as f64) as f32;
+                if down_w > 1.0 {
+                    d2d.fill_rounded(FRect::new(box_r.x + 206.0, y + 11.0, down_w.max(3.0), 6.0), 3.0, p.brand);
+                }
+            }
+            let pct = if peak_row > 0 && r.total > 0 { (r.total as f64 / peak_row as f64) * 100.0 } else { 0.0 };
+            d2d.draw_text(&fmt_bytes(r.up), FRect::new(box_r.x + cw - 294.0, y, 70.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
+            d2d.draw_text(&fmt_bytes(r.down), FRect::new(box_r.x + cw - 218.0, y, 70.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
+            d2d.draw_text(&fmt_bytes(r.total), FRect::new(box_r.x + cw - 142.0, y, 70.0, row_h), TextKind::MonoBold, p.text, AlignH::Right, true);
+            d2d.draw_text(&format!("{:.0}%", pct), FRect::new(box_r.x + cw - 68.0, y, 46.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
+        }
+        d2d.pop_clip();
+    }
+
+    // 5. Footer Status Strip
+    d2d.draw_line(box_r.x + 16.0, footer_y - 2.0, box_r.x + box_r.w - 16.0, footer_y - 2.0, 1.0, p.border_soft);
+    let flush_txt = if s.last_flush_at.is_empty() {
+        "尚未写盘".to_string()
+    } else {
+        format!("上次存盘 {}", s.last_flush_at)
+    };
+    let foot = format!(
+        "按北京时间(UTC+8)聚合存盘 · 退出/关机自动保存 · 待存增量 {} · {}",
+        fmt_bytes(s.pending_bytes),
+        flush_txt
+    );
+    d2d.draw_text(&foot, FRect::new(box_r.x + 16.0, footer_y, box_r.w - 32.0, footer_h), TextKind::Small, p.text_muted, AlignH::Left, true);
+    tbl_body_y
 }
 
 fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_h: f32, st: &StatusSnapshot) {
@@ -2817,6 +3182,46 @@ pub fn dispatch_action(
         Action::SetSubRoute(sr) => {
             ui.sub_route = sr;
             ui.scroll_y = 0.0;
+            ui.confirm_reset_traffic = None;
+        }
+        Action::SetTrafficView(vm) => {
+            ui.traffic_view = vm;
+            ui.scroll_y = 0.0;
+        }
+        Action::SetTrafficNodeScope(sc) => {
+            if !matches!(ui.traffic_view, TrafficViewMode::Nodes | TrafficViewMode::Apps) {
+                ui.traffic_view = TrafficViewMode::Nodes;
+            }
+            ui.traffic_node_scope = sc;
+            ui.scroll_y = 0.0;
+        }
+        Action::OpenTrafficStats => {
+            ui.tab = Tab::Routes;
+            ui.sub_route = SubRoute::Stats;
+            ui.scroll_y = 0.0;
+            if let Ok(mut g) = client.shared.lock() {
+                g.active_tab = Tab::Routes.api_name().to_string();
+            }
+            client.send(CoreCmd::Refresh);
+        }
+        Action::FlushTrafficStats => {
+            client.send(CoreCmd::Post {
+                path: "/api/traffic/flush".to_string(),
+                body: None,
+                ok_msg: Some("流量统计已写入磁盘".to_string()),
+            });
+        }
+        Action::ResetTrafficStats => {
+            let confirmed = ui
+                .confirm_reset_traffic
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false);
+            if confirmed {
+                ui.confirm_reset_traffic = None;
+                client.post_empty("/api/traffic/reset");
+            } else {
+                ui.confirm_reset_traffic = Some(Instant::now() + Duration::from_secs(3));
+            }
         }
         Action::UpdateRules => client.post_empty("/api/rules/update"),
         Action::AppendRuleClip => {

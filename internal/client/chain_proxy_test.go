@@ -230,7 +230,7 @@ func TestChainProxyUDPAntiLeakAndSOCKS5Reply(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
-	go s5.handleUDPAssociate(c2)
+	go s5.handleUDPAssociate(c2, "")
 	rep := make([]byte, 10)
 	if _, err := io.ReadFull(c1, rep); err != nil {
 		t.Fatal(err)

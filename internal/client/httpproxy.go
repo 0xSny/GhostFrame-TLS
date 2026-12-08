@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ghostframe/internal/gft"
+	"ghostframe/internal/procinfo"
 )
 
 func relayIdleTimeout() time.Duration {
@@ -176,6 +177,13 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 		return
 	}
 
+	var appName string
+	if isLoopbackRemote(c.RemoteAddr()) {
+		if ra, ok := c.RemoteAddr().(*net.TCPAddr); ok && ra.Port > 0 {
+			appName = procinfo.LookupTCP(ra.IP, uint16(ra.Port))
+		}
+	}
+
 	if req.Method == http.MethodConnect {
 		var sniffConn net.Conn = c
 		if br.Buffered() > 0 {
@@ -204,6 +212,7 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 			return
 		}
 		defer st.Close()
+		attachStreamApp(st, appName)
 
 		if !ackSent {
 			if err := sendOK(); err != nil {
@@ -263,6 +272,7 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 		return
 	}
 	defer st.Close()
+	attachStreamApp(st, appName)
 
 	_ = c.SetDeadline(time.Time{})
 	sc := &streamHTTPConn{

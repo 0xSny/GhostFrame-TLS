@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"ghostframe/internal/procinfo"
 )
 
 var (
@@ -157,9 +159,11 @@ func (r *systemTCPRedirector) acceptLoop() {
 		ent := r.byNatPort[natPort]
 		var dstIP [4]byte
 		var dstPort uint16
+		var origSrcPort uint16
 		if ent != nil {
 			dstIP = ent.key.origDstIP
 			dstPort = ent.key.origDstPort
+			origSrcPort = ent.key.origSrcPort
 			ent.lastSeen = time.Now()
 		}
 		r.mu.Unlock()
@@ -176,10 +180,11 @@ func (r *systemTCPRedirector) acceptLoop() {
 				continue
 			}
 			r.bridge.tcpConns.Add(1)
-			go func(c net.Conn, dip [4]byte, dport uint16) {
+			appName := procinfo.LookupTCP(net.IP(r.tunIP[:]), origSrcPort)
+			go func(c net.Conn, dip [4]byte, dport uint16, app string) {
 				defer r.bridge.activeTCP.Add(-1)
-				r.bridge.relayTCPConn(c, net.IPv4(dip[0], dip[1], dip[2], dip[3]), dport)
-			}(conn, dstIP, dstPort)
+				r.bridge.relayTCPConn(c, net.IPv4(dip[0], dip[1], dip[2], dip[3]), dport, app)
+			}(conn, dstIP, dstPort, appName)
 		} else {
 			_ = conn.Close()
 		}

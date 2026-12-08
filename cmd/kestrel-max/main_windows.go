@@ -238,9 +238,13 @@ func main() {
 	})
 	fmt.Println(string(handshake))
 
-	// Watch OS signals, stdin EOF, and optional parent GUI process exit.
+	// Watch OS signals, stdin EOF, Windows console/logoff/shutdown events, and optional parent GUI process exit.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	exitedCh := make(chan struct{})
+	defer close(exitedCh)
+	registerConsoleShutdownHandler(triggerQuit, exitedCh)
 
 	go func() {
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -273,4 +277,25 @@ func main() {
 
 	tunCtrl.Close()
 	eng.RestoreSystemProxySync()
+}
+
+func registerConsoleShutdownHandler(triggerQuit func(), exitedCh <-chan struct{}) {
+	k32 := windows.NewLazySystemDLL("kernel32.dll")
+	proc := k32.NewProc("SetConsoleCtrlHandler")
+	if err := proc.Find(); err != nil {
+		return
+	}
+	cb := syscall.NewCallback(func(ctrlType uint32) uintptr {
+		switch ctrlType {
+		case 0, 1, 2, 5, 6: // CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN
+			triggerQuit()
+			select {
+			case <-exitedCh:
+			case <-time.After(1500 * time.Millisecond):
+			}
+			return 1
+		}
+		return 0
+	})
+	_, _, _ = proc.Call(cb, 1)
 }

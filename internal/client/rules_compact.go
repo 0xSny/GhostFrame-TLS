@@ -134,6 +134,37 @@ func (b *CompactRuleBundle) ContainsDirectSuffix(hostLower string) bool {
 	return lookupHashSuffix(hostLower, b.DirectHashes, b.Salt)
 }
 
+// MatchMostSpecific walks hostLower from the full name up through its parent suffixes and returns
+// the action of the first (most specific) level present in either table, so a Direct entry such as
+// "cn.bing.com" is not shadowed by a broader Proxy entry like "bing.com". At the same level Proxy
+// wins (the encoder already guarantees the two tables are disjoint). Each level is hashed once.
+func (b *CompactRuleBundle) MatchMostSpecific(hostLower string) (act RouteAction, found bool) {
+	if b == nil || hostLower == "" || (len(b.ProxyHashes) == 0 && len(b.DirectHashes) == 0) {
+		return ActionProxy, false
+	}
+	check := func(suffix string) (RouteAction, bool) {
+		h := HashDomain64(suffix, b.Salt)
+		if containsUint64Sorted(b.ProxyHashes, h) {
+			return ActionProxy, true
+		}
+		if containsUint64Sorted(b.DirectHashes, h) {
+			return ActionDirect, true
+		}
+		return ActionProxy, false
+	}
+	if a, ok := check(hostLower); ok {
+		return a, true
+	}
+	for i := 0; i < len(hostLower); i++ {
+		if hostLower[i] == '.' && i+1 < len(hostLower) {
+			if a, ok := check(hostLower[i+1:]); ok {
+				return a, true
+			}
+		}
+	}
+	return ActionProxy, false
+}
+
 // EncodeCompactRuleBundle computes collision-free sorted 64-bit hash slices for proxy & direct
 // domain suffix sets and returns a zlib-compressed KSLR binary bundle.
 func EncodeCompactRuleBundle(proxyDomains, directDomains []string) ([]byte, uint64, int, int, error) {

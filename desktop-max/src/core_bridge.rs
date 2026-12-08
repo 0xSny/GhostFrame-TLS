@@ -237,6 +237,8 @@ pub struct ActiveStreamInfo {
     #[serde(deserialize_with = "null_as_default")]
     pub action: String,
     #[serde(deserialize_with = "null_as_default")]
+    pub app: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub started_at: i64,
     #[serde(deserialize_with = "null_as_default")]
     pub duration_s: i64,
@@ -253,10 +255,126 @@ pub struct TopUploadStat {
     pub target: String,
     #[serde(deserialize_with = "null_as_default")]
     pub hits: u64,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(alias = "total_up", deserialize_with = "null_as_default")]
     pub up_bytes: u64,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(alias = "total_down", deserialize_with = "null_as_default")]
     pub down_bytes: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub window_10s_up: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub high_upload: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TrafficTotals {
+    #[serde(deserialize_with = "null_as_default")]
+    pub up: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TrafficOverview {
+    #[serde(deserialize_with = "null_as_default")]
+    pub today: TrafficTotals,
+    #[serde(deserialize_with = "null_as_default")]
+    pub week: TrafficTotals,
+    #[serde(deserialize_with = "null_as_default")]
+    pub month: TrafficTotals,
+    #[serde(deserialize_with = "null_as_default")]
+    pub all_time: TrafficTotals,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TrafficPeriodBucket {
+    #[serde(deserialize_with = "null_as_default")]
+    pub key: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub label: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub up: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TrafficNodeStat {
+    #[serde(deserialize_with = "null_as_default")]
+    pub key: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub up: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub pct: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TrafficAppStat {
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub up: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub down: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub total: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub pct: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TrafficStatsSnapshot {
+    #[serde(deserialize_with = "null_as_default")]
+    pub today: TrafficTotals,
+    #[serde(deserialize_with = "null_as_default")]
+    pub week: TrafficTotals,
+    #[serde(deserialize_with = "null_as_default")]
+    pub month: TrafficTotals,
+    #[serde(deserialize_with = "null_as_default")]
+    pub all_time: TrafficTotals,
+    #[serde(deserialize_with = "null_as_default")]
+    pub daily: Vec<TrafficPeriodBucket>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub weekly: Vec<TrafficPeriodBucket>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub monthly: Vec<TrafficPeriodBucket>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub nodes_today: Vec<TrafficNodeStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub nodes_week: Vec<TrafficNodeStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub nodes_month: Vec<TrafficNodeStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub nodes_all: Vec<TrafficNodeStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub apps_today: Vec<TrafficAppStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub apps_week: Vec<TrafficAppStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub apps_month: Vec<TrafficAppStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub apps_all: Vec<TrafficAppStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub pending_bytes: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub last_flush_at: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub storage_path: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -459,6 +577,9 @@ pub struct StatusSnapshot {
     pub live_streams: Vec<ActiveStreamInfo>,
     #[serde(deserialize_with = "null_as_default")]
     pub top_uploads: Vec<TopUploadStat>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub traffic_overview: TrafficOverview,
+    pub traffic_stats: Option<TrafficStatsSnapshot>,
     #[serde(deserialize_with = "null_as_default")]
     pub custom_rules: Vec<String>,
     #[serde(deserialize_with = "null_as_default")]
@@ -683,6 +804,8 @@ fn notify_hwnd(hwnd_raw: isize) {
 pub struct CoreClient {
     pub shared: Arc<Mutex<SharedState>>,
     pub ui_visible: Arc<AtomicBool>,
+    addr: String,
+    token: String,
     cmd_tx: Sender<CoreCmd>,
 }
 
@@ -770,14 +893,18 @@ impl CoreClient {
         // Command worker
         {
             let shared = Arc::clone(&shared);
+            let addr_cmd = addr.clone();
+            let token_cmd = token.clone();
             thread::spawn(move || {
-                Self::run_cmd_loop(addr, token, shared, cmd_rx, wake_tx, hwnd_raw);
+                Self::run_cmd_loop(addr_cmd, token_cmd, shared, cmd_rx, wake_tx, hwnd_raw);
             });
         }
 
         Self {
             shared,
             ui_visible,
+            addr,
+            token,
             cmd_tx,
         }
     }
@@ -791,6 +918,13 @@ impl CoreClient {
 
     pub fn is_visible(&self) -> bool {
         self.ui_visible.load(Ordering::Relaxed)
+    }
+
+    pub fn flush_traffic_sync(&self) {
+        let _ = ureq::post(&format!("http://{}/api/traffic/flush", self.addr))
+            .set("X-Kestrel-Token", &self.token)
+            .timeout(Duration::from_millis(600))
+            .call();
     }
 
     pub fn send(&self, cmd: CoreCmd) {
@@ -1086,8 +1220,33 @@ mod tests {
                 {"index": 1, "name": "GIA", "host": "38.105.30.170", "port": 443, "sni": "ftp.tsukuba.wide.ad.jp", "transport": "tcp"}
             ],
             "draining_nodes": null,
-            "live_streams": null,
-            "top_uploads": null,
+            "live_streams": [
+                {"id": 1, "source": "main", "target": "api.openai.com:443", "action": "PROXY", "app": "Cursor.exe", "duration_s": 5, "up_bytes": 120, "down_bytes": 450}
+            ],
+            "top_uploads": [
+                {"target": "api.openai.com:443", "hits": 12, "total_up": 4096, "total_down": 65536, "window_10s_up": 2048, "high_upload": false}
+            ],
+            "traffic_overview": {
+                "today": {"up": 1000, "down": 2000, "total": 3000},
+                "week": {"up": 3000, "down": 4000, "total": 7000},
+                "month": {"up": 5000, "down": 6000, "total": 11000},
+                "all_time": {"up": 7000, "down": 8000, "total": 15000}
+            },
+            "traffic_stats": {
+                "today": {"up": 1000, "down": 2000, "total": 3000},
+                "daily": [{"key": "2026-12-07", "label": "今天 (12/07)", "up": 1000, "down": 2000, "total": 3000}],
+                "weekly": null,
+                "monthly": null,
+                "nodes_today": null,
+                "nodes_week": null,
+                "nodes_month": [{"key": "1.1.1.1:443", "name": "HK", "up": 5000, "down": 6000, "total": 11000, "pct": 100.0}],
+                "nodes_all": null,
+                "apps_today": [{"name": "chrome.exe", "up": 1000, "down": 2000, "total": 3000, "pct": 100.0}],
+                "apps_week": null,
+                "apps_month": null,
+                "apps_all": null,
+                "pending_bytes": 3000
+            },
             "custom_rules": null,
             "logs": null,
             "tun_enabled": false,
@@ -1113,6 +1272,18 @@ mod tests {
         assert_eq!(snap.nodes.len(), 2);
         assert_eq!(snap.nodes[0].name, "4837");
         assert_eq!(snap.nodes[1].name, "GIA");
+        assert_eq!(snap.top_uploads.len(), 1);
+        assert_eq!(snap.top_uploads[0].hits, 12);
+        assert_eq!(snap.top_uploads[0].up_bytes, 4096);
+        assert_eq!(snap.top_uploads[0].down_bytes, 65536);
+        assert_eq!(snap.live_streams.len(), 1);
+        assert_eq!(snap.live_streams[0].app, "Cursor.exe");
+        assert_eq!(snap.traffic_overview.month.total, 11000);
+        let ts = snap.traffic_stats.as_ref().unwrap();
+        assert_eq!(ts.daily.len(), 1);
+        assert_eq!(ts.nodes_month[0].name, "HK");
+        assert_eq!(ts.apps_today[0].name, "chrome.exe");
+        assert!(ts.weekly.is_empty());
         assert_eq!(snap.tun_stack, "mixed");
         assert_eq!(snap.tun_exclude_cidrs, vec!["192.168.50.0/24"]);
         assert!(snap.app_install.as_ref().unwrap().autostart);

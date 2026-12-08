@@ -22,6 +22,7 @@ const (
 // TargetTrafficStat holds cumulative and 10s sliding-window upload/download stats for a destination.
 type TargetTrafficStat struct {
 	Target      string    `json:"target"`
+	Hits        uint64    `json:"hits"`
 	UpBytes     uint64    `json:"total_up"`
 	DownBytes   uint64    `json:"total_down"`
 	Window10sUp uint64    `json:"window_10s_up"`
@@ -36,6 +37,7 @@ type uploadSecBucket struct {
 
 type targetTrafficEntry struct {
 	target      string
+	hits        uint64
 	upBytes     uint64
 	downBytes   uint64
 	lastSeen    time.Time
@@ -67,18 +69,7 @@ func windowUploadLocked(ent *targetTrafficEntry, nowSec int64) uint64 {
 	return winUp
 }
 
-func (t *targetTrafficTracker) Record(target string, upBytes, downBytes uint64) (alertMsg string) {
-	if upBytes == 0 && downBytes == 0 {
-		return ""
-	}
-	clean := strings.TrimSpace(target)
-	if clean == "" {
-		return ""
-	}
-	now := t.nowFn()
-	nowSec := now.Unix()
-
-	t.mu.Lock()
+func (t *targetTrafficTracker) getOrCreateLocked(clean string, now time.Time) *targetTrafficEntry {
 	ent, ok := t.entries[clean]
 	if !ok {
 		if len(t.entries) >= maxTrackedTrafficTargets {
@@ -96,6 +87,38 @@ func (t *targetTrafficTracker) Record(target string, upBytes, downBytes uint64) 
 		}
 		ent = &targetTrafficEntry{target: clean}
 		t.entries[clean] = ent
+	}
+	return ent
+}
+
+func (t *targetTrafficTracker) RecordHit(target string) {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return
+	}
+	now := t.nowFn()
+	t.mu.Lock()
+	ent := t.getOrCreateLocked(clean, now)
+	ent.hits++
+	ent.lastSeen = now
+	t.mu.Unlock()
+}
+
+func (t *targetTrafficTracker) Record(target string, upBytes, downBytes uint64) (alertMsg string) {
+	if upBytes == 0 && downBytes == 0 {
+		return ""
+	}
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return ""
+	}
+	now := t.nowFn()
+	nowSec := now.Unix()
+
+	t.mu.Lock()
+	ent := t.getOrCreateLocked(clean, now)
+	if ent.hits == 0 {
+		ent.hits = 1
 	}
 	ent.upBytes += upBytes
 	ent.downBytes += downBytes
@@ -132,6 +155,7 @@ func (t *targetTrafficTracker) TopUpload(limit int) []TargetTrafficStat {
 		winUp := windowUploadLocked(ent, nowSec)
 		out = append(out, TargetTrafficStat{
 			Target:      ent.target,
+			Hits:        ent.hits,
 			UpBytes:     ent.upBytes,
 			DownBytes:   ent.downBytes,
 			Window10sUp: winUp,
@@ -160,15 +184,35 @@ func (t *targetTrafficTracker) TopUpload(limit int) []TargetTrafficStat {
 // and track live active connections in Engine.
 type trackedDataStream struct {
 	gft.DataStream
-	eng       *Engine
-	id        uint64
-	source    string
-	target    string
-	action    string
-	startedAt time.Time
-	upBytes   atomic.Uint64
-	downBytes atomic.Uint64
-	closeOnce sync.Once
+	eng            *Engine
+	id             uint64
+	source         string
+	target         string
+	action         string
+	app            atomic.Value // string
+	appInitCounted atomic.Bool
+	startedAt      time.Time
+	upBytes        atomic.Uint64
+	downBytes      atomic.Uint64
+	closeOnce      sync.Once
+}
+
+func (s *trackedDataStream) App() string {
+	v, _ := s.app.Load().(string)
+	return v
+}
+
+func (s *trackedDataStream) SetApp(app string) {
+	clean := strings.TrimSpace(app)
+	if clean == "" {
+		return
+	}
+	s.app.Store(clean)
+	if s.eng != nil && s.action == "PROXY" && s.appInitCounted.CompareAndSwap(false, true) {
+		if initUp := s.upBytes.Load(); initUp > 0 {
+			s.eng.RecordAppTraffic(clean, initUp, 0)
+		}
+	}
 }
 
 func (s *trackedDataStream) Read(p []byte) (int, error) {
@@ -177,6 +221,9 @@ func (s *trackedDataStream) Read(p []byte) (int, error) {
 		s.downBytes.Add(uint64(n))
 		if s.eng != nil {
 			s.eng.RecordTargetTraffic(s.target, 0, uint64(n))
+			if s.action == "PROXY" {
+				s.eng.RecordAppTraffic(s.App(), 0, uint64(n))
+			}
 		}
 	}
 	return n, err
@@ -188,6 +235,9 @@ func (s *trackedDataStream) Write(p []byte) (int, error) {
 		s.upBytes.Add(uint64(n))
 		if s.eng != nil {
 			s.eng.RecordTargetTraffic(s.target, uint64(n), 0)
+			if s.action == "PROXY" {
+				s.eng.RecordAppTraffic(s.App(), uint64(n), 0)
+			}
 		}
 	}
 	return n, err

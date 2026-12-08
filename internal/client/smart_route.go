@@ -672,8 +672,9 @@ func (e *Engine) RecentRoutes() []RecentRouteEntry {
 	return e.recentRoutes.EntriesNewestFirst()
 }
 
-// AppendCustomRule inserts ruleLine (e.g. "DOMAIN-SUFFIX,xxx.com,DIRECT") at highest
-// precedence (replacing any existing rule for the same target) and clears smart cache.
+// AppendCustomRule inserts ruleLine (e.g. "DOMAIN-SUFFIX,xxx.com,DIRECT") ahead of all other
+// configured custom rules (replacing any existing rule for the same target) and clears smart cache.
+// Rules in rules.txt are still evaluated before configured rules.
 func (e *Engine) AppendCustomRule(ruleLine string) error {
 	ln := strings.TrimSpace(ruleLine)
 	if ln == "" {

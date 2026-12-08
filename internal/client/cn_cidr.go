@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"sync"
 )
 
@@ -159,6 +160,54 @@ func initCNIPv6CIDRs() {
 		}
 		cnIPv6Ranges = ranges
 	})
+}
+
+// ipv6Span is a closed 128-bit address interval [lo, hi] split into high/low 64-bit halves.
+type ipv6Span struct {
+	loHi, loLo uint64
+	hiHi, hiLo uint64
+}
+
+func less128(aHi, aLo, bHi, bLo uint64) bool {
+	return aHi < bHi || (aHi == bHi && aLo < bLo)
+}
+
+// buildIPv6Spans converts prefix ranges into sorted, merged intervals for O(log n) lookup.
+func buildIPv6Spans(ranges []ipv6Range) []ipv6Span {
+	spans := make([]ipv6Span, 0, len(ranges))
+	for _, r := range ranges {
+		spans = append(spans, ipv6Span{
+			loHi: r.netHi, loLo: r.netLo,
+			hiHi: r.netHi | ^r.maskHi, hiLo: r.netLo | ^r.maskLo,
+		})
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		return less128(spans[i].loHi, spans[i].loLo, spans[j].loHi, spans[j].loLo)
+	})
+	merged := spans[:0]
+	for _, s := range spans {
+		if n := len(merged); n > 0 && !less128(merged[n-1].hiHi, merged[n-1].hiLo, s.loHi, s.loLo) {
+			if less128(merged[n-1].hiHi, merged[n-1].hiLo, s.hiHi, s.hiLo) {
+				merged[n-1].hiHi, merged[n-1].hiLo = s.hiHi, s.hiLo
+			}
+			continue
+		}
+		merged = append(merged, s)
+	}
+	return merged
+}
+
+// containsIPv6 reports whether ip16 falls inside any span (spans must come from buildIPv6Spans).
+func containsIPv6(spans []ipv6Span, ip16 net.IP) bool {
+	if len(ip16) < 16 || len(spans) == 0 {
+		return false
+	}
+	hi := binary.BigEndian.Uint64(ip16[0:8])
+	lo := binary.BigEndian.Uint64(ip16[8:16])
+	idx := sort.Search(len(spans), func(i int) bool {
+		return !less128(spans[i].hiHi, spans[i].hiLo, hi, lo) // span.hi >= ip
+	})
+	return idx < len(spans) && !less128(hi, lo, spans[idx].loHi, spans[idx].loLo) // ip >= span.lo
 }
 
 func appendBuiltinCNIPv6Ranges(dst []ipv6Range) []ipv6Range {
