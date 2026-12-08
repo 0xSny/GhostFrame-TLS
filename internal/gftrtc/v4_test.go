@@ -274,8 +274,25 @@ func TestDynamicFrameSizesAndRTCPMimic(t *testing.T) {
 	if _, err := st.Write(buf); err != nil {
 		t.Fatal(err)
 	}
-	_ = st.Close()
-	time.Sleep(120 * time.Millisecond)
+	// Graceful half-close: a bare Close() before EOF is an abort that RSTs and discards
+	// every still-queued chunk, so the wire would only carry whatever the sender happened
+	// to pop between Write() returning and Close() (often nothing on slow -race runners).
+	_ = st.CloseWrite()
+	defer st.Close()
+	dataPkts := func() int {
+		capPC.mu.Lock()
+		defer capPC.mu.Unlock()
+		n := 0
+		for _, sz := range capPC.sizes {
+			if sz >= MinUDPPayloadJitter/2 {
+				n++
+			}
+		}
+		return n
+	}
+	for deadline := time.Now().Add(5 * time.Second); dataPkts() < 48 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	capPC.mu.Lock()
 	sizes := append([]int(nil), capPC.sizes...)
