@@ -482,3 +482,18 @@ func TestBuildNFTablesScriptIPv6EnabledAndConfigSync(t *testing.T) {
 		t.Fatalf("expected >= 500 embedded CN IPv6 CIDRs, got %d", len(v6cn))
 	}
 }
+
+func TestBackendProxiesUDP(t *testing.T) {
+	for backend, want := range map[string]bool{
+		"nftables (fw4 TPROXY+DNS+IPv6)":               true,
+		"nftables (fw4 TPROXY+DNS; IPv6 disabled (x))": true,
+		"nftables (REDIRECT+DNS fallback)":             false,
+		"nftables (fw4 REDIRECT+DNS)":                  false,
+		"iptables (REDIRECT+DNS)":                      false,
+		"standby (node disconnected)":                  false,
+	} {
+		if got := BackendProxiesUDP(backend); got != want {
+			t.Errorf("BackendProxiesUDP(%q) = %v, want %v", backend, got, want)
+		}
+	}
+}

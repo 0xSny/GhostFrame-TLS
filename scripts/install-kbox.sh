@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# KestrelBox (Kestrel iStoreOS / OpenWrt arm64 Side-Router) Verified Binary Installer
+# KestrelBox (Kestrel iStoreOS / OpenWrt arm64 & x86_64 Side-Router) Verified Binary Installer
 # Downloads prebuilt pure-binary bundle + signed manifest from distribution repo,
 # verifies Ed25519 signature, version, arch, byte size, SHA-256, and tar entries
 # BEFORE extracting or stopping the running router service.
@@ -73,12 +73,42 @@ case "$ARCH" in
 	aarch64|arm64)
 		PKG="kbox-istoreos-arm64.tar.gz"
 		MANIFEST_ARCH="arm64"
+		MANIFEST_NAME="kbox-manifest.txt"
+		;;
+	x86_64|amd64)
+		PKG="kbox-istoreos-amd64.tar.gz"
+		MANIFEST_ARCH="amd64"
+		MANIFEST_NAME="kbox-manifest-amd64.txt"
 		;;
 	*)
-		echo "[KestrelBox] Unsupported architecture: $ARCH (requires aarch64/arm64)" >&2
+		echo "[KestrelBox] Unsupported architecture: $ARCH (supported: aarch64/arm64, x86_64/amd64)" >&2
 		exit 1
 		;;
 esac
+
+# Manifest verification needs `openssl pkeyutl -rawin` (OpenSSL 3.x, package openssl-util).
+openssl_can_verify() {
+	command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'
+}
+
+ensure_openssl() {
+	openssl_can_verify && return 0
+	echo "[KestrelBox] openssl (with Ed25519 -rawin support) not found; trying to install openssl-util ..." >&2
+	if command -v apk >/dev/null 2>&1; then
+		(apk update >/dev/null 2>&1 && apk add openssl-util >/dev/null 2>&1) || true
+	elif command -v opkg >/dev/null 2>&1; then
+		(opkg update >/dev/null 2>&1 && opkg install openssl-util >/dev/null 2>&1) || true
+	fi
+	openssl_can_verify && return 0
+	echo "[KestrelBox] ERROR: Cannot verify the release signature: openssl 3.x (package openssl-util) is required." >&2
+	echo "[KestrelBox]        Install it, then re-run this installer:" >&2
+	if command -v apk >/dev/null 2>&1; then
+		echo "[KestrelBox]          apk update && apk add openssl-util" >&2
+	else
+		echo "[KestrelBox]          opkg update && opkg install openssl-util" >&2
+	fi
+	return 1
+}
 
 if [ "$TAG" = "latest" ]; then
 	BASE_URL="${MIRROR_PREFIX}https://github.com/${DIST_REPO}/releases/latest/download"
@@ -88,7 +118,7 @@ fi
 
 PKG_URL="${BASE_URL}/${PKG}"
 if [ -z "$MANIFEST_URL" ]; then
-	MANIFEST_URL="${BASE_URL}/kbox-manifest.txt"
+	MANIFEST_URL="${BASE_URL}/${MANIFEST_NAME}"
 fi
 SIG_URL="${MANIFEST_URL}.sig"
 
@@ -105,10 +135,7 @@ if [ "$ALLOW_UNSIGNED_DEV" -ne 1 ]; then
 		echo "[KestrelBox] ERROR: No trusted release public key configured (--pubkey or KBOX_PUBKEY_PEM). Refusing unverified install." >&2
 		exit 1
 	fi
-	if ! command -v openssl >/dev/null 2>&1; then
-		echo "[KestrelBox] ERROR: openssl is required to verify manifest signature." >&2
-		exit 1
-	fi
+	ensure_openssl || exit 1
 	echo "[KestrelBox] Downloading signature $SIG_URL ..."
 	curl -fsSL --retry 3 -o "$TMP_DIR/kbox-manifest.txt.sig" "$SIG_URL"
 	if ! openssl pkeyutl -verify -pubin -inkey "$PUBKEY_FILE" -rawin \

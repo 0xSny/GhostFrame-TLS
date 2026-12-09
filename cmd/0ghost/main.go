@@ -36,6 +36,8 @@ type GatewayService struct {
 	tokenPath      string
 	bootstrapToken string
 	engine         *client.Engine
+	sessions       *webSessionStore
+	loginLimit     *loginLimiter
 
 	mu        sync.RWMutex
 	fwOpMu    sync.Mutex
@@ -112,6 +114,8 @@ func NewGatewayService(cfgPath, webOverride string) (*GatewayService, error) {
 		tokenPath:      tokenPath,
 		bootstrapToken: bootstrapToken,
 		engine:         eng,
+		sessions:       newWebSessionStore(),
+		loginLimit:     newLoginLimiter(),
 		gwCfg:          gwCfg,
 		lanIface:       iface,
 		lanIP:          lanIP,
@@ -631,6 +635,7 @@ func (s *GatewayService) Snapshot() map[string]any {
 	tpStats := tproxy.Stats{
 		FirewallActive:  fwActive,
 		FirewallBackend: fwBackend,
+		UDPTransparent:  fwActive && tproxy.BackendProxiesUDP(fwBackend),
 		LanIface:        lanIface,
 		LanIP:           lanIP,
 		GatewayIP:       gwIP,
@@ -684,6 +689,22 @@ func (s *GatewayService) Snapshot() map[string]any {
 	return st
 }
 
+const (
+	defaultMemoryLimit = 240 << 20 // keep in sync with GOMEMLIMIT in openwrt/.../etc/init.d/kbox
+	defaultGCPercent   = 40        // keep in sync with GOGC in openwrt/.../etc/init.d/kbox
+)
+
+// applyRuntimeMemoryDefaults sets the Go memory limit and GC target only when the
+// environment does not already set them, so GOMEMLIMIT/GOGC from procd are honored.
+func applyRuntimeMemoryDefaults() {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
+		debug.SetMemoryLimit(defaultMemoryLimit)
+	}
+	if strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		debug.SetGCPercent(defaultGCPercent)
+	}
+}
+
 func main() {
 	cfgPath := flag.String("config", "/etc/kbox/config.json", "path to KestrelBox unified config file")
 	webAddr := flag.String("web", "", "override Web console listen address (default 127.0.0.1:19080)")
@@ -706,8 +727,9 @@ func main() {
 	}
 
 	// N1 S905D (2GB RAM) side-router memory tuning + full v4.0 LTS dual-track RTC.
-	debug.SetMemoryLimit(128 << 20)
-	debug.SetGCPercent(40)
+	// procd (/etc/init.d/kbox) sets GOMEMLIMIT/GOGC; these defaults only apply when
+	// kbox runs without them, so the init script stays the single source of truth.
+	applyRuntimeMemoryDefaults()
 	gft.SetLowMemMode(false)
 
 	svc, err := NewGatewayService(resolvedCfg, *webAddr)

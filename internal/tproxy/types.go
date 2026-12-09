@@ -1,6 +1,9 @@
 package tproxy
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // GatewayMode controls how 0Ghost intercepts LAN and local router traffic.
 type GatewayMode string
@@ -155,6 +158,9 @@ type FirewallSpec struct {
 type Stats struct {
 	FirewallActive  bool           `json:"firewall_active"`
 	FirewallBackend string         `json:"firewall_backend"`
+	// UDPTransparent is false when the firewall is mounted in REDIRECT fallback mode
+	// (no nft_tproxy kernel module): only TCP is taken over and UDP/QUIC goes direct.
+	UDPTransparent bool `json:"udp_transparent"`
 	LanIface        string         `json:"lan_iface"`
 	LanIP           string         `json:"lan_ip"`
 	GatewayIP       string         `json:"gateway_ip"`
@@ -165,4 +171,10 @@ type Stats struct {
 	DNSTunnelHits   uint64         `json:"dns_tunnel_hits"`
 	DNSRejectHits   uint64         `json:"dns_reject_hits"`
 	Conflicts       ConflictReport `json:"conflicts"`
+}
+
+// BackendProxiesUDP reports whether a firewall backend label from ApplyFirewall
+// takes over UDP (TPROXY) rather than only TCP (REDIRECT fallback).
+func BackendProxiesUDP(backend string) bool {
+	return strings.Contains(backend, "TPROXY")
 }

@@ -2,11 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -60,6 +57,11 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		clientKey := loginClientKey(r)
+		if blocked, wait := s.loginLimit.Blocked(clientKey); blocked {
+			writeTooManyAttempts(w, wait)
+			return
+		}
 		var req struct {
 			Password string `json:"password"`
 		}
@@ -67,25 +69,24 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		cfg := s.getGatewayConfig()
-		want := strings.TrimSpace(cfg.WebPassword)
-		if want == "" {
-			want = s.BootstrapToken()
-		}
+		want := s.authSecret()
 		if want == "" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Password)), []byte(want)) != 1 {
+			s.loginLimit.Failure(clientKey)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "口令错误"})
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     "kbox_auth",
-			Value:    computeWebAuthToken(want),
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteStrictMode,
-			MaxAge:   86400 * 7,
-		})
+		s.loginLimit.Success(clientKey)
+		setSessionCookie(w, s.sessions.Issue())
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+
+	mux.HandleFunc("/api/auth/logout", postOnly(func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie(webSessionCookie); err == nil && c.Value != "" {
+			s.sessions.Revoke(c.Value)
+		}
+		clearSessionCookie(w)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Snapshot())
@@ -299,6 +300,10 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 
 		s.mu.Lock()
 		cfg := s.gwCfg
+		oldAuthSecret := strings.TrimSpace(cfg.WebPassword)
+		if oldAuthSecret == "" {
+			oldAuthSecret = s.bootstrapToken
+		}
 		if req.GatewayMode != nil {
 			cfg.GatewayMode = tproxy.GatewayMode(strings.ToLower(strings.TrimSpace(*req.GatewayMode)))
 		}
@@ -386,17 +391,16 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 		} else if s.bootstrapToken == "" {
 			s.bootstrapToken = loadOrCreateBootstrapToken(s.tokenPath)
 		}
+		curAuthSecret := newAuthSecret
+		if curAuthSecret == "" {
+			curAuthSecret = s.bootstrapToken
+		}
 		dnsSrv := s.dnsSrv
 		s.mu.Unlock()
-		if newAuthSecret != "" {
-			http.SetCookie(w, &http.Cookie{
-				Name:     "kbox_auth",
-				Value:    computeWebAuthToken(newAuthSecret),
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteStrictMode,
-				MaxAge:   86400 * 7,
-			})
+		if curAuthSecret != oldAuthSecret {
+			// Console secret changed: sign out every other browser, keep this one signed in.
+			s.sessions.RevokeAll()
+			setSessionCookie(w, s.sessions.Issue())
 		}
 
 		if b, err := json.Marshal(cfg); err == nil {
@@ -565,7 +569,18 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			}
 			if rNorm.URL.Path != "/api/auth/info" && rNorm.URL.Path != "/api/auth/login" {
 				cfg := s.getGatewayConfig()
+				headerSecret := presentedHeaderSecret(rNorm)
+				clientKey := loginClientKey(rNorm)
+				if headerSecret {
+					if blocked, wait := s.loginLimit.Blocked(clientKey); blocked {
+						writeTooManyAttempts(w, wait)
+						return
+					}
+				}
 				if !s.isAuthorizedRequest(rNorm, cfg.WebPassword) {
+					if headerSecret {
+						s.loginLimit.Failure(clientKey)
+					}
 					writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "authentication required"})
 					return
 				}
@@ -660,16 +675,23 @@ func (s *GatewayService) isSameOriginAPIRequest(r *http.Request) bool {
 	return true
 }
 
-func computeWebAuthToken(secret string) string {
-	mac := hmac.New(sha256.New, []byte("ghost0-web-session-v1"))
-	_, _ = mac.Write([]byte(secret))
-	return hex.EncodeToString(mac.Sum(nil))
+// authSecret is the console password, or the bootstrap pairing token while no password is set.
+func (s *GatewayService) authSecret() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if want := strings.TrimSpace(s.gwCfg.WebPassword); want != "" {
+		return want
+	}
+	return s.bootstrapToken
 }
 
 func (s *GatewayService) isAuthorizedRequest(r *http.Request, password string) bool {
 	want := strings.TrimSpace(password)
 	if want == "" {
 		want = s.BootstrapToken()
+	}
+	if c, err := r.Cookie(webSessionCookie); err == nil && c.Value != "" && s.sessions.Valid(c.Value) {
+		return true
 	}
 	if want == "" {
 		return false
@@ -682,12 +704,6 @@ func (s *GatewayService) isAuthorizedRequest(r *http.Request, password string) b
 	}
 	if hdr := strings.TrimSpace(r.Header.Get("X-Ghost-Token")); hdr != "" {
 		if subtle.ConstantTimeCompare([]byte(hdr), []byte(want)) == 1 {
-			return true
-		}
-	}
-	if c, err := r.Cookie("kbox_auth"); err == nil && c.Value != "" {
-		expectedTok := computeWebAuthToken(want)
-		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(expectedTok)) == 1 {
 			return true
 		}
 	}

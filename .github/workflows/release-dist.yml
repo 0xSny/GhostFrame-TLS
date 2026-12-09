@@ -101,7 +101,7 @@ jobs:
           REL_VER: ${{ needs.prepare-release.outputs.rel_ver }}
         run: |
           set -euo pipefail
-          mkdir -p dist _stage_kbox/usr/bin
+          mkdir -p dist
 
           export CGO_ENABLED=0
           VER_X="-X ghostframe/internal/tui.CurrentVersion=${REL_VER} -X ghostframe/internal/client.Version=${REL_VER} -X ghostframe/internal/server.Version=${REL_VER} -X main.gatewayVersion=${REL_VER} -X main.version=${REL_VER}"
@@ -109,16 +109,19 @@ jobs:
 
           GOOS=linux   GOARCH=amd64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-amd64 ./cmd/gft-server
           GOOS=linux   GOARCH=arm64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-arm64 ./cmd/gft-server
-          GOOS=linux   GOARCH=arm64 go build "${FLAGS[@]}" -o _stage_kbox/usr/bin/kbox ./cmd/0ghost
 
-          cp -r openwrt/luci-app-0ghost/etc _stage_kbox/
-          cp -r openwrt/luci-app-0ghost/usr/* _stage_kbox/usr/
-          cp -r openwrt/luci-app-0ghost/www _stage_kbox/
-          cp openwrt/luci-app-0ghost/install-local.sh _stage_kbox/install-local.sh
-          chmod 0755 _stage_kbox/usr/bin/kbox _stage_kbox/etc/init.d/kbox \
-                     _stage_kbox/etc/hotplug.d/iface/99-kbox _stage_kbox/etc/hotplug.d/firewall/99-kbox \
-                     _stage_kbox/install-local.sh
-          tar -czf dist/kbox-istoreos-arm64.tar.gz -C _stage_kbox .
+          for arch in arm64 amd64; do
+            rm -rf _stage_kbox && mkdir -p _stage_kbox/usr/bin
+            GOOS=linux GOARCH="${arch}" go build "${FLAGS[@]}" -o _stage_kbox/usr/bin/kbox ./cmd/0ghost
+            cp -r openwrt/luci-app-0ghost/etc _stage_kbox/
+            cp -r openwrt/luci-app-0ghost/usr/* _stage_kbox/usr/
+            cp -r openwrt/luci-app-0ghost/www _stage_kbox/
+            cp openwrt/luci-app-0ghost/install-local.sh _stage_kbox/install-local.sh
+            chmod 0755 _stage_kbox/usr/bin/kbox _stage_kbox/etc/init.d/kbox \
+                       _stage_kbox/etc/hotplug.d/iface/99-kbox _stage_kbox/etc/hotplug.d/firewall/99-kbox \
+                       _stage_kbox/install-local.sh
+            tar -czf "dist/kbox-istoreos-${arch}.tar.gz" -C _stage_kbox .
+          done
           rm -rf _stage_kbox
 
           cp install.sh dist/install.sh
@@ -411,6 +414,7 @@ jobs:
             kestrel-server-linux-arm64 \
             Kestrel-Max-Setup.exe \
             kbox-istoreos-arm64.tar.gz \
+            kbox-istoreos-amd64.tar.gz \
             Kestrel-Duo-Unsigned.ipa \
             Kestrel-Android.apk \
             install.sh \
@@ -434,19 +438,24 @@ jobs:
           echo "has_dist_token=${HAS_DIST}" >> "$GITHUB_OUTPUT"
 
           DUO_SIZE="$(stat -c%s release-out/Kestrel-Duo-Unsigned.ipa)"
-          KBOX_SIZE="$(stat -c%s release-out/kbox-istoreos-arm64.tar.gz)"
-          KBOX_SHA="$(sha256sum release-out/kbox-istoreos-arm64.tar.gz | awk '{print $1}')"
           NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           BASE_DL="https://github.com/${TARGET_REPO}/releases/download/${TAG}"
 
-          cat > release-out/kbox-manifest.txt <<EOF
+          # One signed manifest per router arch; arm64 keeps the original name for older installers.
+          for arch in arm64 amd64; do
+            KBOX_FILE="kbox-istoreos-${arch}.tar.gz"
+            KBOX_SIZE="$(stat -c%s "release-out/${KBOX_FILE}")"
+            KBOX_SHA="$(sha256sum "release-out/${KBOX_FILE}" | awk '{print $1}')"
+            if [ "$arch" = "arm64" ]; then MANIFEST="kbox-manifest.txt"; else MANIFEST="kbox-manifest-${arch}.txt"; fi
+            cat > "release-out/${MANIFEST}" <<EOF
           version=${TAG}
-          arch=arm64
-          file=kbox-istoreos-arm64.tar.gz
+          arch=${arch}
+          file=${KBOX_FILE}
           size=${KBOX_SIZE}
           sha256=${KBOX_SHA}
           commit=${GITHUB_SHA}
           EOF
+          done
 
           python3 - <<PY
           import json
@@ -488,8 +497,10 @@ jobs:
           if [ -n "${RELEASE_SIGNING_KEY_PEM:-}" ]; then
             printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$RUNNER_TEMP/release-signing.pem"
             chmod 600 "$RUNNER_TEMP/release-signing.pem"
-            openssl pkeyutl -sign -inkey "$RUNNER_TEMP/release-signing.pem" -rawin \
-              -in release-out/kbox-manifest.txt -out release-out/kbox-manifest.txt.sig
+            for m in kbox-manifest.txt kbox-manifest-amd64.txt; do
+              openssl pkeyutl -sign -inkey "$RUNNER_TEMP/release-signing.pem" -rawin \
+                -in "release-out/${m}" -out "release-out/${m}.sig"
+            done
             openssl pkeyutl -sign -inkey "$RUNNER_TEMP/release-signing.pem" -rawin \
               -in release-out/checksums.txt -out release-out/checksums.txt.sig
             rm -f "$RUNNER_TEMP/release-signing.pem"

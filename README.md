@@ -37,7 +37,7 @@
 | **Windows Desktop GUI (`Kestrel Max`)** | `desktop-max/`, `cmd/kestrel-max`, `cmd/kestrel-max-svc`, `desktop-max-installer/`, `internal/{winui,wininstall,wintun,tunsvc}` | Rust Direct2D/DirectWrite native GPU client + Go core (`kestrel-max-core.exe`) + Wintun L3/L4 TUN service (`kestrel-max-svc.exe`), `Kestrel-Max-Setup` installer, GitHub OTA updater (`SHA-256` + `MZ`), Registry backup |
 | **Android Client** | `android/`, `mobile/`, `internal/tunstack/` | Kotlin/Compose UI + `VpnService` + GoMobile AAR + `gVisor` L3/L4 TUN stack (`Rule \| Global \| Core`) |
 | **iOS Client (`Kestrel Duo`)** | `ios/`, `mobile/`, `internal/tunstack/` | **Kestrel Duo** (`NEPacketTunnelProvider` True TUN L3/L4 `gVisor` stack + Fake-IP persistence + iOS 18 Control Center `AudioPlaybackIntent` widget) |
-| **iStoreOS / OpenWrt (`KestrelBox`)** | `cmd/0ghost`, `internal/tproxy`, `openwrt/luci-app-0ghost/` | Phicomm N1 (`linux/arm64`) `kbox` `fw4 nftables` TPROXY / `REDIRECT` fallback, Split-DNS (`:7853`), full APNIC `@cn_ipv4` set + `/etc/kbox/cn_ipv4.txt` override, `hotplug.d` + 12s watchdog, bootstrap-token/password-gated WebUI (`127.0.0.1:19080` + `/kbox/`), LuCI top-pinned `KestrelBox` panel |
+| **iStoreOS / OpenWrt (`KestrelBox`)** | `cmd/0ghost`, `internal/tproxy`, `openwrt/luci-app-0ghost/` | Phicomm N1 (`linux/arm64`) or x86 (`linux/amd64`) `kbox` `fw4 nftables` TPROXY / `REDIRECT` fallback (console warns when UDP is not proxied), Split-DNS (`:7853`), full APNIC `@cn_ipv4` set + `/etc/kbox/cn_ipv4.txt` override, `hotplug.d` + 12s watchdog, bootstrap-token/password-gated WebUI (random server-side sessions, login backoff) (`127.0.0.1:19080` + `/kbox/`), LuCI top-pinned `KestrelBox` panel |
 
 > Note: `gvisor.dev/gvisor` is strictly isolated inside `internal/tunstack` and `mobile` so server, Windows `Kestrel-Max` core, and `KestrelBox` builds never link `gvisor`.
 
@@ -47,7 +47,7 @@
 | :--- | :--- | :--- |
 | **System Interception (`Rule` / `Global`)** | Takes over OS proxy (Windows WinINET) or system VPN/TUN (`Android` / `iOS Duo` / `KestrelBox`) | `Rule` bypasses LAN & Mainland China; `Global` tunnels all non-LAN traffic |
 | **Local Proxy Only (`Core`)** | Runs local SOCKS5 (`:10808`) & HTTP (`:10809`) listeners without modifying OS proxy or mounting TUN/TPROXY | Ideal for manual per-app proxy or upstream chaining |
-| **Installer vs Portable Upgrade** | `Kestrel-Max-Setup` installs `Kestrel-Max.exe`, `kestrel-max-core.exe`, and `kestrel-max-svc.exe` to `%LocalAppData%\Kestrel` with Start Menu shortcut & uninstaller; portable `.exe` updates in-place | Router `install-kbox.sh` verifies signed `kbox-manifest.txt` (`RELEASE_SIGNING_KEY_PEM` / `--pubkey`) before stopping `kbox` |
+| **Installer vs Portable Upgrade** | `Kestrel-Max-Setup` installs `Kestrel-Max.exe`, `kestrel-max-core.exe`, and `kestrel-max-svc.exe` to `%LocalAppData%\Kestrel` with Start Menu shortcut & uninstaller; portable `.exe` updates in-place | Router `install-kbox.sh` verifies signed `kbox-manifest.txt` (arm64) / `kbox-manifest-amd64.txt` (`RELEASE_SIGNING_KEY_PEM` / `--pubkey`, needs `openssl-util`, auto-installed if missing) before stopping `kbox` |
 
 ---
 
@@ -59,7 +59,7 @@
 │   ├── gft-server/             # Dual-stack server & `ksl` TUI control center (`kestrel-server`)
 │   ├── kestrel-max/            # Windows Kestrel-Max Go core (`kestrel-max-core.exe`)
 │   ├── kestrel-max-svc/        # Windows privileged Wintun TUN service (`kestrel-max-svc.exe`)
-│   └── 0ghost/                 # iStoreOS arm64 transparent side-router daemon (`kbox`) & WebUI (:19080)
+│   └── 0ghost/                 # iStoreOS arm64/amd64 transparent side-router daemon (`kbox`) & WebUI (:19080)
 ├── desktop-max/                # Windows Kestrel-Max native Direct2D/DirectWrite GUI (Rust)
 ├── desktop-max-installer/      # Windows Kestrel-Max native installer stub (Rust)
 ├── internal/
@@ -152,7 +152,7 @@ All workflows under `.github/workflows/` use strict `paths` filters so platform 
 
 - `ci.yml` — Core & server vet, `-race` tests (Linux & Windows), fuzz smoke tests, and cross-compile verification.
 - `build-max.yml` — Windows `Kestrel-Max` (`Kestrel-Max.exe`, `kestrel-max-core.exe`, `kestrel-max-svc.exe`, `Kestrel-Max-Setup.exe`) build, tracked-secret audit, and zero-`gvisor` check.
-- `build-0ghost.yml` — `kbox` (`arm64` / `amd64`) and offline `kbox-istoreos-arm64.tar.gz` (`KestrelBox` LuCI panel) packaging.
+- `build-0ghost.yml` — `kbox` (`arm64` / `amd64`) and offline `kbox-istoreos-{arm64,amd64}.tar.gz` (`KestrelBox` LuCI panel) packaging.
 - `ios-dual-ipa.yml` — `macos-15` GoMobile + XcodeGen builds for `Kestrel-Duo-Unsigned.ipa` and `Kestrel-Air-Unsigned.ipa`.
 - `release-dist.yml` — On `v*` tags or manual `workflow_dispatch`, builds all platform binaries, `install.sh`, `install-kbox.sh`, `checksums.txt`, and `source.json`. When `secrets.DIST_PUSH_TOKEN` is configured, assets are automatically published to `0xSny/Ghost` Releases without exposing source code.
 

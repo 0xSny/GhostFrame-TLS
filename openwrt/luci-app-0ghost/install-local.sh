@@ -44,8 +44,28 @@ cp -f "$BASE_DIR/www/luci-static/resources/view/kbox/index.js" /www/luci-static/
 chmod 0644 /www/luci-static/resources/view/kbox/index.js
 
 # Optional non-blocking installation of nft_tproxy + nft_socket kernel modules if missing.
-if command -v opkg >/dev/null 2>&1 && [ ! -d /sys/module/nft_tproxy ]; then
-	(opkg update >/dev/null 2>&1 && opkg install kmod-nft-tproxy kmod-nft-socket >/dev/null 2>&1) || true
+# Without them kbox falls back to REDIRECT, which only takes over TCP (UDP/QUIC goes direct).
+if [ ! -d /sys/module/nft_tproxy ]; then
+	modprobe nft_tproxy >/dev/null 2>&1 || true
+	modprobe nft_socket >/dev/null 2>&1 || true
+fi
+if [ ! -d /sys/module/nft_tproxy ]; then
+	if command -v apk >/dev/null 2>&1; then
+		(apk update >/dev/null 2>&1 && apk add kmod-nft-tproxy kmod-nft-socket >/dev/null 2>&1) || true
+	elif command -v opkg >/dev/null 2>&1; then
+		(opkg update >/dev/null 2>&1 && opkg install kmod-nft-tproxy kmod-nft-socket >/dev/null 2>&1) || true
+	fi
+	modprobe nft_tproxy >/dev/null 2>&1 || true
+	modprobe nft_socket >/dev/null 2>&1 || true
+fi
+if [ ! -d /sys/module/nft_tproxy ]; then
+	echo "[KestrelBox] WARNING: kernel module nft_tproxy is unavailable; falling back to REDIRECT mode."
+	echo "[KestrelBox]          Only TCP is proxied transparently; UDP (QUIC, games) will go direct."
+	if command -v apk >/dev/null 2>&1; then
+		echo "[KestrelBox]          To fix: apk add kmod-nft-tproxy kmod-nft-socket && /etc/init.d/kbox restart"
+	else
+		echo "[KestrelBox]          To fix: opkg install kmod-nft-tproxy kmod-nft-socket && /etc/init.d/kbox restart"
+	fi
 fi
 
 # Strip any accidental CRLF line endings on shell scripts
