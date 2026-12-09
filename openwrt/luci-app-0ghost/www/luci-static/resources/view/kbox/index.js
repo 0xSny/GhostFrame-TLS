@@ -58,12 +58,12 @@ return view.extend({
 
 		var badge = E('span', {
 			style: 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;' +
-				(running ? 'background:rgba(16,185,129,.16);color:#10b981;border:1px solid rgba(16,185,129,.45);'
-				         : 'background:rgba(244,63,94,.16);color:#f43f5e;border:1px solid rgba(244,63,94,.45);')
+				(running ? 'background:#ecfdf5;color:#059669;border:1px solid #a7f3d0;'
+				         : 'background:#fff1f2;color:#e11d48;border:1px solid #fecdd3;')
 		}, running ? '● KestrelBox 运行中' : '○ KestrelBox 已停止');
 
 		var toolbar = E('div', {
-			style: 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#0c1324;color:#e6eefc;border:1px solid #1d2a49;border-radius:12px;padding:12px 16px;margin-bottom:12px;'
+			style: 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:#fff;color:#0f172a;border:1px solid #e3e8ef;border-radius:12px;padding:12px 16px;margin-bottom:12px;box-shadow:0 1px 2px rgba(15,23,42,.04);'
 		}, [
 			E('div', { style: 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;' }, [
 				E('strong', { style: 'font-size:15px;' }, 'KestrelBox 旁路由透明网关'),
@@ -89,14 +89,14 @@ return view.extend({
 
 		var frame = E('iframe', {
 			src: iframeSrc,
-			style: 'width:100%;height:calc(100dvh - 150px);min-height:600px;border:1px solid #1d2a49;border-radius:14px;background:#060913;'
+			style: 'width:100%;height:calc(100dvh - 150px);min-height:600px;border:1px solid #e3e8ef;border-radius:14px;background:#f3f5f9;'
 		});
 
 		var httpsNotice = E('div', {
-			style: 'display:none;background:#0c1324;color:#e6eefc;border:1px solid rgba(245,158,11,.45);border-radius:14px;padding:28px 24px;text-align:center;'
+			style: 'display:none;background:#fffbeb;color:#0f172a;border:1px solid #fde68a;border-radius:14px;padding:28px 24px;text-align:center;'
 		}, [
-			E('h3', { style: 'margin:0 0 10px;color:#fbbf24;' }, 'HTTPS 混合内容安全拦截提示'),
-			E('p', { style: 'margin:0 0 16px;color:#94a3b8;font-size:14px;line-height:1.7;' },
+			E('h3', { style: 'margin:0 0 10px;color:#b45309;' }, 'HTTPS 混合内容安全拦截提示'),
+			E('p', { style: 'margin:0 0 16px;color:#64748b;font-size:14px;line-height:1.7;' },
 				'当前正通过 HTTPS 访问 LuCI，但同源反代 /kbox/ 未响应；浏览器安全策略会拦截在 HTTPS iframe 内嵌入 HTTP :19080 页面（防止空白页）。'),
 			E('a', {
 				href: directUrl,

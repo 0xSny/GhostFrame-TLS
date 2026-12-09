@@ -22,7 +22,7 @@ func TestGatewayConsoleRoutesAndSettings(t *testing.T) {
 
 	mux := svc.BuildHTTPMux()
 
-	// Verify embedded cyber-dark console HTML serves on / with allowed Host header
+	// Verify embedded console HTML serves on / with allowed Host header
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19080/", nil)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
