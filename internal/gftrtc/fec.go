@@ -163,6 +163,36 @@ func (e *FECEncoder) FlushIfDueWithDelay(now time.Time, delay time.Duration) ([]
 	return p, true
 }
 
+// FlushIfDueWithPolicy works like FlushIfDueWithDelay, but a due group holding fewer than
+// minGroup source packets is closed without emitting parity. A one-packet group's parity is a
+// full duplicate of that packet (100% overhead); outside interactive UDP, ARQ recovers that
+// loss instead. The decoder never waits for parity, so skipping it is always safe.
+func (e *FECEncoder) FlushIfDueWithPolicy(now time.Time, delay time.Duration, minGroup int) ([]byte, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if delay <= 0 {
+		delay = fecFlushDelay
+	}
+	if e.count == 0 || now.Sub(e.firstAt) < delay {
+		return nil, false
+	}
+	if int(e.count) < minGroup {
+		e.dropGroupLocked()
+		return nil, false
+	}
+	return e.emitParityLocked(), true
+}
+
+// dropGroupLocked abandons the pending group without parity and advances to a fresh group ID.
+func (e *FECEncoder) dropGroupLocked() {
+	e.groupID++
+	if e.groupID == 0 {
+		e.groupID = 1
+	}
+	e.count = 0
+	e.maxLen = 0
+}
+
 func (e *FECEncoder) emitParityLocked() []byte {
 	actualCount := e.count
 	if actualCount == 0 {

@@ -1,11 +1,13 @@
 package server
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -424,12 +426,51 @@ func (p *Panel) handleConns(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	p.srv.smu.Unlock()
-	_ = json.NewEncoder(w).Encode(list)
+	writePanelJSON(w, r, list)
 }
 
+// panelAuditMaxLimit bounds ?limit= so a single poll never serializes more than the audit cap.
+const panelAuditMaxLimit = auditMax
+
+// handleAudit serves the probe audit list. Optional ?limit=N returns only the newest N entries
+// (X-Audit-Total carries the full count), and an ETag keyed on the audit change version lets
+// polling clients get a bodiless 304 when nothing changed.
 func (p *Panel) handleAudit(w http.ResponseWriter, r *http.Request) {
-	entries := p.srv.audit.List()
-	_ = json.NewEncoder(w).Encode(entries)
+	limit := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = min(n, panelAuditMaxLimit)
+		}
+	}
+	entries, total, ver := p.srv.audit.ListPage(limit)
+	etag := fmt.Sprintf(`"a%x-%x-%d"`, p.srv.started.UnixNano(), ver, limit)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("X-Audit-Total", strconv.Itoa(total))
+	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	writePanelJSON(w, r, entries)
+}
+
+// writePanelJSON encodes v as the response body, gzip-compressing bodies over 1 KiB when the
+// client accepts it (audit/conn lists compress ~10x).
+func writePanelJSON(w http.ResponseWriter, r *http.Request, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	body = append(body, '\n')
+	w.Header().Add("Vary", "Accept-Encoding")
+	if len(body) > 1024 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzip.NewWriter(w)
+		_, _ = zw.Write(body)
+		_ = zw.Close()
+		return
+	}
+	_, _ = w.Write(body)
 }
 
 func (p *Panel) handleBan(w http.ResponseWriter, r *http.Request) {

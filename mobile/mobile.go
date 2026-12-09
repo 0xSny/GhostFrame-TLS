@@ -416,8 +416,11 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 }
 
 func connectWithRetryAsync(eng *client.Engine, stopCh <-chan struct{}, wakeCh <-chan struct{}) {
+	// Each attempt runs a full RTC + uTLS handshake pair over cellular, so back off exponentially
+	// up to 2 minutes while the server stays unreachable. A network change (wakeCh) still retries
+	// immediately and resets the backoff.
 	backoff := 2 * time.Second
-	const maxBackoff = 15 * time.Second
+	const maxBackoff = 2 * time.Minute
 	attempt := 0
 
 	for {

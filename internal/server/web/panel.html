@@ -382,12 +382,22 @@ function drawChart(upArr, downArr) {
   renderLine(downArr, '#00f0ff');
 }
 
+// Only the newest AUDIT_LIMIT rows are fetched; unchanged lists come back as a bodiless 304.
+const AUDIT_LIMIT = 200;
+let auditETag = '';
+
 async function fetchAudit() {
   try {
-    const res = await fetch('api/audit');
-    if (!res.ok) return;
+    const res = await fetch('api/audit?limit=' + AUDIT_LIMIT, {
+      headers: auditETag ? { 'If-None-Match': auditETag } : {}
+    });
+    if (res.status === 304 || !res.ok) return;
+    auditETag = res.headers.get('ETag') || '';
     const list = await res.json();
-    document.getElementById('audit-count').textContent = list.length + ' Probes Trapped';
+    const total = parseInt(res.headers.get('X-Audit-Total') || '', 10);
+    const totalN = Number.isFinite(total) ? total : list.length;
+    document.getElementById('audit-count').textContent = totalN + ' Probes Trapped' +
+      (totalN > list.length ? ` (showing newest ${list.length})` : '');
     const tbody = document.getElementById('audit-tbody');
     if (list.length === 0) {
       tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No suspicious probe logs recorded yet.</td></tr>';
@@ -542,8 +552,15 @@ fetchAudit();
 fetchRTC();
 fetchParams();
 fetchLink();
-setInterval(fetchStats, 1000);
-setInterval(fetchAudit, 5000);
+// Poll only while the tab is visible; refresh immediately when it becomes visible again.
+function pollWhileVisible(fn, ms) {
+  setInterval(() => { if (!document.hidden) fn(); }, ms);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { fetchStats(); fetchAudit(); }
+});
+pollWhileVisible(fetchStats, 2000);
+pollWhileVisible(fetchAudit, 15000);
 </script>
 </body>
 </html>

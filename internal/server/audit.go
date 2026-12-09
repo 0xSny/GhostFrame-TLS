@@ -123,8 +123,32 @@ func (a *Audit) Count() int {
 }
 
 func (a *Audit) List() []AuditEntry {
+	out, _, _ := a.ListPage(0)
+	return out
+}
+
+// ListPage returns the newest-first audit entries truncated to limit (limit <= 0 returns all),
+// together with the untruncated total and the current change version for cheap conditional polling.
+func (a *Audit) ListPage(limit int) (page []AuditEntry, total int, ver uint64) {
+	out, ver := a.listAll()
+	total = len(out)
+	if limit > 0 && len(out) > limit {
+		// Keep banned IPs reachable (for Unban) even when they fall past the newest-N window.
+		page := out[:limit:limit]
+		for _, e := range out[limit:] {
+			if e.Banned {
+				page = append(page, e)
+			}
+		}
+		out = page
+	}
+	return out, total, ver
+}
+
+func (a *Audit) listAll() ([]AuditEntry, uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	ver := a.dirtyVer
 	out := make([]AuditEntry, 0, len(a.entries)+len(a.banned))
 	seen := map[string]bool{}
 	for ip, e := range a.entries {
@@ -143,7 +167,7 @@ func (a *Audit) List() []AuditEntry {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Last.After(out[j].Last) })
-	return out
+	return out, ver
 }
 
 // Clear empties all recorded audit events (preserving manual bans or clearing all when clearBans is true).

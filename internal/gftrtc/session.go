@@ -352,6 +352,9 @@ type RTCSession struct {
 	winBlockedSinceNs atomic.Int64
 	winProbeSentAtNs  atomic.Int64
 	lastUDPNs         atomic.Int64
+	// lastInteractiveUDPNs tracks only latency-sensitive UDP (games/VoIP), excluding DNS, NTP and
+	// QUIC/HTTP3 bulk, so a stray DNS lookup no longer switches the whole session to aggressive FEC.
+	lastInteractiveUDPNs atomic.Int64
 	UpBytes          atomic.Uint64
 	DownBytes        atomic.Uint64
 
@@ -489,6 +492,35 @@ func (s *RTCSession) LastUDPTime() time.Time {
 		return time.Time{}
 	}
 	return time.Unix(0, ns)
+}
+
+// interactiveUDPActive reports whether latency-sensitive UDP flowed within the last 5s.
+func (s *RTCSession) interactiveUDPActive(now time.Time) bool {
+	ns := s.lastInteractiveUDPNs.Load()
+	return ns != 0 && now.Sub(time.Unix(0, ns)) < 5*time.Second
+}
+
+func (s *RTCSession) noteUDPActivity(target string, now time.Time) {
+	nowNs := now.UnixNano()
+	s.lastUDPNs.Store(nowNs)
+	if isInteractiveUDPTarget(target) {
+		s.lastInteractiveUDPNs.Store(nowNs)
+	}
+}
+
+// isInteractiveUDPTarget classifies a UDP peer "host:port" as latency-sensitive. DNS, mDNS,
+// DoT/DoQ, NTP and QUIC/HTTP3 (80/443) are bulk or request/response traffic that ARQ
+// handles fine, so they must not enable interactive-grade FEC.
+func isInteractiveUDPTarget(target string) bool {
+	i := strings.LastIndexByte(target, ':')
+	if i < 0 || i == len(target)-1 {
+		return true
+	}
+	switch target[i+1:] {
+	case "53", "80", "123", "443", "853", "5353":
+		return false
+	}
+	return true
 }
 
 // SetHandlers attaches server-side callbacks for incoming streams and UDP associations.
@@ -1245,7 +1277,7 @@ func (s *RTCSession) sendLoop() {
 		}
 
 		lossRate := s.loss.LossRate()
-		udpActive := now.Sub(s.LastUDPTime()) < 5*time.Second
+		udpActive := s.interactiveUDPActive(now)
 		fecEnabled := SelectFECCountForTraffic(lossRate, udpActive) > 0
 		budget := s.cc.FrameBudget(fecEnabled)
 
@@ -1361,10 +1393,12 @@ func (s *RTCSession) timerLoop() {
 			}
 
 			flushDelay := fecFlushDelay
-			if now.Sub(s.LastUDPTime()) < 5*time.Second {
+			minGroup := 2
+			if s.interactiveUDPActive(now) {
 				flushDelay = fecGameFlushDelay
+				minGroup = 1
 			}
-			if parity, ok := s.fecEnc.FlushIfDueWithDelay(now, flushDelay); ok {
+			if parity, ok := s.fecEnc.FlushIfDueWithPolicy(now, flushDelay, minGroup); ok {
 				_, _, _ = s.sealAndWrite(parity, PTVideoData, true)
 			}
 
@@ -2288,7 +2322,7 @@ func (s *RTCSession) deliverInboundUDP(assocID uint16, body []byte, now time.Tim
 	if err != nil {
 		return
 	}
-	s.lastUDPNs.Store(now.UnixNano())
+	s.noteUDPActivity(target, now)
 	s.DownBytes.Add(uint64(len(data)))
 	s.recordTraffic(len(data), now)
 	s.emitBytes(0, len(data))
@@ -2493,7 +2527,7 @@ func (s *RTCSession) sendUDPPacket(id uint16, target string, data []byte) error 
 		s.enqueueUDPFrame(fr)
 	}
 	now := time.Now()
-	s.lastUDPNs.Store(now.UnixNano())
+	s.noteUDPActivity(target, now)
 	s.UpBytes.Add(uint64(len(data)))
 	s.recordTraffic(len(data), now)
 	s.emitBytes(len(data), 0)

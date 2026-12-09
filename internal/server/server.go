@@ -451,10 +451,16 @@ func (s *Server) Run(ctx context.Context) error {
 				}
 			}
 			refresh()
+			// Retry a missing profile 15s, 30s, 60s ... capped at 30 min, so an unreachable
+			// camouflage target is not handshaked every 15s forever.
+			profileRetry := 15 * time.Second
 			nextInterval := func() time.Duration {
 				if s.shadowProfile.Load() == nil {
-					return 15 * time.Second
+					d := profileRetry
+					profileRetry = min(profileRetry*2, 30*time.Minute)
+					return d
 				}
+				profileRetry = 15 * time.Second
 				return 2 * time.Hour
 			}
 			t := time.NewTimer(nextInterval())
@@ -875,23 +881,79 @@ func (s *Server) mirrorBridge(clientConn net.Conn, target string) {
 	if tc, ok := upstream.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	// Bound what an unauthenticated prober can pull through this VPS: every mirrored byte is paid
+	// twice (camouflage origin -> VPS -> prober). A real browser loading the camouflage page stays
+	// far below these limits; a scanner or someone abusing the VPS as a free relay hits them.
+	hardStop := time.Now().Add(mirrorMaxDuration)
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, clientConn)
+		_ = copyBounded(upstream, clientConn, mirrorMaxUpBytes, mirrorIdleTimeout, hardStop, &lastActive)
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, upstream)
+		capped := copyBounded(clientConn, upstream, mirrorMaxDownBytes, mirrorIdleTimeout, hardStop, &lastActive)
+		if capped {
+			// Download cap hit: tear down both directions instead of half-closing.
+			_ = clientConn.Close()
+			_ = upstream.Close()
+			return
+		}
 		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}()
 	wg.Wait()
+}
+
+const (
+	mirrorMaxDownBytes = 32 << 20 // origin -> prober
+	mirrorMaxUpBytes   = 4 << 20  // prober -> origin
+	mirrorIdleTimeout  = 30 * time.Second
+	mirrorMaxDuration  = 3 * time.Minute
+)
+
+// copyBounded copies src to dst until EOF/error, limit bytes, hardStop, or both directions
+// (sharing lastActive) staying silent longer than idle. It reports whether the byte limit was hit.
+func copyBounded(dst, src net.Conn, limit int64, idle time.Duration, hardStop time.Time, lastActive *atomic.Int64) (capped bool) {
+	buf := make([]byte, 32*1024)
+	var total int64
+	for {
+		dl := time.Now().Add(idle)
+		if hardStop.Before(dl) {
+			dl = hardStop
+		}
+		_ = src.SetReadDeadline(dl)
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if total+int64(n) > limit {
+				n = int(limit - total)
+			}
+			_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return false
+			}
+			total += int64(n)
+			lastActive.Store(time.Now().UnixNano())
+			if total >= limit {
+				return true
+			}
+		}
+		if rerr != nil {
+			var ne net.Error
+			if errors.As(rerr, &ne) && ne.Timeout() && time.Now().Before(hardStop) &&
+				time.Since(time.Unix(0, lastActive.Load())) < idle {
+				continue // this side is quiet but the other direction is still moving
+			}
+			return false
+		}
+	}
 }
 
 func (s *Server) serveTCPSession(ctx context.Context, conn net.Conn, ip string, clientID [8]byte) {

@@ -12,12 +12,17 @@ import (
 )
 
 const (
-	DefaultPoolSize       = 4
-	MinPoolSize           = 1
-	MaxPoolSize           = 8
-	rotateMinAge          = 15 * time.Minute
-	rotateMaxAge          = 25 * time.Minute
-	rotateMaxBytes        = uint64(512 * 1024 * 1024)
+	DefaultPoolSize = 4
+	MinPoolSize     = 1
+	MaxPoolSize     = 8
+	rotateMinAge    = 15 * time.Minute
+	rotateMaxAge    = 25 * time.Minute
+	rotateMaxBytes  = uint64(512 * 1024 * 1024)
+	// An idle standby connection (no payload for rotateIdleAfter) is rotated only after
+	// rotateIdleAgeFactor x its normal max age: each rotation is a full PQ uTLS handshake,
+	// so rotating a connection nobody uses every 15-25 min mostly burns traffic.
+	rotateIdleAfter       = 2 * time.Minute
+	rotateIdleAgeFactor   = 4
 	defaultIdleShrinkDur  = 90 * time.Second
 	scaleStreamsPerConn   = 4
 	scaleRateBytesPerSec  = uint64(256 * 1024)
@@ -395,7 +400,11 @@ func (p *SessionPool) reapAndCheck() (activeCount int, needed int) {
 			e.lastBytes = curBytes
 		}
 
-		if !e.draining && (now.Sub(e.createdAt) >= e.maxAge || curBytes >= rotateMaxBytes) {
+		ageLimit := e.maxAge
+		if curStreams == 0 && now.Sub(e.lastActiveAt) >= rotateIdleAfter {
+			ageLimit = e.maxAge * rotateIdleAgeFactor
+		}
+		if !e.draining && (now.Sub(e.createdAt) >= ageLimit || curBytes >= rotateMaxBytes) {
 			e.draining = true
 			e.sess.draining.Store(true)
 			if p.onLog != nil {
