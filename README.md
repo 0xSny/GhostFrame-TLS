@@ -1,4 +1,4 @@
-# Kestrel (`v4.2.24`)
+# Kestrel (`v4.2.25`)
 
 [![CI (Core & Server)](https://github.com/0xSny/GhostFrame-TLS/actions/workflows/ci.yml/badge.svg)](https://github.com/0xSny/GhostFrame-TLS/actions/workflows/ci.yml)
 [![Build Kestrel Max](https://github.com/0xSny/GhostFrame-TLS/actions/workflows/build-max.yml/badge.svg)](https://github.com/0xSny/GhostFrame-TLS/actions/workflows/build-max.yml)
