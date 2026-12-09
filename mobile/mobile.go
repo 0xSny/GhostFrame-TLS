@@ -26,7 +26,7 @@ import (
 )
 
 // Version is the mobile runtime identifier (overridable via -ldflags -X).
-var Version = "v4.2.23"
+var Version = "v4.2.24"
 
 const (
 	defaultSocksPort = 10808
