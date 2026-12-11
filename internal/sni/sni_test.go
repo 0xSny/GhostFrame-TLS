@@ -137,14 +137,27 @@ func TestSelectNearestLowestLatencyPrefersNearbyCluster(t *testing.T) {
 		}
 	}
 
-	// Verify FlattenPool has 340+ verified entries and interleaves all regions round-robin.
+	// Verify FlattenPool has verified non-CDN entries, zero duplicates, and interleaves all regions round-robin.
 	pool := LoadPool("")
 	flat := FlattenPool(pool)
-	if len(flat) < 340 {
-		t.Fatalf("expected expanded pool to have >=340 candidates, got %d", len(flat))
+	if len(flat) < 200 {
+		t.Fatalf("expected cleaned pool to have >=200 candidates, got %d", len(flat))
 	}
-	if len(pool["NA-WEST"]) < 150 {
-		t.Fatalf("expected NA-WEST pool to have >=150 LA/SJ/US-West candidates, got %d", len(pool["NA-WEST"]))
+	if len(pool["NA-WEST"]) < 65 {
+		t.Fatalf("expected NA-WEST pool to have >=65 verified US-West candidates, got %d", len(pool["NA-WEST"]))
+	}
+	if len(pool["APAC-JP-KR"]) < 40 {
+		t.Fatalf("expected APAC-JP-KR pool to have >=40 verified JP/KR candidates, got %d", len(pool["APAC-JP-KR"]))
+	}
+	if len(pool["APAC-SG-HK"]) < 45 {
+		t.Fatalf("expected APAC-SG-HK pool to have >=45 verified HK/TW/SG candidates, got %d", len(pool["APAC-SG-HK"]))
+	}
+	seenDomains := make(map[string]string, len(flat))
+	for _, c := range flat {
+		if prev, dup := seenDomains[c.Domain]; dup {
+			t.Fatalf("duplicate domain %s found in regions %s and %s", c.Domain, prev, c.Region)
+		}
+		seenDomains[c.Domain] = c.Region
 	}
 	seenFirstWave := make(map[string]bool)
 	for i := 0; i < len(OrderedRegions); i++ {

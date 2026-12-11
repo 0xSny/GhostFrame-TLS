@@ -42,5 +42,5 @@
 
 ### 3. Decentralized Non-CDN SNI Selection (`internal/sni`)
 
-- Concurrently probes curated non-CDN university and research origins across regional pools (`APAC-JP-KR`, `APAC-SG-HK`, `NA`, `EU`), verifying public non-self IP resolution, TLS 1.3 + `h2`, absence of CDN headers, and low handshake RTT.
+- Concurrently probes curated independent non-CDN origins across regional pools (`NA-WEST`, `APAC-JP-KR`, `APAC-SG-HK`, `EU`), verifying public non-self IP resolution, TLS 1.3 + `h2`, absence of CDN headers, and low handshake RTT.
 - `RotateSNI` swaps the server SNI and mirror target while preserving the ECDSA private key so existing client SPKI pins stay valid.

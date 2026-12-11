@@ -284,7 +284,7 @@ func issuerLabel(cn string, org []string) string {
 }
 
 // ProbeAll concurrently probes candidate origins across all regions (max 32 workers, 7s total budget).
-// When candidates is empty, samples up to 16 random origins per region (80 total) for fast full-geography coverage.
+// When candidates is empty, samples up to 16 random origins per region (64 total) for fast full-geography coverage.
 func ProbeAll(ctx context.Context, candidates []Candidate, opts ProbeOptions) []ProbeResult {
 	if len(candidates) == 0 {
 		candidates = SamplePerRegion(LoadPool(opts.ExtraPath), defaultSamplePerRegion)
