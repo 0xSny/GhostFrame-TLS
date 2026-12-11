@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-max"
-version = "4.2.26"
+version = "4.2.27"
 edition = "2021"
 description = "Kestrel Max Native Direct2D/DirectWrite Desktop Client"
 build = "build.rs"
