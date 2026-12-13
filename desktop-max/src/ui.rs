@@ -61,6 +61,7 @@ pub enum Action {
     SwitchTab(Tab),
     ToggleConnect,
     PingNow,
+    RotateSNI,
     CopyTerminalProxy,
     SwitchPrevNode,
     SwitchNextNode,
@@ -1037,33 +1038,54 @@ fn render_overview(
             AlignH::Left,
             true,
         );
-    } else if !st.sni.is_empty() {
+    } else if !st.sni.is_empty() || (st.state == "connected" && st.verify_mode == "spki") {
         let (st_w, _) = d2d.measure_text(st_label, TextKind::H2, 220.0);
         let sni_x = hero_r.x + 92.0 + st_w + 10.0;
         let avail = route_x - sni_x - 10.0;
-        let (fg, bg, brd) = if st.sni_rtt_ms <= 0 {
-            (p.text_sub, p.surface_sub, Some(p.border))
-        } else if st.sni_rtt_ms <= 20 {
-            (p.green, p.green_tint, None)
-        } else if st.sni_rtt_ms <= 50 {
-            (p.amber, p.amber_tint, None)
-        } else {
-            (p.red, p.red_tint, None)
-        };
-        let full_lbl = if st.sni_rtt_ms > 0 {
-            format!("SNI {} ({}ms)", st.sni, st.sni_rtt_ms)
-        } else {
-            format!("SNI {}", st.sni)
-        };
-        let (fw, _) = d2d.measure_text(&full_lbl, TextKind::SmallBold, 260.0);
-        if fw + 18.0 <= avail {
-            d2d.draw_pill(sni_x, hero_r.y + 17.0, &full_lbl, fg, bg, brd);
-        } else if st.sni_rtt_ms > 0 {
-            let short_lbl = format!("SNI {}ms", st.sni_rtt_ms);
-            let (sw, _) = d2d.measure_text(&short_lbl, TextKind::SmallBold, 120.0);
-            if sw + 18.0 <= avail {
-                d2d.draw_pill(sni_x, hero_r.y + 17.0, &short_lbl, fg, bg, brd);
+        let can_rotate = st.state == "connected" && st.verify_mode == "spki";
+        let rotate_lbl = if st.sni_rotating { "切换中..." } else { "换SNI" };
+        let (rw, _) = d2d.measure_text(rotate_lbl, TextKind::SmallBold, 90.0);
+        let rotate_w = (rw + 16.0).max(52.0);
+        let mut pill_drawn_end = sni_x;
+
+        if !st.sni.is_empty() {
+            let (fg, bg, brd) = if st.sni_rtt_ms <= 0 {
+                (p.text_sub, p.surface_sub, Some(p.border))
+            } else if st.sni_rtt_ms <= 20 {
+                (p.green, p.green_tint, None)
+            } else if st.sni_rtt_ms <= 50 {
+                (p.amber, p.amber_tint, None)
+            } else {
+                (p.red, p.red_tint, None)
+            };
+            let full_lbl = if st.sni_rtt_ms > 0 {
+                format!("SNI {} ({}ms)", st.sni, st.sni_rtt_ms)
+            } else {
+                format!("SNI {}", st.sni)
+            };
+            let reserve = if can_rotate { rotate_w + 6.0 } else { 0.0 };
+            let (fw, _) = d2d.measure_text(&full_lbl, TextKind::SmallBold, 260.0);
+            if fw + 18.0 + reserve <= avail {
+                d2d.draw_pill(sni_x, hero_r.y + 17.0, &full_lbl, fg, bg, brd);
+                pill_drawn_end = sni_x + fw + 18.0 + 6.0;
+            } else if st.sni_rtt_ms > 0 {
+                let short_lbl = format!("SNI {}ms", st.sni_rtt_ms);
+                let (sw, _) = d2d.measure_text(&short_lbl, TextKind::SmallBold, 120.0);
+                if sw + 18.0 + reserve <= avail {
+                    d2d.draw_pill(sni_x, hero_r.y + 17.0, &short_lbl, fg, bg, brd);
+                    pill_drawn_end = sni_x + sw + 18.0 + 6.0;
+                }
             }
+        }
+        if can_rotate && pill_drawn_end + rotate_w <= route_x - 8.0 {
+            ui.draw_btn(
+                d2d,
+                FRect::new(pill_drawn_end, hero_r.y + 17.0, rotate_w, 22.0),
+                rotate_lbl,
+                false,
+                false,
+                Action::RotateSNI,
+            );
         }
     }
 
@@ -1380,8 +1402,8 @@ fn render_overview(
                 AlignH::Left,
                 true,
             );
-            let (fg, bg) = if s.action == "PROXY" { (p.brand, p.brand_tint) } else { (p.green, p.green_tint) };
-            d2d.draw_pill(tel_card.x + tel_card.w - 166.0, ry + 1.0, &s.action, fg, bg, None);
+            let (fg, bg, brd) = stream_action_pill_style(&s.action, &p);
+            d2d.draw_pill(tel_card.x + tel_card.w - 166.0, ry + 1.0, &s.action, fg, bg, brd);
             d2d.draw_text(
                 &fmt_bytes(s.up_bytes + s.down_bytes),
                 FRect::new(tel_card.x + tel_card.w - 94.0, ry, 76.0, row_h),
@@ -2145,8 +2167,8 @@ fn render_routes(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, dip_
                 d2d.draw_text(&s.target, FRect::new(box_r.x + 20.0, y, (cw - 416.0).max(120.0), row_h), TextKind::Mono, p.text, AlignH::Left, true);
                 let app_lbl = if s.app.is_empty() { "-" } else { &s.app };
                 d2d.draw_text(app_lbl, FRect::new(box_r.x + cw - 392.0, y, 100.0, row_h), TextKind::Small, p.text_sub, AlignH::Left, true);
-                let (fg, bg) = if s.action == "PROXY" { (p.brand, p.brand_tint) } else { (p.green, p.green_tint) };
-                d2d.draw_pill(box_r.x + cw - 286.0, y + 3.0, &s.action, fg, bg, None);
+                let (fg, bg, brd) = stream_action_pill_style(&s.action, &p);
+                d2d.draw_pill(box_r.x + cw - 286.0, y + 3.0, &s.action, fg, bg, brd);
                 d2d.draw_text(&format!("{}s", s.duration_s), FRect::new(box_r.x + cw - 208.0, y, 54.0, row_h), TextKind::Mono, p.text_sub, AlignH::Right, true);
                 d2d.draw_text(&fmt_bytes(s.up_bytes), FRect::new(box_r.x + cw - 146.0, y, 60.0, row_h), TextKind::Mono, p.green, AlignH::Right, true);
                 d2d.draw_text(&fmt_bytes(s.down_bytes), FRect::new(box_r.x + cw - 82.0, y, 60.0, row_h), TextKind::Mono, p.brand, AlignH::Right, true);
@@ -2902,6 +2924,11 @@ pub fn dispatch_action(
             client.post_empty(if busy { "/api/disconnect" } else { "/api/connect" });
         }
         Action::PingNow => client.send(CoreCmd::PingNow),
+        Action::RotateSNI => {
+            if !st.sni_rotating {
+                client.send(CoreCmd::RotateSNI);
+            }
+        }
         Action::CopyTerminalProxy => {
             let hp = if st.http_addr.is_empty() { "127.0.0.1:10809" } else { &st.http_addr };
             let s5 = if st.socks_addr.is_empty() { "127.0.0.1:10808" } else { &st.socks_addr };
@@ -4012,6 +4039,23 @@ pub fn pick_option_dialog(
     }
 }
 
+fn stream_action_pill_style(
+    action: &str,
+    p: &Palette,
+) -> (
+    windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    Option<windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F>,
+) {
+    match action {
+        "CHAIN" => (p.brand, p.brand_tint, None),
+        "PROXY" => (p.green, p.green_tint, None),
+        "REJECT" => (p.red, p.red_tint, None),
+        "DIRECT" => (p.purple, p.purple_tint, None),
+        _ => (p.text_sub, p.surface_hover, Some(p.border)),
+    }
+}
+
 fn effective_block_stun_bypass(st: &StatusSnapshot) -> bool {
     if let Some(tun) = st.tun.as_ref() {
         if tun.tun_active {
@@ -4146,5 +4190,38 @@ mod tests {
         assert_eq!(fmt_quota_gb(800.0), "800 GB");
         assert_eq!(fmt_quota_gb(1.5), "1.5 GB");
         assert_eq!(fmt_quota_gb(10.25), "10.25 GB");
+    }
+
+    #[test]
+    fn stream_action_pill_colors_distinguish_chain_proxy_direct() {
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+        let rgba_tuple = |c: D2D1_COLOR_F| (c.r, c.g, c.b, c.a);
+        let p = Palette::pure_white();
+
+        let (fg, bg, brd) = stream_action_pill_style("CHAIN", &p);
+        assert_eq!(rgba_tuple(fg), rgba_tuple(p.brand));
+        assert_eq!(rgba_tuple(bg), rgba_tuple(p.brand_tint));
+        assert!(brd.is_none());
+
+        let (fg, bg, brd) = stream_action_pill_style("PROXY", &p);
+        assert_eq!(rgba_tuple(fg), rgba_tuple(p.green));
+        assert_eq!(rgba_tuple(bg), rgba_tuple(p.green_tint));
+        assert!(brd.is_none());
+
+        let (fg, bg, brd) = stream_action_pill_style("REJECT", &p);
+        assert_eq!(rgba_tuple(fg), rgba_tuple(p.red));
+        assert_eq!(rgba_tuple(bg), rgba_tuple(p.red_tint));
+        assert!(brd.is_none());
+
+        let (fg, bg, brd) = stream_action_pill_style("DIRECT", &p);
+        assert_eq!(rgba_tuple(fg), rgba_tuple(p.purple));
+        assert_eq!(rgba_tuple(bg), rgba_tuple(p.purple_tint));
+        assert!(brd.is_none());
+
+        let (fg, bg, brd) = stream_action_pill_style("UNKNOWN", &p);
+        assert_eq!(rgba_tuple(fg), rgba_tuple(p.text_sub));
+        assert_eq!(rgba_tuple(bg), rgba_tuple(p.surface_hover));
+        assert_eq!(brd.map(rgba_tuple), Some(rgba_tuple(p.border)));
     }
 }

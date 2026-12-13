@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/tls"
@@ -67,8 +68,14 @@ type Server struct {
 	tcpAddrMu     sync.RWMutex
 	tcpAddr       net.Addr
 	udpAddr       net.Addr
-	certReloader  *certReloader
-	shadowProfile atomic.Pointer[sni.CamouflageProfile]
+	certReloader    *certReloader
+	shadowProfile   atomic.Pointer[sni.CamouflageProfile]
+	rtcLn           atomic.Pointer[gftrtc.RTCListener]
+	rotateMu        sync.Mutex
+	lastRotateAt    atomic.Int64
+	rotateCooldown  time.Duration
+	autoSelectSNIFn func(ctx context.Context, selfPublicIP, exclude string) (sni.ProbeResult, []sni.ProbeResult, error)
+	probeCamoFn     func(ctx context.Context, network, target, sniHost string) (*sni.CamouflageProfile, error)
 
 	smu       sync.Mutex
 	sessions  map[uint64]*sessEntry
@@ -178,6 +185,24 @@ func (s *Server) buildFallbackHandler() http.Handler {
 	return blogHandler()
 }
 
+func (s *Server) activeSNI() string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.cfg.SNI)
+}
+
+func (s *Server) activeCamouflageTarget() string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.cfg.CamouflageTarget)
+}
+
 func (s *Server) loadParams() gft.Params {
 	p := gft.DefaultParams()
 	if s.cfg.Params != nil && s.cfg.Params.Validate() == nil {
@@ -189,7 +214,20 @@ func (s *Server) loadParams() gft.Params {
 			p = q
 		}
 	}
+	p.SNI = s.activeSNI()
+	p.SNIRTTMs = 0
 	return p
+}
+
+// rtcParamsJSON serializes Params for Kestrel-RTC handshake responses while keeping
+// the payload within the 2x STUN anti-amplification budget on minimum-size requests.
+func (s *Server) rtcParamsJSON(p gft.Params) []byte {
+	b := gft.MarshalParams(p)
+	if len(b) > 152 && p.SNI != "" {
+		p.SNI = ""
+		b = gft.MarshalParams(p)
+	}
+	return b
 }
 
 // RuntimeSnapshot captures live telemetry persisted periodically for CLI/TUI dashboards.
@@ -228,6 +266,8 @@ func (s *Server) saveParams(p gft.Params) error {
 	if s.cfg.StateDir == "" {
 		return nil
 	}
+	p.SNI = ""
+	p.SNIRTTMs = 0
 	b, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -386,7 +426,7 @@ func (s *Server) Run(ctx context.Context) error {
 		s.udpAddr = pc.LocalAddr()
 		s.tcpAddrMu.Unlock()
 
-		rtcLn, err = gftrtc.NewListener(pc, s.testUDPPC == nil, s.psk, s.cfg.TxMbps, gft.MarshalParams(s.params.Get()))
+		rtcLn, err = gftrtc.NewListener(pc, s.testUDPPC == nil, s.psk, s.cfg.TxMbps, s.rtcParamsJSON(s.params.Get()))
 		if err != nil {
 			if s.testUDPPC == nil {
 				_ = pc.Close()
@@ -394,10 +434,12 @@ func (s *Server) Run(ctx context.Context) error {
 			_ = ln.Close()
 			return err
 		}
+		s.rtcLn.Store(rtcLn)
+		defer s.rtcLn.Store(nil)
 	}
 
 	s.logger.Printf("Kestrel %s Apex listening tcp=%s rtc=%v (cert=%s fallback=%s target=%s)",
-		Version, ln.Addr(), rtcLn != nil, s.cfg.CertMode, s.cfg.FallbackMode, s.cfg.CamouflageTarget)
+		Version, ln.Addr(), rtcLn != nil, s.cfg.CertMode, s.cfg.FallbackMode, s.activeCamouflageTarget())
 
 	// Public HTTP/1.1 fallback server (reverse_proxy or builtin_blog)
 	hs := &http.Server{
@@ -410,7 +452,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	// Internal tunnel-only management panel server ("gft.internal.panel:80")
 	panelSrv := &http.Server{
-		Handler:           s.web,
+		Handler:           s.buildTunnelPanelRouter(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -422,13 +464,18 @@ func (s *Server) Run(ctx context.Context) error {
 	wg.Add(4)
 	go func() { defer wg.Done(); _ = hs.Serve(s.fallback) }()
 	go func() { defer wg.Done(); _ = panelSrv.Serve(s.panelListener) }()
-	if !strings.EqualFold(s.cfg.CertMode, "acme") && strings.TrimSpace(s.cfg.CamouflageTarget) != "" {
+	if !strings.EqualFold(s.cfg.CertMode, "acme") && s.activeCamouflageTarget() != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			refresh := func() {
+				camoTarget := s.activeCamouflageTarget()
+				sniHost := s.activeSNI()
+				if camoTarget == "" {
+					return
+				}
 				pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
-				prof, perr := sni.ProbeCamouflageProfileWithNetwork(pCtx, s.camouflageDialNetwork(), s.cfg.CamouflageTarget, s.cfg.SNI)
+				prof, perr := sni.ProbeCamouflageProfileWithNetwork(pCtx, s.camouflageDialNetwork(), camoTarget, sniHost)
 				pCancel()
 				if perr == nil && prof != nil {
 					s.shadowProfile.Store(prof)
@@ -438,16 +485,17 @@ func (s *Server) Run(ctx context.Context) error {
 					}
 					if sniRTT > 0 {
 						p := s.params.Get()
+						p.SNI = sniHost
 						p.SNIRTTMs = sniRTT
 						s.params.Set(p)
 						if rtcLn != nil {
-							rtcLn.SetParamsJSON(gft.MarshalParams(p))
+							rtcLn.SetParamsJSON(s.rtcParamsJSON(p))
 						}
 					}
 					s.logger.Printf("shadowtls profile refreshed target=%s sni_rtt=%dms cipher=0x%04x group=0x%04x alpn=%s flight2=%v tickets=%v",
-						s.cfg.CamouflageTarget, sniRTT, prof.CipherSuite, prof.KeyShareGroup, prof.ALPN, prof.Flight2RecordLens, prof.PostTicketRecordLens)
+						camoTarget, sniRTT, prof.CipherSuite, prof.KeyShareGroup, prof.ALPN, prof.Flight2RecordLens, prof.PostTicketRecordLens)
 				} else if perr != nil && ctx.Err() == nil {
-					s.logger.Printf("shadowtls profile probe skipped (%s): %v", s.cfg.CamouflageTarget, perr)
+					s.logger.Printf("shadowtls profile probe skipped (%s): %v", camoTarget, perr)
 				}
 			}
 			refresh()
@@ -761,9 +809,9 @@ func (s *Server) handleTCP(ctx context.Context, raw net.Conn, tlsCfg *tls.Config
 	rc := gft.NewRewindConn(raw)
 	if !gft.MirrorInspector(rc, s.stego) {
 		s.audit.Record(ip, "pre_tls_probe")
-		if strings.EqualFold(s.cfg.FallbackMode, "mirror") && s.cfg.CamouflageTarget != "" {
-			s.logger.Printf("pre-tls fail ip=%s -> transparent mirror %s", ip, s.cfg.CamouflageTarget)
-			s.mirrorBridge(rc, s.cfg.CamouflageTarget)
+		if camoTarget := s.activeCamouflageTarget(); strings.EqualFold(s.cfg.FallbackMode, "mirror") && camoTarget != "" {
+			s.logger.Printf("pre-tls fail ip=%s -> transparent mirror %s", ip, camoTarget)
+			s.mirrorBridge(rc, camoTarget)
 			return
 		}
 		s.logger.Printf("pre-tls fail ip=%s -> local tls fallback", ip)
@@ -1056,6 +1104,195 @@ func (s *Server) handleDataStream(st gft.DataStream, target string, first []byte
 
 // streamNetConn wraps a DataStream (plus optional 0-RTT initial bytes) as net.Conn
 // so internal HTTP requests (e.g. gft.internal.panel:80) run through standard http.Server.
+
+var (
+	errRotateACMEUnsupported = errors.New("ACME 域名证书模式不支持一键换 SNI")
+	errRotateCooldown        = errors.New("换 SNI 过于频繁，请稍后再试")
+	errRotateInvalidSNI      = errors.New("invalid target sni")
+)
+
+// RotateSNIResult summarizes a live server-side SNI hot-rotation.
+type RotateSNIResult struct {
+	OldSNI   string `json:"old_sni"`
+	SNI      string `json:"sni"`
+	SNIRTTMs int64  `json:"sni_rtt_ms"`
+	Pin      string `json:"pin"`
+}
+
+// RotateSNILive atomically rotates the server's camouflage SNI, re-signs cert.pem
+// preserving the ECDSA private key / SPKI Pin, hot-reloads TLS & ShadowTLS state,
+// and updates active Params without dropping connected clients.
+func (s *Server) RotateSNILive(ctx context.Context, targetDomain string) (RotateSNIResult, error) {
+	if s.cfg != nil && strings.EqualFold(s.cfg.CertMode, "acme") {
+		return RotateSNIResult{}, errRotateACMEUnsupported
+	}
+	s.rotateMu.Lock()
+	defer s.rotateMu.Unlock()
+
+	cooldown := s.rotateCooldown
+	if cooldown <= 0 {
+		cooldown = 15 * time.Second
+	}
+	if last := s.lastRotateAt.Load(); last > 0 && time.Since(time.Unix(0, last)) < cooldown {
+		return RotateSNIResult{}, errRotateCooldown
+	}
+
+	s.cfgMu.RLock()
+	cfgPath := s.cfgPath
+	oldSNI := ""
+	selfIP := ""
+	if s.cfg != nil {
+		oldSNI = strings.TrimSpace(s.cfg.SNI)
+		selfIP = strings.TrimSpace(s.cfg.PublicHost)
+	}
+	s.cfgMu.RUnlock()
+	if cfgPath == "" {
+		return RotateSNIResult{}, errors.New("server config path not configured")
+	}
+
+	newSNI := strings.TrimSpace(targetDomain)
+	if newSNI != "" {
+		if !gft.IsValidSNIHost(newSNI) {
+			return RotateSNIResult{}, errRotateInvalidSNI
+		}
+	} else {
+		selectFn := s.autoSelectSNIFn
+		if selectFn == nil {
+			selectFn = sni.AutoSelectSNIExcluding
+		}
+		pCtx, pCancel := context.WithTimeout(ctx, 9*time.Second)
+		pick, _, err := selectFn(pCtx, selfIP, oldSNI)
+		pCancel()
+		if err != nil || !gft.IsValidSNIHost(pick.Domain) {
+			if err == nil {
+				err = errors.New("no qualified SNI candidate selected")
+			}
+			return RotateSNIResult{}, err
+		}
+		newSNI = strings.TrimSpace(pick.Domain)
+	}
+
+	pin, err := RotateSNI(cfgPath, newSNI)
+	if err != nil {
+		return RotateSNIResult{}, err
+	}
+	if s.certReloader != nil {
+		if rerr := s.certReloader.reloadIfChanged(true); rerr != nil {
+			return RotateSNIResult{}, rerr
+		}
+	}
+
+	s.cfgMu.Lock()
+	var camoTarget string
+	if s.cfg != nil {
+		s.cfg.SNI = newSNI
+		s.cfg.Pin = pin
+		if s.cfg.FallbackMode == "mirror" || s.cfg.FallbackMode == "" {
+			s.cfg.FallbackMode = "mirror"
+			s.cfg.CamouflageTarget = net.JoinHostPort(newSNI, "443")
+		}
+		camoTarget = s.cfg.CamouflageTarget
+	}
+	s.cfgMu.Unlock()
+
+	var sniRTT int64
+	if camoTarget != "" {
+		probeFn := s.probeCamoFn
+		if probeFn == nil {
+			probeFn = sni.ProbeCamouflageProfileWithNetwork
+		}
+		pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
+		prof, perr := probeFn(pCtx, s.camouflageDialNetwork(), camoTarget, newSNI)
+		pCancel()
+		if perr == nil && prof != nil {
+			s.shadowProfile.Store(prof)
+			sniRTT = prof.DialRTTMs
+			if sniRTT <= 0 {
+				sniRTT = prof.HandshakeRTTMs
+			}
+		} else if perr != nil {
+			s.logger.Printf("[sni] hot-rotate camouflage probe skipped (%s): %v", camoTarget, perr)
+		}
+	}
+
+	p := s.params.Get()
+	p.SNI = newSNI
+	p.SNIRTTMs = sniRTT
+	s.params.Set(p)
+	if ln := s.rtcLn.Load(); ln != nil {
+		ln.SetParamsJSON(s.rtcParamsJSON(p))
+	}
+	s.lastRotateAt.Store(time.Now().UnixNano())
+	s.logger.Printf("[sni] hot-rotated %s -> %s (sni_rtt=%dms)", oldSNI, newSNI, sniRTT)
+
+	return RotateSNIResult{
+		OldSNI:   oldSNI,
+		SNI:      newSNI,
+		SNIRTTMs: sniRTT,
+		Pin:      pin,
+	}, nil
+}
+
+func (s *Server) buildTunnelPanelRouter() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_ksl/rotate-sni" {
+			s.handleTunnelRotateSNI(w, r)
+			return
+		}
+		s.web.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleTunnelRotateSNI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		SNI string `json:"sni"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "bad request body"})
+		return
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "bad json"})
+			return
+		}
+	}
+	req.SNI = strings.TrimSpace(req.SNI)
+	if !gft.VerifyTunnelControlAuth(s.psk, "rotate-sni", req.SNI, r.Header.Get(gft.TunnelControlAuthHeader), time.Now()) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "forbidden"})
+		return
+	}
+	res, rerr := s.RotateSNILive(r.Context(), req.SNI)
+	if rerr != nil {
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(rerr, errRotateCooldown):
+			code = http.StatusTooManyRequests
+		case errors.Is(rerr, errRotateACMEUnsupported), errors.Is(rerr, errRotateInvalidSNI):
+			code = http.StatusBadRequest
+		}
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": rerr.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":         true,
+		"old_sni":    res.OldSNI,
+		"sni":        res.SNI,
+		"sni_rtt_ms": res.SNIRTTMs,
+		"pin":        res.Pin,
+	})
+}
 type streamNetConn struct {
 	st    gft.DataStream
 	first []byte

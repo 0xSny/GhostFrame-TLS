@@ -479,6 +479,8 @@ func listenPort(listen string) int {
 }
 
 func (c *Config) Link(p gft.Params) *gft.Link {
+	p.SNI = ""
+	p.SNIRTTMs = 0
 	port := listenPort(c.Listen)
 	verify := "spki"
 	if c.CertMode == "acme" || (c.CertMode == "file" && c.Pin == "") {

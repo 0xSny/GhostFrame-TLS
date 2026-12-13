@@ -398,6 +398,29 @@ func AutoSelectSNI(ctx context.Context, selfPublicIP string) (ProbeResult, []Pro
 	return pick, all, err
 }
 
+func selectSNIExcluding(results []ProbeResult, excludeDomain string) (ProbeResult, error) {
+	if ex := strings.TrimSpace(excludeDomain); ex != "" {
+		filtered := make([]ProbeResult, 0, len(results))
+		for _, r := range results {
+			if !strings.EqualFold(strings.TrimSpace(r.Domain), ex) {
+				filtered = append(filtered, r)
+			}
+		}
+		if pick, err := SelectNearestLowestLatency(filtered); err == nil {
+			return pick, nil
+		}
+	}
+	return SelectNearestLowestLatency(results)
+}
+
+// AutoSelectSNIExcluding runs full-region concurrent pool probing and prefers a qualified
+// domain different from excludeDomain when at least one alternative is reachable.
+func AutoSelectSNIExcluding(ctx context.Context, selfPublicIP, excludeDomain string) (ProbeResult, []ProbeResult, error) {
+	all := ProbeAll(ctx, nil, ProbeOptions{SelfPublicIP: selfPublicIP})
+	pick, err := selectSNIExcluding(all, excludeDomain)
+	return pick, all, err
+}
+
 // DetectSelfPublicIP attempts to learn the host's public IP (preferring IPv4) for links and DNS checks.
 func DetectSelfPublicIP(ctx context.Context) string {
 	v4Endpoints := []string{

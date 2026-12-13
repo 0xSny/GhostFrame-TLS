@@ -3,10 +3,21 @@ package gft
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
+	"math/big"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -285,3 +296,184 @@ func TestDialStealthAndKnockRejectFakeIPDNS(t *testing.T) {
 }
 
 var _ = sync.Mutex{}
+
+func TestDialSessionSyncsRotatedSPKISNI(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "marinwater.org"},
+		DNSNames:     []string{"marinwater.org", "www.marinwater.org"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinSum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	pinHex := hex.EncodeToString(pinSum[:])
+
+	psk := make([]byte, 32)
+	_, _ = rand.Read(psk)
+	pskB64 := base64.StdEncoding.EncodeToString(psk)
+	verifier := NewStegoVerifier(psk)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var ackSNI atomic.Value
+	ackSNI.Store("")
+	seenSNIs := make(chan string, 4)
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}},
+		NextProtos: []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			seenSNIs <- chi.ServerName
+			return nil, nil
+		},
+	}
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				rc := NewRewindConn(c)
+				if !MirrorInspector(rc, verifier) {
+					return
+				}
+				tc := tls.Server(rc, tlsCfg)
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				salt, _, err := verifier.VerifyClientAuthFrameWithID(tc)
+				if err != nil {
+					return
+				}
+				p := DefaultParams()
+				p.SNI = ackSNI.Load().(string)
+				ack, err := BuildServerAuthAck(psk, salt, p)
+				if err != nil {
+					return
+				}
+				_, _ = tc.Write(ack)
+				srvSess := NewSession(tc, false, NewParamStore(p), nil)
+				_ = srvSess.Run()
+			}(raw)
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	link := &Link{
+		V:         4,
+		Host:      "127.0.0.1",
+		Port:      port,
+		SNI:       "ftp.tsukuba.wide.ad.jp",
+		PSK:       pskB64,
+		Verify:    "spki",
+		Pin:       pinHex,
+		FP:        "chrome",
+		Transport: "tcp",
+		SplitSNI:  true,
+	}
+
+	ps := NewParamStore(DefaultParams())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Legacy server ack (empty SNI): client learns peer cert SNI and keeps it after ServerAuthAck.
+	s1, _, err := DialSessionWithID(ctx, link, ps, 0, 3*time.Second, DefaultClientID)
+	if err != nil {
+		t.Fatalf("first DialSessionWithID failed: %v", err)
+	}
+	defer s1.Close()
+
+	if err := s1.SendPingReq(); err != nil {
+		t.Fatalf("SendPingReq failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ps.Get().SNI == "marinwater.org" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := ps.Get().SNI; got != "marinwater.org" {
+		t.Fatalf("expected ps.SNI=marinwater.org after legacy ack, got %q", got)
+	}
+	if firstSNI := <-seenSNIs; firstSNI != "ftp.tsukuba.wide.ad.jp" {
+		t.Fatalf("expected first ClientHello SNI=ftp.tsukuba.wide.ad.jp, got %q", firstSNI)
+	}
+
+	// 2. Subsequent dial using the same ParamStore must send the synced SNI in ClientHello,
+	//    and an explicit SNI from ServerAuthAck must take precedence.
+	ackSNI.Store("mirror.arizona.edu")
+	s2, _, err := DialSessionWithID(ctx, link, ps, 0, 3*time.Second, DefaultClientID)
+	if err != nil {
+		t.Fatalf("second DialSessionWithID failed: %v", err)
+	}
+	defer s2.Close()
+
+	if secondSNI := <-seenSNIs; secondSNI != "marinwater.org" {
+		t.Fatalf("expected second ClientHello SNI=marinwater.org, got %q", secondSNI)
+	}
+	if err := s2.SendPingReq(); err != nil {
+		t.Fatalf("second SendPingReq failed: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ps.Get().SNI == "mirror.arizona.edu" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := ps.Get().SNI; got != "mirror.arizona.edu" {
+		t.Fatalf("expected ps.SNI=mirror.arizona.edu after explicit ack, got %q", got)
+	}
+}
+
+func TestTunnelControlAuth(t *testing.T) {
+	psk := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Unix(1700000000, 0)
+	tok := SignTunnelControlAuth(psk, "rotate-sni", "www.marinwater.org", now)
+	if !VerifyTunnelControlAuth(psk, "rotate-sni", "www.marinwater.org", tok, now.Add(30*time.Second)) {
+		t.Fatal("expected valid token within skew window to verify")
+	}
+	if VerifyTunnelControlAuth([]byte("fedcba9876543210fedcba9876543210"), "rotate-sni", "www.marinwater.org", tok, now) {
+		t.Fatal("expected wrong PSK to fail")
+	}
+	if VerifyTunnelControlAuth(psk, "rotate-sni", "other.example.com", tok, now) {
+		t.Fatal("expected mismatched arg to fail")
+	}
+	if VerifyTunnelControlAuth(psk, "other-action", "www.marinwater.org", tok, now) {
+		t.Fatal("expected mismatched action to fail")
+	}
+	if VerifyTunnelControlAuth(psk, "rotate-sni", "www.marinwater.org", tok, now.Add(61*time.Second)) {
+		t.Fatal("expected expired token (>60s) to fail")
+	}
+	if VerifyTunnelControlAuth(psk, "rotate-sni", "www.marinwater.org", "bad-header", now) {
+		t.Fatal("expected malformed header to fail")
+	}
+}

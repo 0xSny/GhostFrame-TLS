@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"ghostframe/internal/netbind"
@@ -174,30 +175,94 @@ func DialSession(ctx context.Context, l *Link, ps *ParamStore, poolFlags uint16,
 	return DialSessionWithID(ctx, l, ps, poolFlags, timeout, DefaultClientID)
 }
 
+// extractSPKIPeerSNI reads the verified server leaf certificate's DNSName/CN when
+// SPKI pinning authenticated the peer, allowing clients to detect rotated SNIs even
+// when connected to older servers that omit SNI from Params.
+func extractSPKIPeerSNI(l *Link, conn net.Conn) string {
+	if l == nil || l.EffectiveVerify() != "spki" || conn == nil {
+		return ""
+	}
+	csProvider, ok := conn.(interface{ ConnectionState() utls.ConnectionState })
+	if !ok {
+		return ""
+	}
+	cs := csProvider.ConnectionState()
+	if len(cs.PeerCertificates) == 0 {
+		return ""
+	}
+	leaf := cs.PeerCertificates[0]
+	for _, d := range leaf.DNSNames {
+		if cand := strings.TrimSpace(d); IsValidSNIHost(cand) {
+			return cand
+		}
+	}
+	if cn := strings.TrimSpace(leaf.Subject.CommonName); IsValidSNIHost(cn) {
+		return cn
+	}
+	return ""
+}
+
 // DialSessionWithID connects using an explicit 8-byte ClientID for server NAT port preservation.
 func DialSessionWithID(ctx context.Context, l *Link, ps *ParamStore, poolFlags uint16, timeout time.Duration, clientID [8]byte) (*Session, time.Duration, error) {
 	psk, err := l.PSKBytes()
 	if err != nil {
 		return nil, 0, err
 	}
-	if l.V >= 3 || l.SplitSNI {
-		conn, salt, hs, err := DialV3StealthWithID(ctx, l, timeout, clientID)
+	dialLink := l
+	if l != nil && l.EffectiveVerify() == "spki" && ps != nil {
+		if liveSNI := strings.TrimSpace(ps.Get().SNI); IsValidSNIHost(liveSNI) && liveSNI != l.SNI {
+			cp := *l
+			cp.SNI = liveSNI
+			dialLink = &cp
+		}
+	}
+	applyPeerSNI := func(peerSNI string, p Params) {
+		if ps == nil {
+			return
+		}
+		if p.SNI == "" {
+			if peerSNI != "" {
+				p.SNI = peerSNI
+			} else if cur := ps.Get(); cur.SNI != "" {
+				p.SNI = cur.SNI
+			}
+		}
+		ps.Set(p)
+	}
+	if dialLink.V >= 3 || dialLink.SplitSNI {
+		conn, salt, hs, err := DialV3StealthWithID(ctx, dialLink, timeout, clientID)
 		if err != nil {
 			return nil, 0, err
 		}
+		peerSNI := extractSPKIPeerSNI(dialLink, conn)
+		if ps != nil && peerSNI != "" {
+			cur := ps.Get()
+			if cur.SNI != peerSNI {
+				cur.SNI = peerSNI
+				ps.Set(cur)
+			}
+		}
 		s := NewSession(conn, true, ps, nil)
 		s.SetExpectedV3Ack(psk, salt)
-		s.SetOnParam(func(p Params) { ps.Set(p) })
+		s.SetOnParam(func(p Params) { applyPeerSNI(peerSNI, p) })
 		go func() { _ = s.Run() }()
 		return s, hs, nil
 	}
-	uc, salt, hs, err := DialKnock(ctx, l, poolFlags, timeout)
+	uc, salt, hs, err := DialKnock(ctx, dialLink, poolFlags, timeout)
 	if err != nil {
 		return nil, 0, err
 	}
+	peerSNI := extractSPKIPeerSNI(dialLink, uc)
+	if ps != nil && peerSNI != "" {
+		cur := ps.Get()
+		if cur.SNI != peerSNI {
+			cur.SNI = peerSNI
+			ps.Set(cur)
+		}
+	}
 	s := NewSession(uc, true, ps, nil)
 	s.SetExpectedAck(psk, salt)
-	s.SetOnParam(func(p Params) { ps.Set(p) })
+	s.SetOnParam(func(p Params) { applyPeerSNI(peerSNI, p) })
 	go func() { _ = s.Run() }()
 	return s, hs, nil
 }

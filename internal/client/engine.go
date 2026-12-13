@@ -140,6 +140,7 @@ type Engine struct {
 	activeStreamsMu   sync.Mutex
 	activeStreams     map[uint64]*trackedDataStream
 	nextStreamTrackID atomic.Uint64
+	chainEpoch        atomic.Uint64
 
 	failoverBadTicks  int
 	lastFailoverAt    time.Time
@@ -147,6 +148,7 @@ type Engine struct {
 	failoverCooldown  time.Duration
 	failoverTickLimit int
 	pingNodeFn        func(context.Context, int) NodePingResult
+	sniRotating       atomic.Bool
 
 	// Stats
 	prevUp     uint64
@@ -305,7 +307,10 @@ func NewEngine(cfgPath string) (*Engine, error) {
 	go e.refreshRouterNodeIPsAsync(gen)
 
 	if active := e.activeLinkLocked(); active != nil && active.Params != nil {
-		e.paramStore.Set(*active.Params)
+		p := *active.Params
+		p.SNI = ""
+		p.SNIRTTMs = 0
+		e.paramStore.Set(p)
 	}
 
 	if combinedRules := e.compileCustomRules(e.config.CustomRules); len(combinedRules) > 0 {
@@ -662,7 +667,10 @@ func (e *Engine) SetLink(l *gft.Link) error {
 		}
 		e.config.Link = l
 		if l.Params != nil {
-			e.paramStore.Set(*l.Params)
+			p := *l.Params
+			p.SNI = ""
+			p.SNIRTTMs = 0
+			e.paramStore.Set(p)
 		}
 		gen := e.syncRouterNodeHostsLocked()
 		e.mu.Unlock()
@@ -720,7 +728,10 @@ func (e *Engine) ImportLinkToGroup(uri string, switchTo bool, group string) (int
 		e.config.ActiveNode = idx
 		e.config.Link = link
 		if link.Params != nil {
-			e.paramStore.Set(*link.Params)
+			p := *link.Params
+			p.SNI = ""
+			p.SNIRTTMs = 0
+			e.paramStore.Set(p)
 		}
 	}
 	gen := e.syncRouterNodeHostsLocked()
@@ -772,9 +783,13 @@ func (e *Engine) SelectNode(idx int) error {
 		e.lastErr = ""
 		e.config.ActiveNode = idx
 		e.config.Link = targetLink
-		if targetLink.Params != nil {
-			e.paramStore.Set(*targetLink.Params)
+		p := gft.DefaultParams()
+		if targetLink.Params != nil && targetLink.Params.Validate() == nil {
+			p = *targetLink.Params
 		}
+		p.SNI = ""
+		p.SNIRTTMs = 0
+		e.paramStore.Set(p)
 		e.mu.Unlock()
 		if oldConnSched != nil && oldConnSched != activeSched {
 			go oldConnSched.Close()
@@ -810,6 +825,7 @@ func (e *Engine) SelectNode(idx int) error {
 	} else {
 		targetParams = e.paramStore.Get()
 	}
+	targetParams.SNI = ""
 	targetParams.SNIRTTMs = 0
 	nextStore := gft.NewParamStore(targetParams)
 	newSched := gft.NewApexScheduler(targetLink, nextStore, gft.EffectivePoolSize(), e.Logf)
@@ -903,12 +919,16 @@ func (e *Engine) SelectNode(idx int) error {
 	e.config.Link = targetLink
 	e.config.AutoConnect = true
 	e.paramStore = nextStore
+	sniOld, sniNew, sniNode, sniChanged := e.syncLiveSNILocked()
 	mode := e.config.RouteMode
 	httpAddr := e.config.HTTPAddr
 	e.config.SysProxy = mode != RouteCore
 	needSysProxy := mode != RouteCore && !e.sysProxyApplied && !e.tunSuppressSysProxy.Load()
 	e.mu.Unlock()
 
+	if sniChanged {
+		e.Logf("Synced rotated server SNI for %s: %s -> %s", sniNode, sniOld, sniNew)
+	}
 	if err := e.SaveConfig(); err != nil {
 		e.Logf("SaveConfig warning after lossless node switch: %v", err)
 	}
@@ -1547,6 +1567,7 @@ var (
 	errRouteRejected      = errors.New("connection blocked by custom REJECT rule")
 	errNodeLoopRejected   = errors.New("connection rejected: target matches configured proxy node (anti-loop)")
 	errIPv6DisabledClient = errors.New("IPv6 is disabled by client switch")
+	errChainProxyChanged  = errors.New("chain proxy disabled or changed during handshake")
 )
 
 // IPv6Enabled reports whether IPv6 dual-stack routing & resolution is enabled.
@@ -1978,7 +1999,7 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 	var st gft.DataStream
 	var err error
 	streamAction := "PROXY"
-	if chainCfg := e.activeChainProxy(); chainCfg.Enabled {
+	if chainCfg, chainEpoch := e.activeChainProxyWithEpoch(); chainCfg.Enabled {
 		streamAction = "CHAIN"
 		st, err = sched.OpenStream(chainCfg.Address(), nil)
 		if err != nil {
@@ -1990,17 +2011,29 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 			return nil, ActionProxy, herr
 		}
 		st = wrapped
+		tracked, rerr := e.registerTrackedChainStream(&trackedDataStream{
+			DataStream: st,
+			eng:        e,
+			source:     "main",
+			target:     metricTarget,
+			action:     streamAction,
+		}, 0, chainEpoch)
+		if rerr != nil {
+			return nil, ActionProxy, rerr
+		}
 		if len(first) > 0 {
 			if _, werr := st.Write(first); werr != nil {
-				_ = st.Close()
+				_ = tracked.Close()
 				return nil, ActionProxy, werr
 			}
+			tracked.upBytes.Add(uint64(len(first)))
+			e.RecordTargetTraffic(metricTarget, uint64(len(first)), 0)
 		}
-	} else {
-		st, err = sched.OpenStream(proxyDial, first)
-		if err != nil {
-			return nil, ActionProxy, err
-		}
+		return tracked, ActionProxy, nil
+	}
+	st, err = sched.OpenStream(proxyDial, first)
+	if err != nil {
+		return nil, ActionProxy, err
 	}
 	if len(first) > 0 {
 		e.RecordTargetTraffic(metricTarget, uint64(len(first)), 0)
@@ -2115,6 +2148,53 @@ func (e *Engine) activeChainProxy() ChainProxyConfig {
 	return cfg
 }
 
+func (e *Engine) currentChainProxyLocked() ChainProxyConfig {
+	if e.config.ChainProxy == nil {
+		return ChainProxyConfig{}
+	}
+	return *e.config.ChainProxy
+}
+
+func chainProxyEndpointChanged(prev, next ChainProxyConfig) bool {
+	if !prev.Enabled {
+		return false
+	}
+	if !next.Enabled {
+		return true
+	}
+	return prev.Protocol != next.Protocol ||
+		prev.Host != next.Host ||
+		prev.Port != next.Port ||
+		prev.Username != next.Username ||
+		prev.Password != next.Password
+}
+
+func (e *Engine) finishChainProxyTransitionLocked(prev ChainProxyConfig) bool {
+	next := e.currentChainProxyLocked()
+	if !chainProxyEndpointChanged(prev, next) {
+		return false
+	}
+	e.chainEpoch.Add(1)
+	return true
+}
+
+func (e *Engine) activeChainProxyWithEpoch() (ChainProxyConfig, uint64) {
+	e.mu.RLock()
+	var cp ChainProxyConfig
+	if e.config.ChainProxy != nil {
+		cp = *e.config.ChainProxy
+	}
+	epoch := e.chainEpoch.Load()
+	e.mu.RUnlock()
+	if cp.Protocol == "" {
+		cp.Protocol = "socks5"
+	}
+	if !cp.Enabled || cp.Host == "" || cp.Port <= 0 {
+		return ChainProxyConfig{}, epoch
+	}
+	return cp, epoch
+}
+
 // SetChainProxy validates, persists, and hot-applies residential/upstream proxy chaining.
 func (e *Engine) SetChainProxy(cfg ChainProxyConfig) error {
 	if err := cfg.NormalizeAndValidate(); err != nil {
@@ -2122,18 +2202,33 @@ func (e *Engine) SetChainProxy(cfg ChainProxyConfig) error {
 	}
 	cp := cfg
 	e.mu.Lock()
+	prevChain := e.currentChainProxyLocked()
 	e.config.ChainProxy = &cp
 	if !cp.Enabled {
 		e.config.ActiveResidential = ""
 	}
+	shouldCloseChain := e.finishChainProxyTransitionLocked(prevChain)
 	e.mu.Unlock()
+
+	closedChain := 0
+	if shouldCloseChain {
+		closedChain = e.closeActiveChainStreams()
+	}
 	if err := e.SaveConfig(); err != nil {
 		return err
 	}
 	if cp.Enabled {
-		e.Logf("[ChainProxy] 已启用链式代理: %s://%s", cp.Protocol, cp.Address())
+		if closedChain > 0 {
+			e.Logf("[ChainProxy] 已切换链式代理: %s://%s（已断开 %d 条旧家宽连接）", cp.Protocol, cp.Address(), closedChain)
+		} else {
+			e.Logf("[ChainProxy] 已启用链式代理: %s://%s", cp.Protocol, cp.Address())
+		}
 	} else {
-		e.Logf("[ChainProxy] 已关闭链式代理（恢复 VPS 直出）")
+		if closedChain > 0 {
+			e.Logf("[ChainProxy] 已关闭链式代理（恢复 VPS 直出，已主动断开 %d 条活跃家宽连接）", closedChain)
+		} else {
+			e.Logf("[ChainProxy] 已关闭链式代理（恢复 VPS 直出）")
+		}
 	}
 	return nil
 }
@@ -2400,6 +2495,7 @@ func (e *Engine) ImportResidentialURI(rawURI string, frontIdx int) (ResidentialN
 	}
 
 	e.mu.Lock()
+	prevChain := e.currentChainProxyLocked()
 	if rn.FrontNodeIdx < 0 || rn.FrontNodeIdx >= len(e.config.Nodes) {
 		rn.FrontNodeIdx = -1
 	}
@@ -2424,12 +2520,21 @@ func (e *Engine) ImportResidentialURI(rawURI string, frontIdx int) (ResidentialN
 		e.config.ResidentialNodes = append(e.config.ResidentialNodes, rn)
 	}
 	e.syncActiveChainProxyLocked()
+	shouldCloseChain := e.finishChainProxyTransitionLocked(prevChain)
 	e.mu.Unlock()
 
+	closedChain := 0
+	if shouldCloseChain {
+		closedChain = e.closeActiveChainStreams()
+	}
 	if err := e.SaveConfig(); err != nil {
 		return rn, err
 	}
-	e.Logf("[家宽] 已保存节点 %s (%s://%s:%d)", rn.Name, rn.Protocol, rn.Host, rn.Port)
+	if closedChain > 0 {
+		e.Logf("[家宽] 已保存节点 %s (%s://%s:%d)（已断开 %d 条旧家宽连接）", rn.Name, rn.Protocol, rn.Host, rn.Port, closedChain)
+	} else {
+		e.Logf("[家宽] 已保存节点 %s (%s://%s:%d)", rn.Name, rn.Protocol, rn.Host, rn.Port)
+	}
 	return rn, nil
 }
 
@@ -2440,6 +2545,7 @@ func (e *Engine) UpdateResidentialNodeFromURI(id, rawURI, name string) (Resident
 		return ResidentialNode{}, err
 	}
 	e.mu.Lock()
+	prevChain := e.currentChainProxyLocked()
 	foundIdx := -1
 	for i := range e.config.ResidentialNodes {
 		if e.config.ResidentialNodes[i].ID == id {
@@ -2471,10 +2577,18 @@ func (e *Engine) UpdateResidentialNodeFromURI(id, rawURI, name string) (Resident
 	}
 	e.config.ResidentialNodes[foundIdx] = cur
 	e.syncActiveChainProxyLocked()
+	shouldCloseChain := e.finishChainProxyTransitionLocked(prevChain)
 	e.mu.Unlock()
 
+	closedChain := 0
+	if shouldCloseChain {
+		closedChain = e.closeActiveChainStreams()
+	}
 	if err := e.SaveConfig(); err != nil {
 		return cur, err
+	}
+	if closedChain > 0 {
+		e.Logf("[ChainProxy] 家宽节点配置已更新，已主动断开 %d 条旧家宽连接", closedChain)
 	}
 	return cur, nil
 }
@@ -2482,6 +2596,7 @@ func (e *Engine) UpdateResidentialNodeFromURI(id, rawURI, name string) (Resident
 // DeleteResidentialNode removes a saved residential node by ID.
 func (e *Engine) DeleteResidentialNode(id string) error {
 	e.mu.Lock()
+	prevChain := e.currentChainProxyLocked()
 	found := false
 	kept := make([]ResidentialNode, 0, len(e.config.ResidentialNodes))
 	for _, rn := range e.config.ResidentialNodes {
@@ -2500,7 +2615,14 @@ func (e *Engine) DeleteResidentialNode(id string) error {
 		e.config.ActiveResidential = ""
 	}
 	e.syncActiveChainProxyLocked()
+	shouldCloseChain := e.finishChainProxyTransitionLocked(prevChain)
 	e.mu.Unlock()
+
+	if shouldCloseChain {
+		if closedChain := e.closeActiveChainStreams(); closedChain > 0 {
+			e.Logf("[ChainProxy] 已删除正在使用的家宽节点，已主动断开 %d 条活跃家宽连接", closedChain)
+		}
+	}
 	return e.SaveConfig()
 }
 
@@ -2541,12 +2663,23 @@ func (e *Engine) SetResidentialFrontNode(id string, frontIdx int) (int, error) {
 func (e *Engine) ActivateResidentialNode(id string) (frontIdx int, needSwitch bool, err error) {
 	id = strings.TrimSpace(id)
 	e.mu.Lock()
+	prevChain := e.currentChainProxyLocked()
 	if id == "" {
 		e.config.ActiveResidential = ""
 		e.syncActiveChainProxyLocked()
+		shouldCloseChain := e.finishChainProxyTransitionLocked(prevChain)
 		e.mu.Unlock()
+
+		closedChain := 0
+		if shouldCloseChain {
+			closedChain = e.closeActiveChainStreams()
+		}
 		_ = e.SaveConfig()
-		e.Logf("[ChainProxy] 已停用家宽链式代理（恢复 VPS 直出）")
+		if closedChain > 0 {
+			e.Logf("[ChainProxy] 已停用家宽链式代理（恢复 VPS 直出，已主动断开 %d 条活跃家宽连接）", closedChain)
+		} else {
+			e.Logf("[ChainProxy] 已停用家宽链式代理（恢复 VPS 直出）")
+		}
 		return -1, false, nil
 	}
 	var target *ResidentialNode
@@ -2563,14 +2696,23 @@ func (e *Engine) ActivateResidentialNode(id string) (frontIdx int, needSwitch bo
 	}
 	e.config.ActiveResidential = id
 	e.syncActiveChainProxyLocked()
+	shouldCloseChain := e.finishChainProxyTransitionLocked(prevChain)
 	frontIdx = target.FrontNodeIdx
 	needSwitch = frontIdx >= 0 && frontIdx < len(e.config.Nodes) && frontIdx != e.config.ActiveNode
 	e.mu.Unlock()
 
+	closedChain := 0
+	if shouldCloseChain {
+		closedChain = e.closeActiveChainStreams()
+	}
 	if err := e.SaveConfig(); err != nil {
 		return frontIdx, needSwitch, err
 	}
-	e.Logf("[ChainProxy] 已启用家宽代理 %s (%s://%s:%d)", target.Name, target.Protocol, target.Host, target.Port)
+	if closedChain > 0 {
+		e.Logf("[ChainProxy] 已切换家宽代理 %s (%s://%s:%d)（已断开 %d 条旧家宽连接）", target.Name, target.Protocol, target.Host, target.Port, closedChain)
+	} else {
+		e.Logf("[ChainProxy] 已启用家宽代理 %s (%s://%s:%d)", target.Name, target.Protocol, target.Host, target.Port)
+	}
 	return frontIdx, needSwitch, nil
 }
 
@@ -2593,11 +2735,22 @@ func (e *Engine) DeactivateResidentialIfPinnedFront() bool {
 		e.mu.Unlock()
 		return false
 	}
+	prevChain := e.currentChainProxyLocked()
 	e.config.ActiveResidential = ""
 	e.syncActiveChainProxyLocked()
+	shouldCloseChain := e.finishChainProxyTransitionLocked(prevChain)
 	e.mu.Unlock()
+
+	closedChain := 0
+	if shouldCloseChain {
+		closedChain = e.closeActiveChainStreams()
+	}
 	_ = e.SaveConfig()
-	e.Logf("[ChainProxy] 手动切换常规节点，已自动停用带固定前置的家宽代理")
+	if closedChain > 0 {
+		e.Logf("[ChainProxy] 手动切换常规节点，已自动停用带固定前置的家宽代理（已主动断开 %d 条活跃家宽连接）", closedChain)
+	} else {
+		e.Logf("[ChainProxy] 手动切换常规节点，已自动停用带固定前置的家宽代理")
+	}
 	return true
 }
 
@@ -3612,6 +3765,7 @@ func (e *Engine) connectOnce(stopAuto bool) error {
 	e.connectGen++
 	gen := e.connectGen
 	pInit := e.paramStore.Get()
+	pInit.SNI = ""
 	pInit.SNIRTTMs = 0
 	e.paramStore.Set(pInit)
 	sched := gft.NewApexScheduler(l, e.paramStore, gft.EffectivePoolSize(), e.Logf)
@@ -3665,9 +3819,13 @@ func (e *Engine) connectOnce(stopAuto bool) error {
 	e.config.SysProxy = mode != RouteCore
 	needSaveAuto := !e.config.AutoConnect
 	e.config.AutoConnect = true
+	sniOld, sniNew, sniNode, sniChanged := e.syncLiveSNILocked()
 	e.mu.Unlock()
 
-	if needSaveAuto {
+	if sniChanged {
+		e.Logf("Synced rotated server SNI for %s: %s -> %s", sniNode, sniOld, sniNew)
+	}
+	if needSaveAuto || sniChanged {
 		_ = e.SaveConfig()
 	}
 
@@ -3779,6 +3937,7 @@ func (e *Engine) statsLoop() {
 				e.history = append(e.history, pt)
 			}
 			e.mu.Unlock()
+			e.syncLiveSNI(true)
 			e.sampleDrainingTraffic()
 			if e.trafficStore != nil {
 				_ = e.trafficStore.MaybePeriodicFlush()
@@ -3819,6 +3978,52 @@ func (e *Engine) unregisterTrackedStream(id uint64) {
 		delete(e.activeStreams, id)
 	}
 	e.activeStreamsMu.Unlock()
+}
+
+func (e *Engine) registerTrackedChainStream(ts *trackedDataStream, initUp uint64, expectedEpoch uint64) (*trackedDataStream, error) {
+	if ts == nil {
+		return nil, nil
+	}
+	e.activeStreamsMu.Lock()
+	if e.chainEpoch.Load() != expectedEpoch {
+		e.activeStreamsMu.Unlock()
+		if ts.DataStream != nil {
+			_ = ts.DataStream.Close()
+		}
+		return nil, errChainProxyChanged
+	}
+	ts.id = e.nextStreamTrackID.Add(1)
+	if ts.startedAt.IsZero() {
+		ts.startedAt = time.Now()
+	}
+	if initUp > 0 {
+		ts.upBytes.Add(initUp)
+	}
+	if e.activeStreams == nil {
+		e.activeStreams = make(map[uint64]*trackedDataStream)
+	}
+	e.activeStreams[ts.id] = ts
+	e.activeStreamsMu.Unlock()
+	if e.trafficTracker != nil && ts.target != "" {
+		e.trafficTracker.RecordHit(ts.target)
+	}
+	return ts, nil
+}
+
+func (e *Engine) closeActiveChainStreams() int {
+	e.activeStreamsMu.Lock()
+	var toClose []*trackedDataStream
+	for id, ts := range e.activeStreams {
+		if ts != nil && ts.action == "CHAIN" {
+			toClose = append(toClose, ts)
+			delete(e.activeStreams, id)
+		}
+	}
+	e.activeStreamsMu.Unlock()
+	for _, ts := range toClose {
+		_ = ts.Close()
+	}
+	return len(toClose)
 }
 
 // ActiveStreams returns a newest-first snapshot of live tracked connections (capped at 120).
@@ -4506,7 +4711,17 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		downMbps = l.DownMbps
 	}
 	if state == StateConnected && paramStore != nil {
-		sniRTTMs = paramStore.Get().SNIRTTMs
+		liveP := paramStore.Get()
+		sniRTTMs = liveP.SNIRTTMs
+		if liveSNI := strings.TrimSpace(liveP.SNI); gft.IsValidSNIHost(liveSNI) {
+			nodeSNI = liveSNI
+			for i := range nodes {
+				if nodes[i].Index == activeIdx {
+					nodes[i].SNI = liveSNI
+					break
+				}
+			}
+		}
 	}
 	if tPref == "" {
 		tPref = "rtc"
@@ -4565,6 +4780,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"node_port":        nodePort,
 		"sni":              nodeSNI,
 		"sni_rtt_ms":       sniRTTMs,
+		"sni_rotating":     e.sniRotating.Load(),
 		"active_node":       activeIdx,
 		"nodes":             nodes,
 		"node_groups":       nodeGroups,
@@ -4687,6 +4903,168 @@ func (e *Engine) Close() {
 	e.disconnectWithWait(1200 * time.Millisecond)
 	_ = e.FlushTrafficStats()
 	_, _ = e.RecoverSystemProxyIfDirty()
+}
+
+// RotateSNIResult captures the result of a remote live SNI rotation on the active node.
+type RotateSNIResult struct {
+	OldSNI   string `json:"old_sni"`
+	SNI      string `json:"sni"`
+	SNIRTTMs int64  `json:"sni_rtt_ms"`
+}
+
+// RotateActiveNodeSNI triggers a zero-downtime server-side SNI hot-rotation over the
+// authenticated tunnel-only panel endpoint (gft.internal.panel:80/_ksl/rotate-sni)
+// and immediately syncs the new SNI and RTT into ParamStore and client.json.
+func (e *Engine) RotateActiveNodeSNI(ctx context.Context, targetSNI string) (RotateSNIResult, error) {
+	if !e.sniRotating.CompareAndSwap(false, true) {
+		return RotateSNIResult{}, errors.New("正在切换 SNI，请稍候")
+	}
+	defer e.sniRotating.Store(false)
+
+	targetSNI = strings.TrimSpace(targetSNI)
+	if targetSNI != "" && !gft.IsValidSNIHost(targetSNI) {
+		return RotateSNIResult{}, errors.New("目标 SNI 域名格式无效")
+	}
+
+	e.mu.RLock()
+	state := e.state
+	sched := e.sched
+	link := e.activeSchedLink
+	ps := e.paramStore
+	e.mu.RUnlock()
+
+	if state != StateConnected || sched == nil || link == nil {
+		return RotateSNIResult{}, errors.New("请先连接安全隧道后再换 SNI")
+	}
+	if link.EffectiveVerify() != "spki" {
+		return RotateSNIResult{}, errors.New("当前节点使用 CA 域名证书，不支持一键换 SNI")
+	}
+	psk, err := link.PSKBytes()
+	if err != nil {
+		return RotateSNIResult{}, err
+	}
+
+	reqBody, err := json.Marshal(struct {
+		SNI string `json:"sni,omitempty"`
+	}{SNI: targetSNI})
+	if err != nil {
+		return RotateSNIResult{}, err
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+
+	hc := &http.Client{
+		Timeout: 18 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				st, serr := sched.OpenStream("gft.internal.panel:80", nil)
+				if serr != nil {
+					return nil, serr
+				}
+				return dataStreamNetConn{DataStream: st}, nil
+			},
+		},
+	}
+	defer hc.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://gft.internal.panel/_ksl/rotate-sni", bytes.NewReader(reqBody))
+	if err != nil {
+		return RotateSNIResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(gft.TunnelControlAuthHeader, gft.SignTunnelControlAuth(psk, "rotate-sni", targetSNI, time.Now()))
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return RotateSNIResult{}, fmt.Errorf("请求服务端换 SNI 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return RotateSNIResult{}, errors.New("当前服务端版本不支持远程换 SNI，请先更新服务端")
+	}
+
+	var parsed struct {
+		OK       bool   `json:"ok"`
+		Error    string `json:"error"`
+		OldSNI   string `json:"old_sni"`
+		SNI      string `json:"sni"`
+		SNIRTTMs int64  `json:"sni_rtt_ms"`
+	}
+	if jerr := json.Unmarshal(body, &parsed); jerr != nil {
+		return RotateSNIResult{}, errors.New("当前服务端版本不支持远程换 SNI，请先更新服务端")
+	}
+	if !parsed.OK || !gft.IsValidSNIHost(parsed.SNI) {
+		if msg := strings.TrimSpace(parsed.Error); msg != "" {
+			return RotateSNIResult{}, errors.New(msg)
+		}
+		return RotateSNIResult{}, fmt.Errorf("服务端换 SNI 失败 (HTTP %d)", resp.StatusCode)
+	}
+
+	e.mu.RLock()
+	stillSame := e.paramStore == ps && e.state == StateConnected && e.activeSchedLink == link
+	e.mu.RUnlock()
+	if stillSame && ps != nil {
+		p := ps.Get()
+		p.SNI = strings.TrimSpace(parsed.SNI)
+		p.SNIRTTMs = parsed.SNIRTTMs
+		ps.Set(p)
+		e.syncLiveSNI(true)
+	}
+
+	return RotateSNIResult{
+		OldSNI:   parsed.OldSNI,
+		SNI:      strings.TrimSpace(parsed.SNI),
+		SNIRTTMs: parsed.SNIRTTMs,
+	}, nil
+}
+
+func sameServerLink(a, b *gft.Link) bool {
+	return a != nil && b != nil && a.Host == b.Host && a.Port == b.Port && a.Pin == b.Pin && a.PSK == b.PSK
+}
+
+func (e *Engine) syncLiveSNILocked() (oldSNI, newSNI, nodeName string, changed bool) {
+	if e.state != StateConnected || e.activeSchedLink == nil || e.paramStore == nil {
+		return "", "", "", false
+	}
+	liveSNI := strings.TrimSpace(e.paramStore.Get().SNI)
+	if !gft.IsValidSNIHost(liveSNI) || e.activeSchedLink.EffectiveVerify() != "spki" {
+		return "", "", "", false
+	}
+	if e.activeSchedLink.SNI == liveSNI {
+		return "", "", "", false
+	}
+	oldSNI = e.activeSchedLink.SNI
+	e.activeSchedLink.SNI = liveSNI
+	if sameServerLink(e.config.Link, e.activeSchedLink) {
+		e.config.Link.SNI = liveSNI
+	}
+	for _, n := range e.config.Nodes {
+		if sameServerLink(n, e.activeSchedLink) {
+			n.SNI = liveSNI
+		}
+	}
+	nodeName = e.activeSchedLink.Remark
+	if nodeName == "" {
+		nodeName = fmt.Sprintf("%s:%d", e.activeSchedLink.Host, e.activeSchedLink.Port)
+	}
+	return oldSNI, liveSNI, nodeName, true
+}
+
+func (e *Engine) syncLiveSNI(save bool) {
+	e.mu.Lock()
+	oldSNI, newSNI, nodeName, changed := e.syncLiveSNILocked()
+	e.mu.Unlock()
+	if !changed {
+		return
+	}
+	e.Logf("Synced rotated server SNI for %s: %s -> %s", nodeName, oldSNI, newSNI)
+	if save {
+		_ = e.SaveConfig()
+	}
 }
 
 func linkTrafficIdentity(l *gft.Link) (key, name string) {

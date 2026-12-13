@@ -564,7 +564,11 @@ pub struct StatusSnapshot {
     #[serde(deserialize_with = "null_as_default")]
     pub sni: String,
     #[serde(deserialize_with = "null_as_default")]
+    pub verify_mode: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub sni_rtt_ms: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub sni_rotating: bool,
     #[serde(deserialize_with = "null_as_default")]
     pub active_node: i32,
     #[serde(deserialize_with = "null_as_default")]
@@ -777,6 +781,7 @@ pub enum CoreCmd {
         ok_msg: Option<String>,
     },
     PingNow,
+    RotateSNI,
     PingNode(usize),
     CheckResidential(String),
     PingAllNodes,
@@ -1040,6 +1045,82 @@ impl CoreClient {
                     }
                     let _ = wake_tx.send(());
                     notify_hwnd(hwnd_raw);
+                }
+                CoreCmd::RotateSNI => {
+                    let already_busy = if let Ok(mut st) = shared.lock() {
+                        if st.status.sni_rotating {
+                            true
+                        } else {
+                            st.status.sni_rotating = true;
+                            st.push_toast("正在远程优选并切换 SNI...", false);
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if already_busy {
+                        continue;
+                    }
+                    notify_hwnd(hwnd_raw);
+
+                    let shared_bg = Arc::clone(&shared);
+                    let addr_bg = addr.clone();
+                    let token_bg = token.clone();
+                    let wake_bg = wake_tx.clone();
+                    thread::spawn(move || {
+                        let bg_agent = ureq::AgentBuilder::new()
+                            .timeout(Duration::from_secs(25))
+                            .build();
+                        let url = format!("http://{}/api/sni/rotate", addr_bg);
+                        let res = parse_err(
+                            bg_agent
+                                .post(&url)
+                                .set("X-Kestrel-Token", &token_bg)
+                                .send_json(serde_json::json!({})),
+                        );
+                        if let Ok(mut st) = shared_bg.lock() {
+                            st.status.sni_rotating = false;
+                            match res {
+                                Ok(v) => {
+                                    let old_sni = v
+                                        .get("old_sni")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let new_sni = v
+                                        .get("sni")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let rtt = v
+                                        .get("sni_rtt_ms")
+                                        .and_then(|x| x.as_i64())
+                                        .unwrap_or(0);
+                                    if !new_sni.is_empty() {
+                                        st.status.sni = new_sni.clone();
+                                    }
+                                    st.status.sni_rtt_ms = rtt;
+                                    let msg = if rtt > 0 {
+                                        if old_sni.is_empty() {
+                                            format!("已更换 SNI: {} ({}ms)", new_sni, rtt)
+                                        } else {
+                                            format!("已更换 SNI: {} -> {} ({}ms)", old_sni, new_sni, rtt)
+                                        }
+                                    } else if old_sni.is_empty() {
+                                        format!("已更换 SNI: {}", new_sni)
+                                    } else {
+                                        format!("已更换 SNI: {} -> {}", old_sni, new_sni)
+                                    };
+                                    st.push_toast(msg, false);
+                                }
+                                Err(err_msg) => {
+                                    st.push_toast(err_msg, true);
+                                }
+                            }
+                        }
+                        let _ = wake_bg.send(());
+                        notify_hwnd(hwnd_raw);
+                    });
                 }
                 CoreCmd::PingNode(idx) => {
                     let url = format!("http://{}/api/nodes/ping", addr);

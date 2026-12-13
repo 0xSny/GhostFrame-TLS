@@ -171,3 +171,28 @@ func TestSelectNearestLowestLatencyPrefersNearbyCluster(t *testing.T) {
 		t.Fatalf("expected SamplePerRegion(16) to yield %d candidates, got %d", len(OrderedRegions)*16, len(sampled))
 	}
 }
+
+func TestSelectSNIExcluding(t *testing.T) {
+	results := []ProbeResult{
+		{Region: "NA-WEST", Domain: "www.marinwater.org", Qualified: true, HandshakeRTT: 10 * time.Millisecond},
+		{Region: "NA-WEST", Domain: "mirror.arizona.edu", Qualified: true, HandshakeRTT: 18 * time.Millisecond},
+	}
+	pick, err := selectSNIExcluding(results, "www.marinwater.org")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if pick.Domain != "mirror.arizona.edu" {
+		t.Fatalf("expected mirror.arizona.edu when excluding current SNI, got %q", pick.Domain)
+	}
+
+	onlyOne := []ProbeResult{
+		{Region: "NA-WEST", Domain: "www.marinwater.org", Qualified: true, HandshakeRTT: 10 * time.Millisecond},
+	}
+	fallbackPick, err := selectSNIExcluding(onlyOne, "www.marinwater.org")
+	if err != nil {
+		t.Fatalf("expected fallback when only excluded domain qualifies: %v", err)
+	}
+	if fallbackPick.Domain != "www.marinwater.org" {
+		t.Fatalf("expected fallback www.marinwater.org, got %q", fallbackPick.Domain)
+	}
+}

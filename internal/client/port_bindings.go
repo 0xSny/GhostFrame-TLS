@@ -317,6 +317,7 @@ func (s *portBindingSlot) connect(link *gft.Link) error {
 	if link.Params != nil {
 		params = *link.Params
 	}
+	params.SNI = ""
 	params.SNIRTTMs = 0
 	ps := gft.NewParamStore(params)
 	sched := gft.NewApexScheduler(link, ps, gft.EffectivePoolSize(), s.Logf)

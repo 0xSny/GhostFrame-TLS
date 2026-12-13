@@ -4,18 +4,27 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
 // Params are the tunable obfuscation and keepalive parameters for GFT v2.
 type Params struct {
-	PadMin  int `json:"pmin"`  // min small-packet perturbation padding (0..64)
-	PadMax  int `json:"pmax"`  // max small-packet perturbation padding (0..512)
-	PadProb int `json:"pprob"` // probability % for small-packet perturbation after frame 8 (0..100)
-	HbMinMs  int   `json:"hbmin"`                // min idle-aware noise heartbeat interval (ms)
-	HbMaxMs  int   `json:"hbmax"`                // max idle-aware noise heartbeat interval (ms)
-	SNIRTTMs int64 `json:"sni_rtt_ms,omitempty"` // server-measured TCP RTT (ms) from VPS to camouflage SNI origin
+	PadMin   int    `json:"pmin"`                 // min small-packet perturbation padding (0..64)
+	PadMax   int    `json:"pmax"`                 // max small-packet perturbation padding (0..512)
+	PadProb  int    `json:"pprob"`                // probability % for small-packet perturbation after frame 8 (0..100)
+	HbMinMs  int    `json:"hbmin"`                // min idle-aware noise heartbeat interval (ms)
+	HbMaxMs  int    `json:"hbmax"`                // max idle-aware noise heartbeat interval (ms)
+	SNI      string `json:"sni,omitempty"`        // server active camouflage SNI domain
+	SNIRTTMs int64  `json:"sni_rtt_ms,omitempty"` // server-measured TCP RTT (ms) from VPS to camouflage SNI origin
+}
+
+// IsValidSNIHost reports whether s is a valid non-IP SNI hostname.
+func IsValidSNIHost(s string) bool {
+	s = strings.TrimSpace(s)
+	return s != "" && len(s) <= 253 && hostRe.MatchString(s) && net.ParseIP(s) == nil
 }
 
 // DefaultParams returns the v2 production defaults.
@@ -32,6 +41,9 @@ func (p Params) Validate() error {
 	}
 	if p.HbMinMs < 1000 || p.HbMaxMs < p.HbMinMs || p.HbMaxMs > 600000 {
 		return errors.New("hbmin>=1000, hbmax>=hbmin, hbmax<=600000 (ms)")
+	}
+	if p.SNI != "" && (len(p.SNI) > 253 || !hostRe.MatchString(p.SNI)) {
+		return errors.New("invalid sni")
 	}
 	return nil
 }

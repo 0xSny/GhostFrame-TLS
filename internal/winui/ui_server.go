@@ -3,6 +3,7 @@
 package winui
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -10,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -266,6 +268,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleDisconnect)
 	case "/api/ping":
 		s.requirePost(w, r, s.handlePing)
+	case "/api/sni/rotate":
+		s.requirePost(w, r, s.handleRotateSNI)
 	case "/api/nodes/ping":
 		s.requirePost(w, r, s.handleNodePing)
 	case "/api/nodes/ping-all":
@@ -508,6 +512,42 @@ func (s *uiServer) handlePing(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"rtt_ms":    pr.RTTMs,
 		"transport": pr.Transport,
+	})
+}
+
+func (s *uiServer) handleRotateSNI(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SNI string `json:"sni"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	res, err := s.eng.RotateActiveNodeSNI(ctx, req.SNI)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if res.SNIRTTMs > 0 {
+		s.setToastSuccess(fmt.Sprintf("已更换 SNI: %s -> %s (%dms)", res.OldSNI, res.SNI, res.SNIRTTMs))
+	} else {
+		s.setToastSuccess(fmt.Sprintf("已更换 SNI: %s -> %s", res.OldSNI, res.SNI))
+	}
+	s.notifyTray()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"old_sni":    res.OldSNI,
+		"sni":        res.SNI,
+		"sni_rtt_ms": res.SNIRTTMs,
 	})
 }
 

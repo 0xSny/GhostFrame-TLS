@@ -1110,3 +1110,185 @@ func TestReleaseBondSessionGraceChecksNumSessions(t *testing.T) {
 		t.Fatal("expected BondGroup to close immediately when last session releases with 0 streams")
 	}
 }
+
+func TestServerParamsSNIAndRTCAntiAmplification(t *testing.T) {
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf")
+	stateDir := filepath.Join(dir, "state")
+	if _, err := InitWithOptions(InitOptions{
+		ConfDir:  confDir,
+		StateDir: stateDir,
+		Host:     "198.51.100.10",
+		SNI:      "www.marinwater.org",
+		Listen:   ":443",
+		CertMode: "self_signed_90d",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(filepath.Join(confDir, "server.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. loadParams populates runtime SNI from cfg.SNI.
+	if got := srv.params.Get().SNI; got != "www.marinwater.org" {
+		t.Fatalf("expected loaded params SNI=www.marinwater.org, got %q", got)
+	}
+
+	// 2. saveParams strips runtime-only SNI and SNIRTTMs before writing params.json.
+	pSave := srv.params.Get()
+	pSave.SNIRTTMs = 38
+	if err := srv.saveParams(pSave); err != nil {
+		t.Fatal(err)
+	}
+	rawParams, err := os.ReadFile(filepath.Join(stateDir, "params.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawParams), `"sni"`) || strings.Contains(string(rawParams), `"sni_rtt_ms"`) {
+		t.Fatalf("expected saveParams to omit runtime SNI fields, got %s", rawParams)
+	}
+
+	// 3. Config.Link strips runtime-only SNI/SNIRTTMs from embedded link params.
+	lnk := cfg.Link(pSave)
+	if lnk.Params == nil || lnk.Params.SNI != "" || lnk.Params.SNIRTTMs != 0 {
+		t.Fatalf("expected Config.Link to strip runtime SNI fields, got %+v", lnk.Params)
+	}
+
+	// 4. Panel handleUpdateParams preserves runtime SNI and SNIRTTMs.
+	pCur := srv.params.Get()
+	pCur.SNI = "www.marinwater.org"
+	pCur.SNIRTTMs = 38
+	srv.params.Set(pCur)
+	req := httptest.NewRequest(http.MethodPost, cfg.PanelPath+"/api/params", strings.NewReader(`{"pmin":4,"pmax":96,"pprob":40,"hbmin":20000,"hbmax":50000}`))
+	rec := httptest.NewRecorder()
+	srv.panel.handleUpdateParams(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handleUpdateParams failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	gotAfter := srv.params.Get()
+	if gotAfter.PadMax != 96 || gotAfter.SNI != "www.marinwater.org" || gotAfter.SNIRTTMs != 38 {
+		t.Fatalf("expected handleUpdateParams to preserve runtime SNI/RTT, got %+v", gotAfter)
+	}
+
+	// 5. rtcParamsJSON keeps normal SNI and drops oversized SNI (>152B total JSON).
+	normalJSON := srv.rtcParamsJSON(gotAfter)
+	if !strings.Contains(string(normalJSON), `"www.marinwater.org"`) {
+		t.Fatalf("expected normal SNI preserved in rtcParamsJSON, got %s", normalJSON)
+	}
+	longP := gotAfter
+	longP.SNI = strings.Repeat("a", 140) + ".example.com"
+	boundedJSON := srv.rtcParamsJSON(longP)
+	if len(boundedJSON) > 152 || strings.Contains(string(boundedJSON), `"sni"`) {
+		t.Fatalf("expected oversized SNI omitted from rtcParamsJSON, len=%d body=%s", len(boundedJSON), boundedJSON)
+	}
+}
+
+func TestTunnelRotateSNIHotReloadAndIsolation(t *testing.T) {
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf")
+	stateDir := filepath.Join(dir, "state")
+	sec, err := InitWithOptions(InitOptions{
+		ConfDir:  confDir,
+		StateDir: stateDir,
+		Host:     "127.0.0.1",
+		SNI:      "ftp.tsukuba.wide.ad.jp",
+		Listen:   "127.0.0.1:0",
+		CertMode: "self_signed_90d",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(confDir, "server.json")
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetConfigPath(cfgPath)
+	reloader, err := newCertReloader(cfg.CertFile, cfg.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.certReloader = reloader
+	srv.autoSelectSNIFn = func(ctx context.Context, selfPublicIP, exclude string) (sni.ProbeResult, []sni.ProbeResult, error) {
+		if exclude != "ftp.tsukuba.wide.ad.jp" {
+			t.Fatalf("expected exclude=ftp.tsukuba.wide.ad.jp, got %q", exclude)
+		}
+		return sni.ProbeResult{Domain: "www.marinwater.org", Qualified: true, HandshakeRTT: 25 * time.Millisecond}, nil, nil
+	}
+	srv.probeCamoFn = func(ctx context.Context, network, target, sniHost string) (*sni.CamouflageProfile, error) {
+		return &sni.CamouflageProfile{DialRTTMs: 31}, nil
+	}
+
+	// 1. Public fallback router must NOT expose /_ksl/rotate-sni.
+	pubReq := httptest.NewRequest(http.MethodPost, "/_ksl/rotate-sni", strings.NewReader(`{}`))
+	pubReq.Header.Set(gft.TunnelControlAuthHeader, gft.SignTunnelControlAuth(srv.psk, "rotate-sni", "", time.Now()))
+	pubRec := httptest.NewRecorder()
+	srv.web.ServeHTTP(pubRec, pubReq)
+	if pubRec.Code == http.StatusOK {
+		t.Fatalf("public s.web unexpectedly served /_ksl/rotate-sni: code=%d", pubRec.Code)
+	}
+
+	// 2. Tunnel router must reject missing/invalid PSK auth with 403.
+	tunnelRouter := srv.buildTunnelPanelRouter()
+	unauthReq := httptest.NewRequest(http.MethodPost, "/_ksl/rotate-sni", strings.NewReader(`{}`))
+	unauthRec := httptest.NewRecorder()
+	tunnelRouter.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unsigned tunnel rotate-sni, got %d", unauthRec.Code)
+	}
+
+	// 3. Valid PSK-HMAC request rotates SNI, preserves SPKI Pin, reloads cert, updates params & disk.
+	okReq := httptest.NewRequest(http.MethodPost, "/_ksl/rotate-sni", strings.NewReader(`{}`))
+	okReq.Header.Set(gft.TunnelControlAuthHeader, gft.SignTunnelControlAuth(srv.psk, "rotate-sni", "", time.Now()))
+	okRec := httptest.NewRecorder()
+	tunnelRouter.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from tunnel rotate-sni, got %d body=%s", okRec.Code, okRec.Body.String())
+	}
+	var resp struct {
+		OK       bool   `json:"ok"`
+		OldSNI   string `json:"old_sni"`
+		SNI      string `json:"sni"`
+		SNIRTTMs int64  `json:"sni_rtt_ms"`
+		Pin      string `json:"pin"`
+	}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.OldSNI != "ftp.tsukuba.wide.ad.jp" || resp.SNI != "www.marinwater.org" || resp.SNIRTTMs != 31 || resp.Pin != sec.Pin {
+		t.Fatalf("unexpected rotate response: %+v (want pin=%s)", resp, sec.Pin)
+	}
+	if got := srv.params.Get(); got.SNI != "www.marinwater.org" || got.SNIRTTMs != 31 {
+		t.Fatalf("expected runtime params updated, got %+v", got)
+	}
+	cert, err := reloader.getCertificate(nil)
+	if err != nil || len(cert.Certificate) == 0 {
+		t.Fatalf("expected reloaded cert, err=%v", err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil || len(leaf.DNSNames) == 0 || leaf.DNSNames[0] != "www.marinwater.org" {
+		t.Fatalf("expected reloaded leaf cert SAN=www.marinwater.org, got %+v err=%v", leaf.DNSNames, err)
+	}
+	diskCfg, err := LoadConfig(cfgPath)
+	if err != nil || diskCfg.SNI != "www.marinwater.org" || diskCfg.CamouflageTarget != "www.marinwater.org:443" {
+		t.Fatalf("expected server.json persisted with new SNI, got %+v err=%v", diskCfg, err)
+	}
+
+	// 4. Immediate retry within cooldown must return 429.
+	coolReq := httptest.NewRequest(http.MethodPost, "/_ksl/rotate-sni", strings.NewReader(`{}`))
+	coolReq.Header.Set(gft.TunnelControlAuthHeader, gft.SignTunnelControlAuth(srv.psk, "rotate-sni", "", time.Now()))
+	coolRec := httptest.NewRecorder()
+	tunnelRouter.ServeHTTP(coolRec, coolReq)
+	if coolRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 cooldown response, got %d body=%s", coolRec.Code, coolRec.Body.String())
+	}
+}

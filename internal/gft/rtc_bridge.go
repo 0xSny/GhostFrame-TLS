@@ -121,6 +121,11 @@ func applySessionParams(ps *ParamStore, sess *gftrtc.RTCSession) {
 	}
 	if pj := sess.ParamsJSON(); len(pj) > 0 {
 		if p, err := UnmarshalParams(pj); err == nil && p.Validate() == nil {
+			if p.SNI == "" {
+				if cur := ps.Get(); cur.SNI != "" {
+					p.SNI = cur.SNI
+				}
+			}
 			ps.Set(p)
 		}
 	}

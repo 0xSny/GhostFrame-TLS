@@ -506,3 +506,179 @@ func TestClassifyAndParseScamalytics(t *testing.T) {
 		t.Fatalf("unexpected dirty composite check: %+v", dirtyRes)
 	}
 }
+
+func registerTestStreamWithPeer(t *testing.T, eng *Engine, action, target string) (*trackedDataStream, net.Conn) {
+	t.Helper()
+	c1, c2 := net.Pipe()
+	ts := eng.registerTrackedStream(&trackedDataStream{
+		DataStream: &stubDataStream{Conn: c1, target: target},
+		eng:        eng,
+		source:     "main",
+		target:     target,
+		action:     action,
+	}, 0)
+	return ts, c2
+}
+
+func assertPeerClosed(t *testing.T, peer net.Conn, name string) {
+	t.Helper()
+	_ = peer.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 1)
+	if _, err := peer.Read(buf); err == nil {
+		t.Fatalf("expected %s peer read to fail after close", name)
+	}
+	_ = peer.Close()
+}
+
+func assertPeerOpen(t *testing.T, peer net.Conn, name string) {
+	t.Helper()
+	_ = peer.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	buf := make([]byte, 1)
+	_, err := peer.Read(buf)
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("expected %s to remain open (timeout), got err=%v", name, err)
+	}
+	_ = peer.SetReadDeadline(time.Time{})
+}
+
+func TestDisableAndSwitchChainProxyClosesActiveChainStreamsOnly(t *testing.T) {
+	SetNoSysProxy(true)
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for _, host := range []string{"1.1.1.1", "2.2.2.2"} {
+		uri := (&gft.Link{
+			V: 4, Host: host, Port: 443, SNI: "example.com",
+			PSK: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", Verify: "ca", Remark: host,
+		}).Encode()
+		if _, err := eng.ImportLink(uri, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rn1, err := eng.ImportResidentialURI("http://user1:pass1@10.0.0.1:10000#Home-1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn2, err := eng.ImportResidentialURI("http://user2:pass2@10.0.0.2:10000#Home-2", -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxyStream, proxyPeer := registerTestStreamWithPeer(t, eng, "PROXY", "api.github.com:443")
+	defer proxyStream.Close()
+	defer proxyPeer.Close()
+	directStream, directPeer := registerTestStreamWithPeer(t, eng, "DIRECT", "www.baidu.com:443")
+	defer directStream.Close()
+	defer directPeer.Close()
+
+	// 1. Deactivating residential node closes CHAIN streams, keeps PROXY/DIRECT open.
+	if _, _, err := eng.ActivateResidentialNode(rn1.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, chainPeer1 := registerTestStreamWithPeer(t, eng, "CHAIN", "claude.ai:443")
+	if _, _, err := eng.ActivateResidentialNode(""); err != nil {
+		t.Fatal(err)
+	}
+	assertPeerClosed(t, chainPeer1, "chain-deactivate")
+	assertPeerOpen(t, proxyPeer, "proxy")
+	assertPeerOpen(t, directPeer, "direct")
+	if got := eng.ActiveStreams(); len(got) != 2 {
+		t.Fatalf("expected 2 non-chain active streams remaining, got %d", len(got))
+	}
+
+	// 2. Switching residential node closes old CHAIN streams.
+	if _, _, err := eng.ActivateResidentialNode(rn1.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, chainPeer2 := registerTestStreamWithPeer(t, eng, "CHAIN", "claude.ai:443")
+	if _, _, err := eng.ActivateResidentialNode(rn2.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertPeerClosed(t, chainPeer2, "chain-switch")
+	assertPeerOpen(t, proxyPeer, "proxy")
+
+	// 3. Disabling via SetChainProxy closes CHAIN streams.
+	_, chainPeer3 := registerTestStreamWithPeer(t, eng, "CHAIN", "claude.ai:443")
+	if err := eng.SetChainProxy(ChainProxyConfig{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	assertPeerClosed(t, chainPeer3, "chain-setchainproxy-off")
+	assertPeerOpen(t, proxyPeer, "proxy")
+
+	// 4. DeactivateResidentialIfPinnedFront closes CHAIN streams.
+	if _, _, err := eng.ActivateResidentialNode(rn1.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, chainPeer4 := registerTestStreamWithPeer(t, eng, "CHAIN", "claude.ai:443")
+	if !eng.DeactivateResidentialIfPinnedFront() {
+		t.Fatal("expected DeactivateResidentialIfPinnedFront to return true")
+	}
+	assertPeerClosed(t, chainPeer4, "chain-pinned-front")
+	assertPeerOpen(t, proxyPeer, "proxy")
+
+	// 5. Deleting active residential node closes CHAIN streams.
+	if _, _, err := eng.ActivateResidentialNode(rn2.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, chainPeer5 := registerTestStreamWithPeer(t, eng, "CHAIN", "claude.ai:443")
+	if err := eng.DeleteResidentialNode(rn2.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertPeerClosed(t, chainPeer5, "chain-delete")
+	assertPeerOpen(t, proxyPeer, "proxy")
+	assertPeerOpen(t, directPeer, "direct")
+}
+
+func TestRegisterTrackedChainStreamRejectsStaleEpoch(t *testing.T) {
+	SetNoSysProxy(true)
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if err := eng.SetChainProxy(ChainProxyConfig{
+		Enabled:  true,
+		Protocol: "http",
+		Host:     "10.0.0.1",
+		Port:     10000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, epoch := eng.activeChainProxyWithEpoch()
+	if !cfg.Enabled {
+		t.Fatal("expected active chain proxy")
+	}
+
+	// Simulate disabling chain proxy while a handshake is in flight.
+	if err := eng.SetChainProxy(ChainProxyConfig{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	tracked, rerr := eng.registerTrackedChainStream(&trackedDataStream{
+		DataStream: &stubDataStream{Conn: c1, target: "claude.ai:443"},
+		eng:        eng,
+		source:     "main",
+		target:     "claude.ai:443",
+		action:     "CHAIN",
+	}, 0, epoch)
+	if !errors.Is(rerr, errChainProxyChanged) {
+		t.Fatalf("expected errChainProxyChanged, got %v", rerr)
+	}
+	if tracked != nil {
+		t.Fatalf("expected nil tracked stream on stale epoch, got %+v", tracked)
+	}
+	assertPeerClosed(t, c2, "stale-epoch-stream")
+	if got := eng.ActiveStreams(); len(got) != 0 {
+		t.Fatalf("expected 0 active streams after stale epoch rejection, got %d", len(got))
+	}
+}

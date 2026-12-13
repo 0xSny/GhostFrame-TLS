@@ -499,7 +499,13 @@ func (p *Panel) handleUpdateParams(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 		return
 	}
+	cur := p.srv.params.Get()
+	q.SNI = cur.SNI
+	q.SNIRTTMs = cur.SNIRTTMs
 	p.srv.params.Set(q)
+	if ln := p.srv.rtcLn.Load(); ln != nil {
+		ln.SetParamsJSON(p.srv.rtcParamsJSON(q))
+	}
 	if err := p.srv.saveParams(q); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]any{

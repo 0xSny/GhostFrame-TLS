@@ -2,14 +2,29 @@ package client
 
 import (
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -512,3 +527,312 @@ func TestNewEngineDefersSysProxyRecoveryWhenAutoConnectEnabled(t *testing.T) {
 		t.Fatalf("expected system proxy restored to disabled after fallback recovery, got %+v", snap)
 	}
 }
+
+func TestEngineSyncsAndReportsLiveSNI(t *testing.T) {
+	SetNoSysProxy(true)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "client.json")
+	pin := strings.Repeat("ab", 32)
+	cfgJSON := fmt.Sprintf(`{
+  "route_mode": "rule",
+  "http_addr": "127.0.0.1:0",
+  "socks_addr": "127.0.0.1:0",
+  "active_node": 0,
+  "nodes": [
+    {
+      "v": 4,
+      "host": "38.105.30.170",
+      "port": 443,
+      "sni": "ftp.tsukuba.wide.ad.jp",
+      "psk": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "verify": "spki",
+      "pin": %q,
+      "remark": "GIA"
+    },
+    {
+      "v": 4,
+      "host": "154.29.146.149",
+      "port": 443,
+      "sni": "mirrors.mit.edu",
+      "psk": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "verify": "ca",
+      "remark": "CA-Node"
+    }
+  ]
+}`, pin)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Simulate connected SPKI node whose ParamStore learned rotated SNI + RTT.
+	eng.mu.Lock()
+	eng.state = StateConnected
+	eng.activeSchedLink = eng.config.Nodes[0]
+	p := eng.paramStore.Get()
+	p.SNI = "www.marinwater.org"
+	p.SNIRTTMs = 38
+	eng.paramStore.Set(p)
+	eng.mu.Unlock()
+
+	st := eng.Status()
+	if got, _ := st["sni"].(string); got != "www.marinwater.org" {
+		t.Fatalf("expected Status().sni=www.marinwater.org, got %v", st["sni"])
+	}
+	if gotRtt, _ := st["sni_rtt_ms"].(int64); gotRtt != 38 {
+		t.Fatalf("expected Status().sni_rtt_ms=38, got %v", st["sni_rtt_ms"])
+	}
+	nodes, _ := st["nodes"].([]NodeSummary)
+	if len(nodes) == 0 || nodes[0].SNI != "www.marinwater.org" {
+		t.Fatalf("expected active node summary SNI=www.marinwater.org, got %+v", nodes)
+	}
+
+	eng.syncLiveSNI(true)
+
+	// Reload from disk to verify persisted client.json updated.
+	eng2, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	if got := eng2.config.Nodes[0].SNI; got != "www.marinwater.org" {
+		t.Fatalf("expected persisted node SNI=www.marinwater.org, got %q", got)
+	}
+
+	// CA-verified node must NOT have its static SNI overwritten by syncLiveSNI.
+	eng.mu.Lock()
+	eng.state = StateDisconnected
+	eng.activeSchedLink = nil
+	eng.mu.Unlock()
+	if err := eng.SelectNode(1); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.paramStore.Get().SNI; got != "" {
+		t.Fatalf("expected SelectNode to clear runtime SNI in paramStore, got %q", got)
+	}
+	eng.mu.Lock()
+	eng.state = StateConnected
+	eng.activeSchedLink = eng.config.Nodes[1]
+	p2 := eng.paramStore.Get()
+	p2.SNI = "other.example.org"
+	eng.paramStore.Set(p2)
+	eng.mu.Unlock()
+	eng.syncLiveSNI(false)
+	if got := eng.config.Nodes[1].SNI; got != "mirrors.mit.edu" {
+		t.Fatalf("expected CA node SNI untouched (mirrors.mit.edu), got %q", got)
+	}
+}
+
+func TestEngineRotateActiveNodeSNI(t *testing.T) {
+	SetNoSysProxy(true)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "ftp.tsukuba.wide.ad.jp"},
+		DNSNames:     []string{"ftp.tsukuba.wide.ad.jp"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinSum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	pinHex := hex.EncodeToString(pinSum[:])
+
+	psk := make([]byte, 32)
+	_, _ = rand.Read(psk)
+	pskB64 := base64.StdEncoding.EncodeToString(psk)
+	verifier := gft.NewStegoVerifier(psk)
+
+	var legacyMode atomic.Bool
+	panelCh := make(chan net.Conn, 8)
+	panelLn := &chanNetListener{ch: panelCh, done: make(chan struct{})}
+	panelSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if legacyMode.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Path != "/_ksl/rotate-sni" || r.Method != http.MethodPost {
+				http.NotFound(w, r)
+				return
+			}
+			if !gft.VerifyTunnelControlAuth(psk, "rotate-sni", "", r.Header.Get(gft.TunnelControlAuthHeader), time.Now()) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"ok":false,"error":"forbidden"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"old_sni":"ftp.tsukuba.wide.ad.jp","sni":"www.marinwater.org","sni_rtt_ms":38}`))
+		}),
+	}
+	defer panelSrv.Close()
+	go func() {
+		_ = panelSrv.Serve(panelLn)
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}},
+		NextProtos: []string{"h2", "http/1.1"},
+	}
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				rc := gft.NewRewindConn(c)
+				if !gft.MirrorInspector(rc, verifier) {
+					return
+				}
+				tc := tls.Server(rc, tlsCfg)
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				salt, _, err := verifier.VerifyClientAuthFrameWithID(tc)
+				if err != nil {
+					return
+				}
+				p := gft.DefaultParams()
+				ack, err := gft.BuildServerAuthAck(psk, salt, p)
+				if err != nil {
+					return
+				}
+				_, _ = tc.Write(ack)
+				srvSess := gft.NewSession(tc, false, gft.NewParamStore(p), func(st *gft.Stream, target string, first []byte) {
+					if target == "gft.internal.panel:80" {
+						select {
+						case panelCh <- dataStreamNetConn{DataStream: st}:
+						case <-panelLn.done:
+							_ = st.Close()
+						}
+						return
+					}
+					_ = st.Close()
+				})
+				_ = srvSess.Run()
+			}(raw)
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "client.json")
+	cfgJSON := fmt.Sprintf(`{
+  "route_mode": "core",
+  "http_addr": "127.0.0.1:0",
+  "socks_addr": "127.0.0.1:0",
+  "active_node": 0,
+  "nodes": [{
+    "v": 4,
+    "host": "127.0.0.1",
+    "port": %d,
+    "sni": "ftp.tsukuba.wide.ad.jp",
+    "psk": %q,
+    "verify": "spki",
+    "pin": %q,
+    "transport": "tcp",
+    "split_sni": true,
+    "remark": "GIA-Test"
+  }]
+}`, port, pskB64, pinHex)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if err := eng.Connect(); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+
+	// 1. Legacy server (404) returns friendly Chinese upgrade message.
+	legacyMode.Store(true)
+	if _, err := eng.RotateActiveNodeSNI(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "不支持远程换 SNI") {
+		t.Fatalf("expected legacy-server error message, got %v", err)
+	}
+
+	// 2. Upgraded server rotates SNI and updates Status() + persisted client.json.
+	legacyMode.Store(false)
+	res, err := eng.RotateActiveNodeSNI(context.Background(), "")
+	if err != nil {
+		t.Fatalf("RotateActiveNodeSNI failed: %v", err)
+	}
+	if res.SNI != "www.marinwater.org" || res.SNIRTTMs != 38 {
+		t.Fatalf("unexpected RotateSNIResult: %+v", res)
+	}
+	st := eng.Status()
+	if got, _ := st["sni"].(string); got != "www.marinwater.org" {
+		t.Fatalf("expected Status().sni=www.marinwater.org, got %v", st["sni"])
+	}
+	if gotRtt, _ := st["sni_rtt_ms"].(int64); gotRtt != 38 {
+		t.Fatalf("expected Status().sni_rtt_ms=38, got %v", st["sni_rtt_ms"])
+	}
+
+	eng2, err := NewEngine(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	if got := eng2.config.Nodes[0].SNI; got != "www.marinwater.org" {
+		t.Fatalf("expected persisted node SNI=www.marinwater.org, got %q", got)
+	}
+}
+
+type chanNetListener struct {
+	ch   chan net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *chanNetListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	case c, ok := <-l.ch:
+		if !ok {
+			return nil, net.ErrClosed
+		}
+		return c, nil
+	}
+}
+func (l *chanNetListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+func (l *chanNetListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80} }
