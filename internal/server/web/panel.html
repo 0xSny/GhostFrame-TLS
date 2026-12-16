@@ -122,7 +122,7 @@ tr:hover td { background: var(--bg-card-hover); }
     <div class="logo-box">
       <div class="logo-icon">K</div>
       <div>
-        <h1>Kestrel-RTC <span style="color: var(--primary-cyan);">v4.0-LTS</span> <span id="rtc-badge" class="badge badge-green">KSL-RTC Active</span></h1>
+        <h1>Kestrel-RTC <span id="panel-version" style="color: var(--primary-cyan);">v4.2.28</span> <span id="rtc-badge" class="badge badge-green">KSL-RTC Active</span></h1>
         <div id="node-subtitle" style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">Loading node profile...</div>
       </div>
     </div>
@@ -219,6 +219,7 @@ tr:hover td { background: var(--bg-card-hover); }
         <input type="checkbox" id="rtc-ipv6" style="width:auto"> Enable Server Outbound IPv6 (TCP/UDP Egress)
       </label>
     </div>
+    <div id="rtc-hop-warning" style="margin-top:8px;font-size:12px;color:#fbbf24;display:none;"></div>
   </div>
 
   <!-- Obfuscation Configuration Center -->
@@ -308,6 +309,9 @@ async function fetchStats() {
     const res = await fetch('api/stats');
     if (!res.ok) return;
     const data = await res.json();
+    if (data.version) {
+      document.getElementById('panel-version').textContent = data.version;
+    }
     document.getElementById('uptime-tag').textContent = 'Uptime: ' + fmtSec(data.uptime_sec);
     const totalActive = (data.active || 0) + (data.rtc_active || 0);
     document.getElementById('val-conns').textContent = totalActive;
@@ -461,7 +465,16 @@ async function saveRTC() {
   if (res.ok && data.ok) {
     await fetchLink();
     await fetchStats();
-    alert('Kestrel-RTC settings saved and ksl4:// link updated!');
+    const warnEl = document.getElementById('rtc-hop-warning');
+    if (data.restart_required && data.warning) {
+      warnEl.textContent = 'Warning: ' + data.warning;
+      warnEl.style.display = 'block';
+      alert('Kestrel-RTC settings saved, but host firewall was NOT synced automatically:\n' + data.warning + '\n\nPlease run `systemctl restart kestrel` or sync via `ksl` menu [4] before using the new ksl4:// link.');
+    } else {
+      warnEl.textContent = '';
+      warnEl.style.display = 'none';
+      alert('Kestrel-RTC settings saved and ksl4:// link updated!');
+    }
   } else {
     alert('Failed to update Kestrel-RTC settings: ' + (data.error || res.status));
   }

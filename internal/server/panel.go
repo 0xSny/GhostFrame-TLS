@@ -118,7 +118,7 @@ func (p *Panel) serve(w http.ResponseWriter, r *http.Request, sub string) {
 		if key := r.URL.Query().Get("key"); key != "" {
 			ip := reqIP(r)
 			if p.checkLockedOut(ip, time.Now()) {
-				w.WriteHeader(http.StatusTooManyRequests)
+				notFound(w)
 				return
 			}
 			if err := bcrypt.CompareHashAndPassword([]byte(p.srv.cfg.PanelHash), []byte(key)); err == nil {
@@ -627,18 +627,38 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 
 	p.srv.outbound.SetDisableIPv6(newDisV6)
 
+	hopChanged := normHop != oldHop
+	fwSynced := true
+	restartRequired := false
+	warning := ""
+	if hopChanged {
+		var reason string
+		fwSynced, reason = p.srv.trySyncHopFirewall()
+		if !fwSynced {
+			restartRequired = true
+			warning = reason
+		}
+	}
+
 	uri := linkObj.Encode()
 	qrSVG, _ := qr.RenderSVG(uri)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":           true,
-		"hop_range":    normHop,
-		"up_mbps":      req.UpMbps,
-		"down_mbps":    req.DownMbps,
-		"remark":       newRemark,
-		"ipv6_enabled": !newDisV6,
-		"uri":          uri,
-		"qr_svg":       qrSVG,
-	})
+	res := map[string]any{
+		"ok":               true,
+		"hop_range":        normHop,
+		"up_mbps":          req.UpMbps,
+		"down_mbps":        req.DownMbps,
+		"remark":           newRemark,
+		"ipv6_enabled":     !newDisV6,
+		"hop_changed":      hopChanged,
+		"firewall_synced":  fwSynced,
+		"restart_required": restartRequired,
+		"uri":              uri,
+		"qr_svg":           qrSVG,
+	}
+	if warning != "" {
+		res["warning"] = warning
+	}
+	_ = json.NewEncoder(w).Encode(res)
 }
 
 func (p *Panel) handleLink(w http.ResponseWriter, r *http.Request) {

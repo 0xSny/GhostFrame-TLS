@@ -294,13 +294,16 @@ type RTCSession struct {
 	probeConn net.PacketConn
 	probeHit  chan struct{}
 
-	inboundCh chan inboundPkt
-	sendKick  chan struct{}
-	udpKick   chan struct{}
-	ackKick   chan struct{}
-	pingCh    chan time.Duration
+	inboundCh   chan inboundPkt
+	sendKick    chan struct{}
+	udpKick     chan struct{}
+	ackKick     chan struct{}
+	pingWaitMu  sync.Mutex
+	pingWaiters map[int64]chan time.Duration
+	lastPingTs  int64
 
-	replay *ReplayWindow
+	replay     *ReplayWindow
+	rtcpReplay rtcpReplayWindow
 	loss   *LossTracker
 	fecEnc *FECEncoder
 	fecDec *FECDecoder
@@ -408,7 +411,7 @@ func newRTCSession(isClient bool, ssrc uint32, clientID [8]byte, host string, re
 		sendKick:         make(chan struct{}, 1),
 		udpKick:          make(chan struct{}, 1),
 		ackKick:          make(chan struct{}, 1),
-		pingCh:           make(chan time.Duration, 4),
+		pingWaiters:      make(map[int64]chan time.Duration),
 		replay:           &ReplayWindow{},
 		loss:             NewLossTracker(),
 		fecEnc:           NewFECEncoder(),
@@ -1595,13 +1598,23 @@ func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 
 	if IsRTCPMimic(wire) {
 		var matchedPhase uint8
+		var matchedSeq uint64
 		ok := false
 		for _, rx := range cands {
 			if rx == nil {
 				continue
 			}
-			if _, err := OpenRTCPMimic(dst, wire, rx.aead, rx.iv, rx.mask); err == nil {
+			rawTail := binary.BigEndian.Uint64(wire[8:16]) ^ rx.mask
+			if (rawTail & (uint64(1) << 63)) == 0 {
+				continue
+			}
+			candSeq := rawTail &^ (uint64(1) << 63)
+			if !s.rtcpReplay.Allow(candSeq) {
+				continue
+			}
+			if _, rtcpSeq, err := OpenRTCPMimic(dst, wire, rx.aead, rx.iv, rx.mask); err == nil {
 				matchedPhase = rx.phase
+				matchedSeq = rtcpSeq
 				ok = true
 				break
 			}
@@ -1609,23 +1622,12 @@ func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 		if !ok {
 			return
 		}
+		s.rtcpReplay.Commit(matchedSeq)
 		s.lastRecvNs.Store(pkt.at.UnixNano())
 		s.unackedTxSinceNs.Store(0)
 		s.maybePromotePeerPhase(matchedPhase, pkt.at)
 		if s.isClient && pkt.pc != nil {
 			s.notifyProbeHit(pkt.pc)
-		}
-		if !s.isClient && pkt.addr != nil {
-			addrStr := pkt.addr.String()
-			s.connMu.RLock()
-			curStr := s.curRemoteStr
-			s.connMu.RUnlock()
-			if addrStr != curStr {
-				s.connMu.Lock()
-				s.curRemote = pkt.addr
-				s.curRemoteStr = addrStr
-				s.connMu.Unlock()
-			}
 		}
 		return
 	}
@@ -2076,9 +2078,15 @@ func (s *RTCSession) dispatchFramesFrom(b []byte, now time.Time, fromAddr net.Ad
 				rtt = time.Millisecond
 			}
 			s.rttNs.Store(int64(rtt))
-			select {
-			case s.pingCh <- rtt:
-			default:
+			s.pingWaitMu.Lock()
+			ch := s.pingWaiters[sent]
+			delete(s.pingWaiters, sent)
+			s.pingWaitMu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- rtt:
+				default:
+				}
 			}
 
 		case FrameRekey:
@@ -2567,6 +2575,17 @@ func (s *RTCSession) SendUDPReply(id uint16, target string, data []byte) error {
 	return s.sendUDPPacket(id, target, data)
 }
 
+func (s *RTCSession) nextPingTimestamp() int64 {
+	s.pingWaitMu.Lock()
+	ts := time.Now().UnixNano()
+	if ts <= s.lastPingTs {
+		ts = s.lastPingTs + 1
+	}
+	s.lastPingTs = ts
+	s.pingWaitMu.Unlock()
+	return ts
+}
+
 // ProbeRTT sends an in-band FramePing and returns the measured RTT.
 func (s *RTCSession) ProbeRTT(timeout time.Duration) (time.Duration, error) {
 	select {
@@ -2574,19 +2593,27 @@ func (s *RTCSession) ProbeRTT(timeout time.Duration) (time.Duration, error) {
 		return 0, ErrSessionClosed
 	default:
 	}
-	for {
-		select {
-		case <-s.pingCh:
-		default:
-			goto send
-		}
+
+	sentNs := s.nextPingTimestamp()
+	ch := make(chan time.Duration, 1)
+	s.pingWaitMu.Lock()
+	if s.pingWaiters == nil {
+		s.pingWaiters = make(map[int64]chan time.Duration)
 	}
-send:
-	s.enqueueCtrlFrame(encodeFramePingPong(FramePing, time.Now().UnixNano()))
+	s.pingWaiters[sentNs] = ch
+	s.pingWaitMu.Unlock()
+
+	defer func() {
+		s.pingWaitMu.Lock()
+		delete(s.pingWaiters, sentNs)
+		s.pingWaitMu.Unlock()
+	}()
+
+	s.enqueueCtrlFrame(encodeFramePingPong(FramePing, sentNs))
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {
-	case d := <-s.pingCh:
+	case d := <-ch:
 		return d, nil
 	case <-t.C:
 		return 0, errors.New("gftrtc: ping timeout")

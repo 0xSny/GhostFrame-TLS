@@ -226,6 +226,33 @@ func (f *FirewallManager) ApplyHopRule(hopRange string, targetPort int) error {
 		if out, err := f.RunCmd("iptables", "-t", "nat", "-A", "KSL_HOP", "-p", "udp", "--dport", portSpec, "-j", "REDIRECT", "--to-ports", dstSpec); err != nil {
 			return fmt.Errorf("iptables add KSL_HOP rule failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
+		if f.hasCmd("ip6tables") {
+			_, _ = f.RunCmd("ip6tables", "-t", "nat", "-N", "KSL_HOP")
+			_, _ = f.RunCmd("ip6tables", "-t", "nat", "-F", "KSL_HOP")
+			_, _ = f.RunCmd("ip6tables", "-t", "nat", "-D", "PREROUTING", "-j", "KSL_HOP")
+			_, _ = f.RunCmd("ip6tables", "-t", "nat", "-D", "PREROUTING", "-p", "udp", "-j", "GFT_HOP")
+			_, _ = f.RunCmd("ip6tables", "-t", "nat", "-D", "PREROUTING", "-j", "GFT_HOP")
+			if _, err := f.RunCmd("ip6tables", "-t", "nat", "-C", "PREROUTING", "-p", "udp", "-j", "KSL_HOP"); err != nil {
+				_, _ = f.RunCmd("ip6tables", "-t", "nat", "-A", "PREROUTING", "-p", "udp", "-j", "KSL_HOP")
+			}
+			for i := 0; i < len(exempt); i += 15 {
+				end := i + 15
+				if end > len(exempt) {
+					end = len(exempt)
+				}
+				chunk := exempt[i:end]
+				if len(chunk) == 1 {
+					_, _ = f.RunCmd("ip6tables", "-t", "nat", "-A", "KSL_HOP", "-p", "udp", "--dport", strconv.Itoa(chunk[0]), "-j", "RETURN")
+				} else {
+					parts := make([]string, len(chunk))
+					for j, p := range chunk {
+						parts[j] = strconv.Itoa(p)
+					}
+					_, _ = f.RunCmd("ip6tables", "-t", "nat", "-A", "KSL_HOP", "-p", "udp", "-m", "multiport", "--dports", strings.Join(parts, ","), "-j", "RETURN")
+				}
+			}
+			_, _ = f.RunCmd("ip6tables", "-t", "nat", "-A", "KSL_HOP", "-p", "udp", "--dport", portSpec, "-j", "REDIRECT", "--to-ports", dstSpec)
+		}
 		if f.hasCmd("netfilter-persistent") {
 			_, _ = f.RunCmd("netfilter-persistent", "save")
 		}
@@ -241,7 +268,9 @@ func (f *FirewallManager) RemoveHopRules() error {
 		_, _ = f.RunCmd("nft", "delete", "table", "inet", "ksl_hop")
 		_, _ = f.RunCmd("nft", "delete", "table", "inet", "gft_hop")
 	}
-	if f.hasCmd("iptables") {
+	hasV4 := f.hasCmd("iptables")
+	hasV6 := f.hasCmd("ip6tables")
+	if hasV4 {
 		_, _ = f.RunCmd("iptables", "-t", "nat", "-D", "PREROUTING", "-p", "udp", "-j", "KSL_HOP")
 		_, _ = f.RunCmd("iptables", "-t", "nat", "-D", "PREROUTING", "-j", "KSL_HOP")
 		_, _ = f.RunCmd("iptables", "-t", "nat", "-F", "KSL_HOP")
@@ -250,9 +279,19 @@ func (f *FirewallManager) RemoveHopRules() error {
 		_, _ = f.RunCmd("iptables", "-t", "nat", "-D", "PREROUTING", "-j", "GFT_HOP")
 		_, _ = f.RunCmd("iptables", "-t", "nat", "-F", "GFT_HOP")
 		_, _ = f.RunCmd("iptables", "-t", "nat", "-X", "GFT_HOP")
-		if f.hasCmd("netfilter-persistent") {
-			_, _ = f.RunCmd("netfilter-persistent", "save")
-		}
+	}
+	if hasV6 {
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-D", "PREROUTING", "-p", "udp", "-j", "KSL_HOP")
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-D", "PREROUTING", "-j", "KSL_HOP")
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-F", "KSL_HOP")
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-X", "KSL_HOP")
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-D", "PREROUTING", "-p", "udp", "-j", "GFT_HOP")
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-D", "PREROUTING", "-j", "GFT_HOP")
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-F", "GFT_HOP")
+		_, _ = f.RunCmd("ip6tables", "-t", "nat", "-X", "GFT_HOP")
+	}
+	if (hasV4 || hasV6) && f.hasCmd("netfilter-persistent") {
+		_, _ = f.RunCmd("netfilter-persistent", "save")
 	}
 	return firstErr
 }

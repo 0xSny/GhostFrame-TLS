@@ -542,3 +542,42 @@ func TestOTAUpgradeConcurrentLockPreventsRace(t *testing.T) {
 		t.Fatalf("binary modified despite active lock")
 	}
 }
+
+func TestFirewallManagerDualStackIP6Tables(t *testing.T) {
+	var cmds []string
+	fm := &FirewallManager{
+		HasCmdFn: func(name string) bool {
+			return name == "iptables" || name == "ip6tables" || name == "netfilter-persistent"
+		},
+		DetectUDPFn: func(lo, hi, excludePort int) []int {
+			return []int{40001}
+		},
+		RunCmd: func(name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			if (name == "iptables" || name == "ip6tables") && len(args) >= 4 && args[2] == "-C" {
+				return nil, os.ErrNotExist
+			}
+			return nil, nil
+		},
+	}
+
+	if err := fm.ApplyHopRule("40000-45000", 443); err != nil {
+		t.Fatalf("ApplyHopRule failed: %v", err)
+	}
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "ip6tables -t nat -A KSL_HOP -p udp --dport 40001 -j RETURN") {
+		t.Fatalf("expected ip6tables RETURN exemption rule, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "ip6tables -t nat -A KSL_HOP -p udp --dport 40000:45000 -j REDIRECT --to-ports 443") {
+		t.Fatalf("expected ip6tables REDIRECT rule, got:\n%s", joined)
+	}
+
+	cmds = nil
+	if err := fm.RemoveHopRules(); err != nil {
+		t.Fatalf("RemoveHopRules failed: %v", err)
+	}
+	joined = strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "ip6tables -t nat -X KSL_HOP") {
+		t.Fatalf("expected ip6tables KSL_HOP chain cleanup, got:\n%s", joined)
+	}
+}

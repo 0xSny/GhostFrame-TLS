@@ -30,11 +30,14 @@ const (
 
 // Controller drives the interactive `ksl` terminal control center.
 type Controller struct {
-	CfgPath string
-	In      io.Reader
-	Out     io.Writer
-	Tx      *TransactionRunner
-	Box     BoxStyle
+	CfgPath         string
+	In              io.Reader
+	Out             io.Writer
+	Tx              *TransactionRunner
+	Box             BoxStyle
+	cachedSNIDomain string
+	cachedSNIRTT    time.Duration
+	cachedSNIAt     time.Time
 }
 
 func NewController(cfgPath string) *Controller {
@@ -79,7 +82,7 @@ func (c *Controller) pause(sc *bufio.Scanner) {
 	sc.Scan()
 }
 
-// RenderDashboard builds the boxed status & 0-12 menu frame with exact column alignment.
+// RenderDashboard builds the boxed status & 0-13 menu frame with exact column alignment.
 func (c *Controller) RenderDashboard(cfg *server.Config, active bool, bbrState string, snap server.RuntimeSnapshot, sniRTT time.Duration) string {
 	b := c.Box
 	var sb strings.Builder
@@ -194,11 +197,11 @@ func (c *Controller) Run() error {
 		active := c.Tx.ActiveFn()
 		bbr := readBBRStatus()
 		snap := readRuntimeSnapshot(cfg.StateDir)
-		sniRTT := quickMeasureSNI(cfg.SNI)
+		sniRTT := c.measureSNICached(cfg.SNI)
 
 		c.printf("\x1b[2J\x1b[H")
 		c.printf("%s", c.RenderDashboard(cfg, active, bbr, snap, sniRTT))
-		choice := c.prompt(sc, "请输入操作编号 [0-12]:")
+		choice := c.prompt(sc, "请输入操作编号 [0-13]:")
 
 		switch choice {
 		case "0", "q", "exit":
@@ -234,7 +237,7 @@ func (c *Controller) Run() error {
 		case "13":
 			c.handleRemarkMenu(sc, cfg)
 		default:
-			c.warnMsg("无效输入，请选择 0-12。")
+			c.warnMsg("无效输入，请选择 0-13。")
 			time.Sleep(800 * time.Millisecond)
 		}
 	}
@@ -761,7 +764,7 @@ func (c *Controller) handleOneClickUpgradeMenu(sc *bufio.Scanner) {
 			return
 		}
 		c.okMsg(fmt.Sprintf("服务端已成功回滚至: %s", rb.RestoredBanner))
-		c.printf("  配置与客户端链接 (/etc/gft/server.json) 保持 100%% 不变。\n")
+		c.printf("  配置与客户端链接 (%s) 保持 100%% 不变。\n", c.CfgPath)
 		c.finishSelfReplacingFlow(sc)
 		return
 	default:
@@ -797,7 +800,7 @@ func (c *Controller) handleOneClickUpgradeMenu(sc *bufio.Scanner) {
 	if res.BackupPath != "" {
 		c.printf("  旧版备份: %s\n", res.BackupPath)
 	}
-	c.printf("  配置与客户端链接 (/etc/gft/server.json) 保持 100%% 不变。\n")
+	c.printf("  配置与客户端链接 (%s) 保持 100%% 不变。\n", c.CfgPath)
 	c.finishSelfReplacingFlow(sc)
 }
 
@@ -909,6 +912,23 @@ func readRuntimeSnapshot(stateDir string) server.RuntimeSnapshot {
 		_ = json.Unmarshal(b, &s)
 	}
 	return s
+}
+
+const sniRTTCacheTTL = 30 * time.Second
+
+func (c *Controller) measureSNICached(domain string) time.Duration {
+	if domain == "" {
+		return 0
+	}
+	now := time.Now()
+	if c.cachedSNIDomain == domain && now.Sub(c.cachedSNIAt) < sniRTTCacheTTL {
+		return c.cachedSNIRTT
+	}
+	rtt := quickMeasureSNI(domain)
+	c.cachedSNIDomain = domain
+	c.cachedSNIRTT = rtt
+	c.cachedSNIAt = now
+	return rtt
 }
 
 func quickMeasureSNI(domain string) time.Duration {

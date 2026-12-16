@@ -1014,9 +1014,10 @@ type BondedStream struct {
 	rEOF           bool
 	sendSeq        uint32
 	sendWin        int64
-	sentChunks     map[uint32]sentBondChunk
-	ackedSeq       uint32
-	peerSmallAck   bool
+	sentChunks      map[uint32]sentBondChunk
+	ackedSeq        uint32
+	peerSmallAck    bool
+	peerLegacyNoAck bool
 	tailTimer      *time.Timer
 	lingering      bool
 	lingerTimer    *time.Timer
@@ -1444,6 +1445,9 @@ func (bs *BondedStream) onRemoteWindow(add int64, hasAck bool, ackSeq uint32) {
 	var rttSampleMs int64
 	bs.mu.Lock()
 	bs.openPayload = nil
+	if !hasAck && add > 0 {
+		bs.peerLegacyNoAck = true
+	}
 	if add > 0 {
 		bs.sendWin += add
 		bs.wcond.Broadcast()
@@ -1466,6 +1470,7 @@ func (bs *BondedStream) onRemoteWindow(add int64, hasAck bool, ackSeq uint32) {
 			}
 		}
 		bs.ackedSeq = ackSeq
+		bs.wcond.Broadcast()
 		if len(bs.sentChunks) == 0 {
 			bs.stopTailTimerLocked()
 		}
@@ -1710,7 +1715,7 @@ func (bs *BondedStream) Write(p []byte) (int, error) {
 
 	for len(p) > 0 {
 		bs.mu.Lock()
-		for bs.sendWin <= 0 && bs.aborted == nil && !bs.wClosed {
+		for (bs.sendWin <= 0 || (!bs.peerLegacyNoAck && int64(bs.sendSeq)-int64(bs.ackedSeq) >= bondRetransmitMaxCap)) && bs.aborted == nil && !bs.wClosed {
 			bs.wcond.Wait()
 		}
 		if bs.aborted != nil {
@@ -1760,7 +1765,7 @@ func (bs *BondedStream) Write(p []byte) (int, error) {
 			putBondChunk(cbp)
 			return total, bs.aborted
 		}
-		if len(bs.sentChunks) >= bondRetransmitMaxCap && seq >= bondRetransmitMaxCap {
+		if bs.peerLegacyNoAck && len(bs.sentChunks) >= bondRetransmitMaxCap && seq >= bondRetransmitMaxCap {
 			evict := seq - bondRetransmitMaxCap
 			if old, ok := bs.sentChunks[evict]; ok {
 				putBondChunk(old.bp)

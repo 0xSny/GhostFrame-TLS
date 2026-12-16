@@ -251,16 +251,23 @@ func observeLiveOrigin(ctx context.Context, domain string) ProbeObservation {
 	_ = tc.Close()
 
 	// Lightweight HTTPS HEAD check for CDN headers using a short sub-timeout.
-	hc := &http.Client{
-		Timeout: 1800 * time.Millisecond,
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: 1200 * time.Millisecond, Control: netbind.Control}).DialContext,
-			TLSClientConfig: &tls.Config{
-				ServerName: domain,
-				MinVersion: tls.VersionTLS13,
-			},
-			ForceAttemptHTTP2: true,
+	fixedDialer := &net.Dialer{Timeout: 1200 * time.Millisecond, Control: netbind.Control}
+	fixedAddr := net.JoinHostPort(dialIP.String(), "443")
+	tr := &http.Transport{
+		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
+			return fixedDialer.DialContext(dctx, network, fixedAddr)
 		},
+		TLSClientConfig: &tls.Config{
+			ServerName: domain,
+			MinVersion: tls.VersionTLS13,
+		},
+		ForceAttemptHTTP2: true,
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{
+		Timeout:       1800 * time.Millisecond,
+		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	if req, rerr := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+domain+"/", nil); rerr == nil {

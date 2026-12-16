@@ -336,10 +336,6 @@ func isPriorityControlFrame(cmd, flags byte, plen int) bool {
 		return true
 	case CmdClose:
 		return flags == CloseRST
-	case CmdBondData:
-		// BondedStream carries explicit chunk seq numbers so small interactive responses
-		// (TLS ServerHello, API/HTTP headers, <=2KB) safely bypass bulk 32KB queues.
-		return plen <= 12+2048
 	case CmdUDPDatagram:
 		return plen <= 512
 	default:
@@ -495,6 +491,8 @@ func (s *Session) writeFrame(cmd, flags byte, id uint16, payload []byte, streamF
 
 	q := s.dataQ
 	if isPriorityControlFrame(cmd, flags, len(payload)) {
+		q = s.ctrlQ
+	} else if cmd == CmdBondData && len(payload) <= 12+2048 && (streamFrameIdx == 1 || len(s.dataQ) == 0) {
 		q = s.ctrlQ
 	}
 	select {

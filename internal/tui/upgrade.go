@@ -746,7 +746,7 @@ func refreshSystemdUnitDescription(unitPath string) {
 	changed := false
 	for i, ln := range lines {
 		if strings.HasPrefix(ln, "Description=") {
-			lines[i] = "Description=Kestrel-RTC (KRTC) v4.0 LTS Dual-Stack Server"
+			lines[i] = "Description=Kestrel-RTC (KRTC) v4.2.28 Dual-Stack Server"
 			changed = true
 		}
 	}

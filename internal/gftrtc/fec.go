@@ -90,6 +90,9 @@ func (e *FECEncoder) WrapPlaintextAdaptive(dst []byte, frameArea []byte, lossRat
 	defer e.mu.Unlock()
 
 	targetK := SelectFECCountForTraffic(lossRate, interactiveUDP)
+	if len(frameArea) > MaxFECFrameArea {
+		targetK = 0
+	}
 
 	// If currently mid-group with an old K and FEC just disabled (or K shrunk past current count),
 	// flush the pending group cleanly first so indices stay consistent.
@@ -111,10 +114,6 @@ func (e *FECEncoder) WrapPlaintextAdaptive(dst []byte, frameArea []byte, lossRat
 		e.maxLen = 0
 		e.firstAt = now
 		clear(e.xorBuf[:])
-	}
-
-	if len(frameArea) > MaxFECFrameArea {
-		frameArea = frameArea[:MaxFECFrameArea]
 	}
 
 	recLen := 2 + len(frameArea)

@@ -357,6 +357,51 @@ func dialSequential(ctx context.Context, ips []net.IP, port string) (net.Conn, e
 	return nil, lastErr
 }
 
+// resolveUDPFast resolves IP literals and fresh cached domains without allocating a timeout Context.
+func (f *FastOutbound) resolveUDPFast(target string) (*net.UDPAddr, bool, error) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, true, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, false, nil
+	}
+	disableV6 := f.IsIPv6Disabled()
+	if ip := net.ParseIP(host); ip != nil {
+		if blockedIP(ip) && !AllowPrivateTargets {
+			return nil, true, errBlockedTarget
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			return &net.UDPAddr{IP: ip4, Port: port}, true, nil
+		}
+		if disableV6 {
+			return nil, true, errIPv6Disabled
+		}
+		return &net.UDPAddr{IP: ip, Port: port}, true, nil
+	}
+
+	now := time.Now()
+	f.mu.RLock()
+	ent := f.cache[host]
+	f.mu.RUnlock()
+	if ent != nil && now.Before(ent.expires) {
+		if time.Until(ent.expires) < dnsRefreshAhead && ent.refreshing.CompareAndSwap(false, true) {
+			go f.asyncRefresh(host)
+		}
+		if len(ent.v4) > 0 {
+			return &net.UDPAddr{IP: ent.v4[0], Port: port}, true, nil
+		}
+		if disableV6 {
+			return nil, true, errIPv6Disabled
+		}
+		if len(ent.v6) > 0 {
+			return &net.UDPAddr{IP: ent.v6[0], Port: port}, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
 // ResolveUDP resolves target against the cached SSRF-safe DNS resolver.
 func (f *FastOutbound) ResolveUDP(ctx context.Context, target string) (*net.UDPAddr, error) {
 	host, portStr, err := net.SplitHostPort(target)
@@ -447,10 +492,22 @@ func (m *udpManager) handleDatagram(id uint16, target string, data []byte) {
 	m.handleDatagramSink(m.defaultSink, id, target, data)
 }
 
+const udpReadBufSize = 4096
+
+var udpReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, udpReadBufSize)
+		return &b
+	},
+}
+
 func (m *udpManager) handleDatagramSink(sink gft.UDPReplySink, id uint16, target string, data []byte) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	dstAddr, err := m.outbound.ResolveUDP(ctx, target)
-	cancel()
+	dstAddr, handled, err := m.outbound.resolveUDPFast(target)
+	if !handled {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		dstAddr, err = m.outbound.ResolveUDP(ctx, target)
+		cancel()
+	}
 	if err != nil {
 		m.logger.Printf("udp blocked target=%s err=%v", target, err)
 		return
@@ -528,7 +585,9 @@ func (m *udpManager) handleDatagramSink(sink gft.UDPReplySink, id uint16, target
 }
 
 func (m *udpManager) readLoop(a *udpAssoc) {
-	buf := make([]byte, 64*1024)
+	bp := udpReadBufPool.Get().(*[]byte)
+	defer udpReadBufPool.Put(bp)
+	buf := *bp
 	for {
 		n, addr, err := a.pc.ReadFrom(buf)
 		if err != nil {

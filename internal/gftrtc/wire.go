@@ -802,7 +802,7 @@ func buildClientBindingReqStealthV2(psk []byte, clientID [8]byte, maxRxMbps, fla
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagCleanKeyPhase | FlagDTLSMimic
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -1490,22 +1490,23 @@ func SealRTCPMimic(buf []byte, aead cipher.AEAD, iv [4]byte, mask uint64, phase 
 }
 
 // OpenRTCPMimic verifies and decrypts an RFC 5761 RTCP-Mux Receiver Report packet.
-func OpenRTCPMimic(dst, pkt []byte, aead cipher.AEAD, iv [4]byte, mask uint64) (ssrc uint32, err error) {
+func OpenRTCPMimic(dst, pkt []byte, aead cipher.AEAD, iv [4]byte, mask uint64) (ssrc uint32, rtcpSeq uint64, err error) {
 	if !IsRTCPMimic(pkt) {
-		return 0, errors.New("not rtcp mimic")
+		return 0, 0, errors.New("not rtcp mimic")
 	}
 	rawTail := binary.BigEndian.Uint64(pkt[8:16]) ^ mask
 	if (rawTail & (uint64(1) << 63)) == 0 {
-		return 0, errors.New("invalid rtcp nonce domain")
+		return 0, 0, errors.New("invalid rtcp nonce domain")
 	}
 	var nonce [12]byte
 	copy(nonce[0:4], iv[:])
 	binary.BigEndian.PutUint64(nonce[4:12], rawTail)
 
 	if _, err := aead.Open(dst[:0], nonce[:], pkt[16:], pkt[:8]); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return binary.BigEndian.Uint32(pkt[4:8]), nil
+	rtcpSeq = rawTail &^ (uint64(1) << 63)
+	return binary.BigEndian.Uint32(pkt[4:8]), rtcpSeq, nil
 }
 
 // ---- RFC 6347 DTLS 1.2 Handshake Mimicry (0x16 / 0x14) ----

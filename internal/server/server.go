@@ -15,7 +15,9 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,6 +78,11 @@ type Server struct {
 	rotateCooldown  time.Duration
 	autoSelectSNIFn func(ctx context.Context, selfPublicIP, exclude string) (sni.ProbeResult, []sni.ProbeResult, error)
 	probeCamoFn     func(ctx context.Context, network, target, sniHost string) (*sni.CamouflageProfile, error)
+	syncHopFirewallFn func() error
+
+	mirrorSem   chan struct{}
+	mirrorMu    sync.Mutex
+	mirrorPerIP map[string]int
 
 	smu       sync.Mutex
 	sessions  map[uint64]*sessEntry
@@ -116,8 +123,10 @@ func New(cfg *Config, logger *log.Logger) (*Server, error) {
 		psk:      psk,
 		stego:    gft.NewStegoVerifier(psk),
 		verifier: gft.NewKnockVerifier(psk),
-		outbound: NewFastOutbound(),
-		sessions: map[uint64]*sessEntry{},
+		outbound:    NewFastOutbound(),
+		mirrorSem:   make(chan struct{}, mirrorMaxGlobalConns),
+		mirrorPerIP: make(map[string]int),
+		sessions:    map[uint64]*sessEntry{},
 		udpMgrs:   map[[8]byte]*udpManager{},
 		bondMgrs:  map[[8]byte]*gft.BondGroup{},
 		bondGrace: map[[8]byte]*time.Timer{},
@@ -918,8 +927,91 @@ func (s *Server) camouflageDialNetwork() string {
 	return "tcp"
 }
 
+func (s *Server) acquireMirrorSlot(remoteAddr net.Addr) (func(), bool) {
+	if s.mirrorSem != nil {
+		select {
+		case s.mirrorSem <- struct{}{}:
+		default:
+			return nil, false
+		}
+	}
+	ip := ""
+	if remoteAddr != nil {
+		if h, _, err := net.SplitHostPort(remoteAddr.String()); err == nil {
+			ip = h
+		} else {
+			ip = remoteAddr.String()
+		}
+	}
+	if ip != "" {
+		s.mirrorMu.Lock()
+		if s.mirrorPerIP == nil {
+			s.mirrorPerIP = make(map[string]int)
+		}
+		if s.mirrorPerIP[ip] >= mirrorMaxPerIPConns {
+			s.mirrorMu.Unlock()
+			if s.mirrorSem != nil {
+				<-s.mirrorSem
+			}
+			return nil, false
+		}
+		s.mirrorPerIP[ip]++
+		s.mirrorMu.Unlock()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if ip != "" {
+				s.mirrorMu.Lock()
+				if n := s.mirrorPerIP[ip]; n <= 1 {
+					delete(s.mirrorPerIP, ip)
+				} else {
+					s.mirrorPerIP[ip] = n - 1
+				}
+				s.mirrorMu.Unlock()
+			}
+			if s.mirrorSem != nil {
+				<-s.mirrorSem
+			}
+		})
+	}, true
+}
+
+func (s *Server) trySyncHopFirewall() (synced bool, reason string) {
+	if s.syncHopFirewallFn != nil {
+		if err := s.syncHopFirewallFn(); err != nil {
+			return false, err.Error()
+		}
+		return true, ""
+	}
+	if runtime.GOOS != "linux" {
+		return false, "非 Linux 环境，请手动同步宿主机防火墙端口跳跃规则"
+	}
+	if os.Geteuid() != 0 {
+		return false, "服务端当前以非 root 权限运行，需重启服务 (systemctl restart kestrel) 或通过 ksl 菜单 [4] 同步防火墙规则"
+	}
+	const hopSyncBin = "/usr/local/bin/ksl-hop-sync"
+	if info, err := os.Stat(hopSyncBin); err != nil || info.IsDir() {
+		return false, "未找到 " + hopSyncBin + "，请通过 ksl 菜单 [4] 手动同步防火墙规则"
+	}
+	out, err := exec.Command(hopSyncBin).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return false, "执行 ksl-hop-sync 失败: " + msg
+	}
+	return true, ""
+}
+
 func (s *Server) mirrorBridge(clientConn net.Conn, target string) {
 	defer clientConn.Close()
+	release, ok := s.acquireMirrorSlot(clientConn.RemoteAddr())
+	if !ok {
+		return
+	}
+	defer release()
 	d := net.Dialer{Timeout: 6 * time.Second}
 	upstream, err := d.Dial(s.camouflageDialNetwork(), target)
 	if err != nil {
@@ -961,10 +1053,12 @@ func (s *Server) mirrorBridge(clientConn net.Conn, target string) {
 }
 
 const (
-	mirrorMaxDownBytes = 32 << 20 // origin -> prober
-	mirrorMaxUpBytes   = 4 << 20  // prober -> origin
-	mirrorIdleTimeout  = 30 * time.Second
-	mirrorMaxDuration  = 3 * time.Minute
+	mirrorMaxGlobalConns = 64
+	mirrorMaxPerIPConns  = 8
+	mirrorMaxDownBytes   = 32 << 20 // origin -> prober
+	mirrorMaxUpBytes     = 4 << 20  // prober -> origin
+	mirrorIdleTimeout    = 30 * time.Second
+	mirrorMaxDuration    = 3 * time.Minute
 )
 
 // copyBounded copies src to dst until EOF/error, limit bytes, hardStop, or both directions
@@ -1069,6 +1163,21 @@ func blockedIP(ip net.IP) bool {
 			return true
 		}
 		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+	} else if ip16 := ip.To16(); ip16 != nil {
+		// Block RFC 6052 Well-Known NAT64 (64:ff9b::/96), RFC 8215 Local-Use NAT64 (64:ff9b:1::/48),
+		// and RFC 3056 6to4 (2002::/16) which can embed private/link-local IPv4 targets.
+		if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b {
+			if ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+				ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0 {
+				return true
+			}
+			if ip16[4] == 0x00 && ip16[5] == 0x01 {
+				return true
+			}
+		}
+		if ip16[0] == 0x20 && ip16[1] == 0x02 {
 			return true
 		}
 	}

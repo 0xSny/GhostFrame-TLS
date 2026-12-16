@@ -1701,3 +1701,139 @@ func TestSmartBrutalCCBurstCapBelowFQFlowLimit(t *testing.T) {
 		t.Fatalf("tokenBudget %.0f exceeds ccMaxBurstPackets*MaxUDPPayload (%.0f)", budget, maxAllowed)
 	}
 }
+
+func TestRTCPMimicReplayAndNoRemoteHijack(t *testing.T) {
+	psk := make([]byte, 32)
+	_, _ = rand.Read(psk)
+	var cid [8]byte
+	_, _ = rand.Read(cid[:])
+
+	keys, _, err := deriveSessionKeys(make([]byte, 32), psk, [12]byte{1, 2, 3}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newRTCSession(false, 777, cid, "127.0.0.1", 443, keys, 0, nil, nil)
+	defer srv.Close()
+
+	origAddr := &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 50001}
+	hijackAddr := &net.UDPAddr{IP: net.ParseIP("198.51.100.99"), Port: 60002}
+	srv.connMu.Lock()
+	srv.curRemote = origAddr
+	srv.curRemoteStr = origAddr.String()
+	srv.connMu.Unlock()
+
+	c2sAEAD := keys.C2SAEAD
+	rtcp1, err := SealRTCPMimic(nil, c2sAEAD, keys.C2SIV, keys.C2SMask, 0, 777, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, seq1, err := OpenRTCPMimic(make([]byte, 0, 256), rtcp1, c2sAEAD, keys.C2SIV, keys.C2SMask)
+	if err != nil || seq1 != 1 {
+		t.Fatalf("OpenRTCPMimic seq=%d err=%v, want seq=1 nil", seq1, err)
+	}
+
+	// First delivery from hijackAddr must be accepted into replay window, but must NOT hijack curRemote.
+	bp := GetPktBuf()
+	copy(*bp, rtcp1)
+	srv.handleInboundPacket(inboundPkt{buf: bp, n: len(rtcp1), addr: hijackAddr, at: time.Now()}, make([]byte, 0, 256))
+	PutPktBuf(bp)
+
+	srv.connMu.RLock()
+	gotRemote := srv.curRemoteStr
+	srv.connMu.RUnlock()
+	if gotRemote != origAddr.String() {
+		t.Fatalf("RTCPMimic hijacked curRemote to %q, want %q", gotRemote, origAddr.String())
+	}
+
+	// Replay of seq=1 must be rejected by rtcpReplayWindow without refreshing lastRecvNs.
+	srv.lastRecvNs.Store(12345)
+	bp2 := GetPktBuf()
+	copy(*bp2, rtcp1)
+	srv.handleInboundPacket(inboundPkt{buf: bp2, n: len(rtcp1), addr: origAddr, at: time.Now()}, make([]byte, 0, 256))
+	PutPktBuf(bp2)
+	if srv.lastRecvNs.Load() != 12345 {
+		t.Fatalf("replayed RTCPMimic packet refreshed lastRecvNs=%d", srv.lastRecvNs.Load())
+	}
+}
+
+func TestProbeRTTConcurrentNoSteal(t *testing.T) {
+	psk := make([]byte, 32)
+	_, _ = rand.Read(psk)
+	var cid [8]byte
+	_, _ = rand.Read(cid[:])
+
+	keys, _, err := deriveSessionKeys(make([]byte, 32), psk, [12]byte{4, 5, 6}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newRTCSession(true, 888, cid, "127.0.0.1", 443, keys, 0, nil, nil)
+	defer s.Close()
+
+	const n = 8
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			d, err := s.ProbeRTT(2 * time.Second)
+			if err == nil && d <= 0 {
+				err = fmt.Errorf("non-positive rtt %v", d)
+			}
+			errs <- err
+		}()
+	}
+
+	// Wait until all n ProbeRTT callers have enqueued their FramePing frames.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.qMu.Lock()
+		qc := len(s.ctrlQ)
+		s.qMu.Unlock()
+		if qc == n {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	s.qMu.Lock()
+	frames := append([][]byte(nil), s.ctrlQ...)
+	s.ctrlQ = nil
+	s.qMu.Unlock()
+	if len(frames) != n {
+		t.Fatalf("expected %d queued FramePing frames, got %d", n, len(frames))
+	}
+
+	// Deliver FramePong responses in reverse order; each waiter must receive its own timestamp match.
+	for i := len(frames) - 1; i >= 0; i-- {
+		f := frames[i]
+		if len(f) != 9 || f[0] != FramePing {
+			t.Fatalf("unexpected frame %x", f)
+		}
+		ts := int64(binary.BigEndian.Uint64(f[1:9]))
+		pong := encodeFramePingPong(FramePong, ts)
+		_ = s.dispatchFramesFrom(pong, time.Now(), nil)
+	}
+
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent ProbeRTT %d failed: %v", i, err)
+		}
+	}
+}
+
+func TestWrapPlaintextAdaptiveOversizeNoTruncate(t *testing.T) {
+	enc := NewFECEncoder()
+	payload := make([]byte, MaxFECFrameArea+2) // 1318B > MaxFECFrameArea(1316)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	var dst [MaxInnerPlaintext]byte
+	srcPlain, _, postParity := enc.WrapPlaintextAdaptive(dst[:], payload, 0.10, true, time.Now())
+	if postParity != nil {
+		t.Fatalf("expected oversize payload to fall back to targetK=0 without parity")
+	}
+	if len(srcPlain) != FECHeaderLen+len(payload) {
+		t.Fatalf("expected full payload length %d, got %d (truncated!)", FECHeaderLen+len(payload), len(srcPlain))
+	}
+	if !bytes.Equal(srcPlain[FECHeaderLen:], payload) {
+		t.Fatalf("payload bytes altered during fallback")
+	}
+}

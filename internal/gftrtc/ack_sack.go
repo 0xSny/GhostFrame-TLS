@@ -33,6 +33,61 @@ type ReplayWindow struct {
 	ackPending    bool
 }
 
+// rtcpReplayWindow provides a lightweight 64-packet sliding anti-replay window for RTCPMimic packets.
+type rtcpReplayWindow struct {
+	mu      sync.Mutex
+	init    bool
+	largest uint64
+	bits    uint64
+}
+
+func (w *rtcpReplayWindow) Allow(seq uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.init {
+		return true
+	}
+	if seq > w.largest {
+		return true
+	}
+	delta := w.largest - seq
+	if delta >= 64 {
+		return false
+	}
+	return (w.bits & (uint64(1) << delta)) == 0
+}
+
+func (w *rtcpReplayWindow) Commit(seq uint64) {
+	if seq == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.init {
+		w.init = true
+		w.largest = seq
+		w.bits = 1
+		return
+	}
+	if seq > w.largest {
+		shift := seq - w.largest
+		if shift >= 64 {
+			w.bits = 1
+		} else {
+			w.bits = (w.bits << shift) | 1
+		}
+		w.largest = seq
+		return
+	}
+	delta := w.largest - seq
+	if delta < 64 {
+		w.bits |= uint64(1) << delta
+	}
+}
+
 // Allow verifies pktNum against the 8192-packet sliding anti-replay window WITHOUT mutating state.
 // State is only updated by Commit after AEAD verification succeeds.
 func (w *ReplayWindow) Allow(pktNum uint64) bool {

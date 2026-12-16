@@ -174,7 +174,7 @@ func runRollback(args []string) {
 	conf := fs.String("config", tui.DefaultConfigPath, "config file")
 	_ = fs.Parse(args)
 
-	ctrl := tui.NewController(*conf)
+	ctrl := tui.NewController(resolveServerConfigPath(*conf))
 	res, err := ctrl.PerformOTARollback(tui.UpgradeOptions{})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ksl rollback error: %v\n", err)

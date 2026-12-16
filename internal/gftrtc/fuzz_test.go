@@ -56,7 +56,7 @@ func FuzzRTPAndFrameDecode(f *testing.F) {
 		_ = IsRTCPMimic(data)
 		_ = IsRTPPacket(data)
 		_, _, _, _, _, _ = OpenRTPPhase(dst[:0], data, keys.C2SAEAD, keys.C2SIV, keys.C2SMask)
-		_, _ = OpenRTCPMimic(dst[:0], data, keys.C2SAEAD, keys.C2SIV, keys.C2SMask)
+		_, _, _ = OpenRTCPMimic(dst[:0], data, keys.C2SAEAD, keys.C2SIV, keys.C2SMask)
 		_ = sess.dispatchFrames(data, now)
 	})
 }

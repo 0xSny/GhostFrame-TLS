@@ -1297,3 +1297,98 @@ func TestSessionPoolOpenDataStreamFallsBackUnderBulkConcurrency(t *testing.T) {
 	}
 	_ = ds2.Close()
 }
+
+func TestBondedStreamChunkWindowBlocksInsteadOfEvicting(t *testing.T) {
+	c0, s0 := net.Pipe()
+	defer c0.Close()
+	defer s0.Close()
+	ps := NewParamStore(DefaultParams())
+	cli0 := NewSession(c0, true, ps, nil)
+	srv0 := NewSession(s0, false, ps, nil)
+	defer cli0.Close()
+	defer srv0.Close()
+	go func() { _ = srv0.Run() }()
+	go func() { _ = cli0.Run() }()
+
+	grp := NewBondGroup(nil)
+	defer grp.CloseAll(ErrSessionClosed)
+	grp.AddSession(cli0)
+
+	bs := newBondedStream(grp, 9201, "chunk-cap.example:443")
+	bs.opened = true
+	grp.mu.Lock()
+	grp.streams[9201] = bs
+	grp.mu.Unlock()
+
+	// Write 512 small 64-byte chunks (total 32KB << 8MB byte window).
+	small := make([]byte, 64)
+	for i := 0; i < bondRetransmitMaxCap; i++ {
+		if _, err := bs.Write(small); err != nil {
+			t.Fatalf("Write #%d failed: %v", i, err)
+		}
+	}
+
+	// The 513th Write must block on chunk window (not evict seq=0) until ackSeq advances.
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := bs.Write(small)
+		doneCh <- err
+	}()
+
+	select {
+	case err := <-doneCh:
+		t.Fatalf("513th Write returned prematurely without ackSeq advancing: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	bs.mu.Lock()
+	_, hasZero := bs.sentChunks[0]
+	bs.mu.Unlock()
+	if !hasZero {
+		t.Fatalf("unacked chunk seq=0 was evicted before ackSeq advanced")
+	}
+
+	// Send ack-only window update (add=0, ackSeq=32) -> must wake blocked Write.
+	bs.onRemoteWindow(0, true, 32)
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("513th Write failed after ackSeq advance: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("513th Write stayed blocked after sendAckOnly advanced ackedSeq")
+	}
+}
+
+func TestSmallCmdBondDataDoesNotOvertakeDataQ(t *testing.T) {
+	c0, s0 := net.Pipe()
+	defer c0.Close()
+	defer s0.Close()
+	ps := NewParamStore(DefaultParams())
+	sess := NewSession(c0, true, ps, nil)
+	defer sess.Close()
+
+	// Put one 32KB bulk frame into dataQ so len(dataQ) > 0.
+	if err := sess.writeFrame(CmdBondData, 0, 0, make([]byte, 12+4096), 1); err != nil {
+		t.Fatalf("writeFrame bulk failed: %v", err)
+	}
+	if len(sess.dataQ) != 1 || len(sess.ctrlQ) != 0 {
+		t.Fatalf("unexpected initial queues dataQ=%d ctrlQ=%d", len(sess.dataQ), len(sess.ctrlQ))
+	}
+
+	// A small trailing chunk (seq=1 => streamFrameIdx=2) while dataQ is non-empty must stay in dataQ.
+	if err := sess.writeFrame(CmdBondData, 0, 0, make([]byte, 12+256), 2); err != nil {
+		t.Fatalf("writeFrame small trailing failed: %v", err)
+	}
+	if len(sess.dataQ) != 2 || len(sess.ctrlQ) != 0 {
+		t.Fatalf("small CmdBondData overtook dataQ: dataQ=%d ctrlQ=%d", len(sess.dataQ), len(sess.ctrlQ))
+	}
+
+	// A handshake seq=0 chunk (streamFrameIdx=1) may still use ctrlQ.
+	if err := sess.writeFrame(CmdBondData, 0, 0, make([]byte, 12+256), 1); err != nil {
+		t.Fatalf("writeFrame seq=0 failed: %v", err)
+	}
+	if len(sess.ctrlQ) != 1 {
+		t.Fatalf("expected seq=0 small CmdBondData in ctrlQ, got ctrlQ=%d", len(sess.ctrlQ))
+	}
+}
