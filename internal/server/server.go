@@ -34,7 +34,7 @@ import (
 )
 
 // Version is the canonical server build identifier (overridable via -ldflags -X).
-var Version = "v4.2.28"
+var Version = "v4.2.29"
 
 const (
 	MaxUDPAssocPerClient = 256
