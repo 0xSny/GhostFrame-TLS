@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (must match VERSION, e.g. v4.2.6)"
+        description: "Release tag (must match VERSION, e.g. v4.2.31)"
         required: false
         default: ""
+      force_all:
+        description: "Force full rebuild of all platforms instead of path-based incremental release"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -25,16 +30,27 @@ jobs:
       rel_ver: ${{ steps.ver.outputs.rel_ver }}
       app_ver: ${{ steps.ver.outputs.app_ver }}
       build_num: ${{ steps.ver.outputs.build_num }}
+      prev_tag: ${{ steps.ver.outputs.prev_tag }}
+      build_server: ${{ steps.ver.outputs.build_server }}
+      build_kbox: ${{ steps.ver.outputs.build_kbox }}
+      build_windows_max: ${{ steps.ver.outputs.build_windows_max }}
+      build_ios: ${{ steps.ver.outputs.build_ios }}
+      build_android: ${{ steps.ver.outputs.build_android }}
+      run_full_go_tests: ${{ steps.ver.outputs.run_full_go_tests }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Derive and Verify Immutable Version Metadata
+      - name: Derive Version Metadata & Incremental Build Plan
         id: ver
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          FORCE_ALL: ${{ inputs.force_all }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          DIST_PUSH_TOKEN: ${{ secrets.DIST_PUSH_TOKEN }}
         run: |
           set -euo pipefail
           RAW_VER="$(tr -d ' \t\r\n' < VERSION)"
@@ -59,29 +75,117 @@ jobs:
             echo "ERROR: workflow_dispatch tag '$INPUT_TAG' does not match VERSION '$REL_VER'" >&2
             exit 1
           fi
-          if ! grep -q "versionName = \"${APP_VER}\"" android/app/build.gradle.kts; then
-            echo "ERROR: android/app/build.gradle.kts versionName does not match ${APP_VER}" >&2
-            exit 1
-          fi
-          if ! grep -q "version = \"${APP_VER}\"" desktop-max/Cargo.toml; then
-            echo "ERROR: desktop-max/Cargo.toml version does not match ${APP_VER}" >&2
-            exit 1
-          fi
-          if ! grep -q "version = \"${APP_VER}\"" desktop-max-installer/Cargo.toml; then
-            echo "ERROR: desktop-max-installer/Cargo.toml version does not match ${APP_VER}" >&2
-            exit 1
-          fi
           if ! head -n 1 README.md | grep -q "${REL_VER}"; then
             echo "ERROR: README.md heading does not match ${REL_VER}" >&2
             exit 1
           fi
-          echo "rel_ver=${REL_VER}" >> "$GITHUB_OUTPUT"
-          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
-          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
-          echo "Verified release version: ${REL_VER} (app=${APP_VER}, build=${BUILD_NUM}, sha=${GITHUB_SHA})"
+
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "${REL_VER}" | head -n 1 || true)"
+          BUILD_SERVER="false"
+          BUILD_KBOX="false"
+          BUILD_WIN="false"
+          BUILD_IOS="false"
+          BUILD_ANDROID="false"
+          FULL_GO_TESTS="false"
+          FORCE_REASON=""
+
+          if [ "${FORCE_ALL}" = "true" ]; then
+            FORCE_REASON="workflow_dispatch force_all=true"
+          elif [ -z "${PREV_TAG}" ]; then
+            FORCE_REASON="no previous v* tag found"
+          elif [ -z "${DIST_PUSH_TOKEN}" ]; then
+            FORCE_REASON="DIST_PUSH_TOKEN not set (cannot reuse 0xSny/Ghost assets)"
+          elif ! GH_TOKEN="${DIST_PUSH_TOKEN}" gh release view "${PREV_TAG}" --repo 0xSny/Ghost >/dev/null 2>&1; then
+            FORCE_REASON="previous release ${PREV_TAG} not found on 0xSny/Ghost"
+          fi
+
+          if [ -n "${FORCE_REASON}" ]; then
+            echo "Full rebuild triggered: ${FORCE_REASON}"
+            BUILD_SERVER="true"
+            BUILD_KBOX="true"
+            BUILD_WIN="true"
+            BUILD_IOS="true"
+            BUILD_ANDROID="true"
+            FULL_GO_TESTS="true"
+          else
+            CHANGED_FILES="$(git diff --name-only "${PREV_TAG}..HEAD")"
+            echo "Changed files since ${PREV_TAG}:"
+            echo "${CHANGED_FILES:-<none>}"
+
+            if echo "${CHANGED_FILES}" | grep -Eq '^(go\.(mod|sum)$|\.github/workflows/release-dist\.yml$|internal/(gft|gftrtc|netbind)/)'; then
+              echo "Shared core changed -> rebuilding all platforms"
+              BUILD_SERVER="true"
+              BUILD_KBOX="true"
+              BUILD_WIN="true"
+              BUILD_IOS="true"
+              BUILD_ANDROID="true"
+              FULL_GO_TESTS="true"
+            else
+              if echo "${CHANGED_FILES}" | grep -Eq '^(cmd/gft-server/|internal/(server|sni|tui|qr)/|install\.sh$)'; then
+                BUILD_SERVER="true"
+              fi
+              if echo "${CHANGED_FILES}" | grep -Eq '^(cmd/0ghost/|openwrt/|scripts/install-kbox\.sh$|internal/(client|tproxy|tunstack)/)'; then
+                BUILD_KBOX="true"
+              fi
+              if echo "${CHANGED_FILES}" | grep -Eq '^(cmd/kestrel-max|desktop-max|scripts/(fetch_wintun|pack_max_installer)|internal/(client|wintun|tunsvc|winui|wininstall)/)'; then
+                BUILD_WIN="true"
+              fi
+              if echo "${CHANGED_FILES}" | grep -Eq '^(ios/|mobile/|internal/(client|tunstack)/)'; then
+                BUILD_IOS="true"
+              fi
+              if echo "${CHANGED_FILES}" | grep -Eq '^(android/|mobile/|internal/(client|tunstack)/)'; then
+                BUILD_ANDROID="true"
+              fi
+              if [ "${BUILD_SERVER}" = "false" ] && [ "${BUILD_KBOX}" = "false" ] && [ "${BUILD_WIN}" = "false" ] && [ "${BUILD_IOS}" = "false" ] && [ "${BUILD_ANDROID}" = "false" ]; then
+                echo "Only metadata/docs changed -> fallback to server-only build"
+                BUILD_SERVER="true"
+              fi
+              if [ "${BUILD_KBOX}" = "true" ]; then
+                FULL_GO_TESTS="true"
+              fi
+            fi
+          fi
+
+          # Scoped version checks: enforce platform manifests only when rebuilding that platform
+          if [ "${BUILD_ANDROID}" = "true" ] && ! grep -q "versionName = \"${APP_VER}\"" android/app/build.gradle.kts; then
+            echo "ERROR: android/app/build.gradle.kts versionName does not match ${APP_VER}" >&2
+            exit 1
+          fi
+          if [ "${BUILD_WIN}" = "true" ]; then
+            if ! grep -q "version = \"${APP_VER}\"" desktop-max/Cargo.toml; then
+              echo "ERROR: desktop-max/Cargo.toml version does not match ${APP_VER}" >&2
+              exit 1
+            fi
+            if ! grep -q "version = \"${APP_VER}\"" desktop-max-installer/Cargo.toml; then
+              echo "ERROR: desktop-max-installer/Cargo.toml version does not match ${APP_VER}" >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "rel_ver=${REL_VER}"
+            echo "app_ver=${APP_VER}"
+            echo "build_num=${BUILD_NUM}"
+            echo "prev_tag=${PREV_TAG}"
+            echo "build_server=${BUILD_SERVER}"
+            echo "build_kbox=${BUILD_KBOX}"
+            echo "build_windows_max=${BUILD_WIN}"
+            echo "build_ios=${BUILD_IOS}"
+            echo "build_android=${BUILD_ANDROID}"
+            echo "run_full_go_tests=${FULL_GO_TESTS}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release plan for ${REL_VER} (prev=${PREV_TAG:-none}):"
+          echo "  server:      $( [ "${BUILD_SERVER}" = "true" ] && echo BUILD || echo REUSE )"
+          echo "  kbox:        $( [ "${BUILD_KBOX}" = "true" ] && echo BUILD || echo REUSE )"
+          echo "  windows_max: $( [ "${BUILD_WIN}" = "true" ] && echo BUILD || echo REUSE )"
+          echo "  ios:         $( [ "${BUILD_IOS}" = "true" ] && echo BUILD || echo REUSE )"
+          echo "  android:     $( [ "${BUILD_ANDROID}" = "true" ] && echo BUILD || echo REUSE )"
+          echo "  full_tests:  ${FULL_GO_TESTS}"
 
   build-binaries:
     needs: [prepare-release]
+    if: ${{ needs.prepare-release.outputs.build_server == 'true' || needs.prepare-release.outputs.build_kbox == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -94,11 +198,20 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Quick Go Test (No Race)
-        run: go test -count=1 ./internal/... ./cmd/...
+        env:
+          FULL_GO_TESTS: ${{ needs.prepare-release.outputs.run_full_go_tests }}
+        run: |
+          if [ "${FULL_GO_TESTS}" = "true" ]; then
+            go test -count=1 ./internal/... ./cmd/...
+          else
+            go test -count=1 ./cmd/gft-server ./internal/server ./internal/sni ./internal/tui ./internal/qr
+          fi
 
       - name: Build Server & KestrelBox Side-Router
         env:
           REL_VER: ${{ needs.prepare-release.outputs.rel_ver }}
+          BUILD_SERVER: ${{ needs.prepare-release.outputs.build_server }}
+          BUILD_KBOX: ${{ needs.prepare-release.outputs.build_kbox }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -107,27 +220,32 @@ jobs:
           VER_X="-X ghostframe/internal/tui.CurrentVersion=${REL_VER} -X ghostframe/internal/client.Version=${REL_VER} -X ghostframe/internal/server.Version=${REL_VER} -X main.gatewayVersion=${REL_VER} -X main.version=${REL_VER}"
           FLAGS=(-trimpath -ldflags="-s -w ${VER_X}")
 
-          GOOS=linux   GOARCH=amd64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-amd64 ./cmd/gft-server
-          GOOS=linux   GOARCH=arm64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-arm64 ./cmd/gft-server
+          if [ "${BUILD_SERVER}" = "true" ]; then
+            GOOS=linux   GOARCH=amd64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-amd64 ./cmd/gft-server
+            GOOS=linux   GOARCH=arm64 go build "${FLAGS[@]}" -o dist/kestrel-server-linux-arm64 ./cmd/gft-server
+            cp install.sh dist/install.sh
+            chmod 0755 dist/install.sh
+          fi
 
-          for arch in arm64 amd64; do
-            rm -rf _stage_kbox && mkdir -p _stage_kbox/usr/bin
-            GOOS=linux GOARCH="${arch}" go build "${FLAGS[@]}" -o _stage_kbox/usr/bin/kbox ./cmd/0ghost
-            cp -r openwrt/luci-app-0ghost/etc _stage_kbox/
-            cp -r openwrt/luci-app-0ghost/usr/* _stage_kbox/usr/
-            cp -r openwrt/luci-app-0ghost/www _stage_kbox/
-            cp openwrt/luci-app-0ghost/install-local.sh _stage_kbox/install-local.sh
-            chmod 0755 _stage_kbox/usr/bin/kbox _stage_kbox/etc/init.d/kbox \
-                       _stage_kbox/etc/hotplug.d/iface/99-kbox _stage_kbox/etc/hotplug.d/firewall/99-kbox \
-                       _stage_kbox/install-local.sh
-            tar -czf "dist/kbox-istoreos-${arch}.tar.gz" -C _stage_kbox .
-          done
-          rm -rf _stage_kbox
+          if [ "${BUILD_KBOX}" = "true" ]; then
+            for arch in arm64 amd64; do
+              rm -rf _stage_kbox && mkdir -p _stage_kbox/usr/bin
+              GOOS=linux GOARCH="${arch}" go build "${FLAGS[@]}" -o _stage_kbox/usr/bin/kbox ./cmd/0ghost
+              cp -r openwrt/luci-app-0ghost/etc _stage_kbox/
+              cp -r openwrt/luci-app-0ghost/usr/* _stage_kbox/usr/
+              cp -r openwrt/luci-app-0ghost/www _stage_kbox/
+              cp openwrt/luci-app-0ghost/install-local.sh _stage_kbox/install-local.sh
+              chmod 0755 _stage_kbox/usr/bin/kbox _stage_kbox/etc/init.d/kbox \
+                         _stage_kbox/etc/hotplug.d/iface/99-kbox _stage_kbox/etc/hotplug.d/firewall/99-kbox \
+                         _stage_kbox/install-local.sh
+              tar -czf "dist/kbox-istoreos-${arch}.tar.gz" -C _stage_kbox .
+            done
+            rm -rf _stage_kbox
+            cp scripts/install-kbox.sh dist/install-kbox.sh
+            chmod 0755 dist/install-kbox.sh
+          fi
 
-          cp install.sh dist/install.sh
-          cp scripts/install-kbox.sh dist/install-kbox.sh
           cp internal/client/rules_bundle.zlib dist/rules_bundle.zlib
-          chmod 0755 dist/install.sh dist/install-kbox.sh
           ls -lh dist/
 
       - name: Upload Linux/Router Artifacts
@@ -139,6 +257,7 @@ jobs:
 
   build-windows-max:
     needs: [prepare-release]
+    if: ${{ needs.prepare-release.outputs.build_windows_max == 'true' }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -201,6 +320,7 @@ jobs:
 
   build-ios:
     needs: [prepare-release]
+    if: ${{ needs.prepare-release.outputs.build_ios == 'true' }}
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -280,6 +400,7 @@ jobs:
 
   build-android:
     needs: [prepare-release]
+    if: ${{ needs.prepare-release.outputs.build_android == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -382,6 +503,13 @@ jobs:
 
   publish-release:
     needs: [prepare-release, build-binaries, build-windows-max, build-ios, build-android]
+    if: >-
+      ${{ always() &&
+          needs.prepare-release.result == 'success' &&
+          needs.build-binaries.result != 'failure' && needs.build-binaries.result != 'cancelled' &&
+          needs.build-windows-max.result != 'failure' && needs.build-windows-max.result != 'cancelled' &&
+          needs.build-ios.result != 'failure' && needs.build-ios.result != 'cancelled' &&
+          needs.build-android.result != 'failure' && needs.build-android.result != 'cancelled' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -392,22 +520,99 @@ jobs:
         with:
           path: dist-stage
 
-      - name: Assemble Unified Release Bundle, Signed Manifests & Checksums
+      - name: Assemble Unified Release Bundle, Reuse Unchanged Assets & Sign Checksums
         id: prep
         env:
           DIST_PUSH_TOKEN: ${{ secrets.DIST_PUSH_TOKEN }}
           RELEASE_SIGNING_KEY_PEM: ${{ secrets.RELEASE_SIGNING_KEY_PEM }}
           TAG: ${{ needs.prepare-release.outputs.rel_ver }}
           APP_VER: ${{ needs.prepare-release.outputs.app_ver }}
+          PREV_TAG: ${{ needs.prepare-release.outputs.prev_tag }}
+          BUILD_SERVER: ${{ needs.prepare-release.outputs.build_server }}
+          BUILD_KBOX: ${{ needs.prepare-release.outputs.build_kbox }}
+          BUILD_WIN: ${{ needs.prepare-release.outputs.build_windows_max }}
+          BUILD_IOS: ${{ needs.prepare-release.outputs.build_ios }}
+          BUILD_ANDROID: ${{ needs.prepare-release.outputs.build_android }}
           SOURCE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p release-out
-          cp dist-stage/release-linux-router/* release-out/
-          cp dist-stage/release-windows-max/* release-out/
-          cp dist-stage/release-ios-ipas/*.ipa release-out/
-          cp dist-stage/release-android-apk/Kestrel-Android.apk release-out/
+
+          TARGET_REPO="$SOURCE_REPO"
+          HAS_DIST="false"
+          if [ -n "${DIST_PUSH_TOKEN}" ]; then
+            TARGET_REPO="0xSny/Ghost"
+            HAS_DIST="true"
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "TARGET_REPO=$TARGET_REPO" >> "$GITHUB_ENV"
+          echo "has_dist_token=${HAS_DIST}" >> "$GITHUB_OUTPUT"
+
+          # Copy newly built artifacts if their directories exist
+          for sub in release-linux-router release-windows-max release-ios-ipas release-android-apk; do
+            if [ -d "dist-stage/${sub}" ]; then
+              cp -a "dist-stage/${sub}/." release-out/
+            fi
+          done
           cp ios/Shared/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png release-out/icon-kestrel.png
+          if [ ! -s release-out/rules_bundle.zlib ]; then
+            cp internal/client/rules_bundle.zlib release-out/rules_bundle.zlib
+          fi
+
+          # Helper to download reused asset(s) from previous immutable release on 0xSny/Ghost
+          reuse_from_prev() {
+            local pattern="$1"
+            echo "Reusing ${pattern} from ${PREV_TAG} (${TARGET_REPO})"
+            GH_TOKEN="${DIST_PUSH_TOKEN}" gh release download "${PREV_TAG}" \
+              --repo "${TARGET_REPO}" --pattern "${pattern}" --dir release-out --clobber
+          }
+
+          REBUILT=""
+          REUSED=""
+
+          if [ "${BUILD_SERVER}" = "true" ]; then
+            REBUILT="${REBUILT} server"
+          else
+            reuse_from_prev "kestrel-server-linux-amd64"
+            reuse_from_prev "kestrel-server-linux-arm64"
+            reuse_from_prev "install.sh"
+            REUSED="${REUSED} server"
+          fi
+
+          if [ "${BUILD_KBOX}" = "true" ]; then
+            REBUILT="${REBUILT} kbox"
+          else
+            reuse_from_prev "kbox-istoreos-arm64.tar.gz"
+            reuse_from_prev "kbox-istoreos-amd64.tar.gz"
+            reuse_from_prev "install-kbox.sh"
+            reuse_from_prev "kbox-manifest.txt"
+            reuse_from_prev "kbox-manifest.txt.sig"
+            reuse_from_prev "kbox-manifest-amd64.txt"
+            reuse_from_prev "kbox-manifest-amd64.txt.sig"
+            REUSED="${REUSED} kbox"
+          fi
+
+          if [ "${BUILD_WIN}" = "true" ]; then
+            REBUILT="${REBUILT} windows-max"
+          else
+            reuse_from_prev "Kestrel-Max-Setup.exe"
+            REUSED="${REUSED} windows-max"
+          fi
+
+          if [ "${BUILD_IOS}" = "true" ]; then
+            REBUILT="${REBUILT} ios"
+          else
+            reuse_from_prev "Kestrel-Duo-Unsigned.ipa"
+            reuse_from_prev "source.json"
+            REUSED="${REUSED} ios"
+          fi
+
+          if [ "${BUILD_ANDROID}" = "true" ]; then
+            REBUILT="${REBUILT} android"
+          else
+            reuse_from_prev "Kestrel-Android.apk"
+            REUSED="${REUSED} android"
+          fi
 
           for req in \
             kestrel-server-linux-amd64 \
@@ -426,28 +631,18 @@ jobs:
             fi
           done
 
-          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
-
-          TARGET_REPO="$SOURCE_REPO"
-          HAS_DIST="false"
-          if [ -n "${DIST_PUSH_TOKEN}" ]; then
-            TARGET_REPO="0xSny/Ghost"
-            HAS_DIST="true"
-          fi
-          echo "TARGET_REPO=$TARGET_REPO" >> "$GITHUB_ENV"
-          echo "has_dist_token=${HAS_DIST}" >> "$GITHUB_OUTPUT"
-
           DUO_SIZE="$(stat -c%s release-out/Kestrel-Duo-Unsigned.ipa)"
           NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           BASE_DL="https://github.com/${TARGET_REPO}/releases/download/${TAG}"
 
-          # One signed manifest per router arch; arm64 keeps the original name for older installers.
-          for arch in arm64 amd64; do
-            KBOX_FILE="kbox-istoreos-${arch}.tar.gz"
-            KBOX_SIZE="$(stat -c%s "release-out/${KBOX_FILE}")"
-            KBOX_SHA="$(sha256sum "release-out/${KBOX_FILE}" | awk '{print $1}')"
-            if [ "$arch" = "arm64" ]; then MANIFEST="kbox-manifest.txt"; else MANIFEST="kbox-manifest-${arch}.txt"; fi
-            cat > "release-out/${MANIFEST}" <<EOF
+          # Regenerate kbox manifests only when kbox was rebuilt; otherwise keep reused manifests & sigs intact
+          if [ "${BUILD_KBOX}" = "true" ]; then
+            for arch in arm64 amd64; do
+              KBOX_FILE="kbox-istoreos-${arch}.tar.gz"
+              KBOX_SIZE="$(stat -c%s "release-out/${KBOX_FILE}")"
+              KBOX_SHA="$(sha256sum "release-out/${KBOX_FILE}" | awk '{print $1}')"
+              if [ "$arch" = "arm64" ]; then MANIFEST="kbox-manifest.txt"; else MANIFEST="kbox-manifest-${arch}.txt"; fi
+              cat > "release-out/${MANIFEST}" <<EOF
           version=${TAG}
           arch=${arch}
           file=${KBOX_FILE}
@@ -455,40 +650,61 @@ jobs:
           sha256=${KBOX_SHA}
           commit=${GITHUB_SHA}
           EOF
-          done
+            done
+          fi
 
+          # Regenerate source.json when iOS was rebuilt; otherwise keep existing iOS version and only refresh download URLs/size
           python3 - <<PY
-          import json
-          manifest = {
-              "name": "Kestrel Official Release Source",
-              "identifier": "com.kestrel.official.source",
-              "sourceURL": f"https://github.com/${TARGET_REPO}/releases/latest/download/source.json",
-              "iconURL": f"${BASE_DL}/icon-kestrel.png",
-              "apps": [
-                  {
-                      "name": "Kestrel Duo",
-                      "bundleIdentifier": "com.kestrel.duo",
-                      "developerName": "Kestrel Project",
-                      "subtitle": "Kestrel-RTC v4.0 LTS (System Tunnel + Control Center)",
-                      "localizedDescription": "Kestrel Duo iOS system tunnel edition built from ${TAG}.",
-                      "iconURL": f"${BASE_DL}/icon-kestrel.png",
-                      "tintColor": "0F62FE",
-                      "version": "${APP_VER}",
-                      "versionDate": "${NOW_ISO}",
-                      "versionDescription": "Release ${TAG}",
-                      "downloadURL": f"${BASE_DL}/Kestrel-Duo-Unsigned.ipa",
-                      "size": int("${DUO_SIZE}"),
-                      "versions": [{
+          import json, os
+
+          build_ios = "${BUILD_IOS}" == "true"
+          base_dl = "${BASE_DL}"
+          duo_size = int("${DUO_SIZE}")
+          out_path = "release-out/source.json"
+
+          if not build_ios and os.path.exists(out_path):
+              with open(out_path, "r", encoding="utf-8") as f:
+                  manifest = json.load(f)
+              manifest["sourceURL"] = f"https://github.com/${TARGET_REPO}/releases/latest/download/source.json"
+              manifest["iconURL"] = f"{base_dl}/icon-kestrel.png"
+              for app in manifest.get("apps", []):
+                  app["iconURL"] = f"{base_dl}/icon-kestrel.png"
+                  app["downloadURL"] = f"{base_dl}/Kestrel-Duo-Unsigned.ipa"
+                  app["size"] = duo_size
+                  if app.get("versions"):
+                      app["versions"][0]["downloadURL"] = f"{base_dl}/Kestrel-Duo-Unsigned.ipa"
+                      app["versions"][0]["size"] = duo_size
+          else:
+              manifest = {
+                  "name": "Kestrel Official Release Source",
+                  "identifier": "com.kestrel.official.source",
+                  "sourceURL": f"https://github.com/${TARGET_REPO}/releases/latest/download/source.json",
+                  "iconURL": f"{base_dl}/icon-kestrel.png",
+                  "apps": [
+                      {
+                          "name": "Kestrel Duo",
+                          "bundleIdentifier": "com.kestrel.duo",
+                          "developerName": "Kestrel Project",
+                          "subtitle": "Kestrel-RTC v4.0 LTS (System Tunnel + Control Center)",
+                          "localizedDescription": "Kestrel Duo iOS system tunnel edition built from ${TAG}.",
+                          "iconURL": f"{base_dl}/icon-kestrel.png",
+                          "tintColor": "0F62FE",
                           "version": "${APP_VER}",
-                          "date": "${NOW_ISO}",
-                          "localizedDescription": "Release ${TAG}",
-                          "downloadURL": f"${BASE_DL}/Kestrel-Duo-Unsigned.ipa",
-                          "size": int("${DUO_SIZE}"),
-                      }],
-                  },
-              ],
-          }
-          with open("release-out/source.json", "w", encoding="utf-8") as f:
+                          "versionDate": "${NOW_ISO}",
+                          "versionDescription": "Release ${TAG}",
+                          "downloadURL": f"{base_dl}/Kestrel-Duo-Unsigned.ipa",
+                          "size": duo_size,
+                          "versions": [{
+                              "version": "${APP_VER}",
+                              "date": "${NOW_ISO}",
+                              "localizedDescription": "Release ${TAG}",
+                              "downloadURL": f"{base_dl}/Kestrel-Duo-Unsigned.ipa",
+                              "size": duo_size,
+                          }],
+                      },
+                  ],
+              }
+          with open(out_path, "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2, ensure_ascii=False)
           PY
 
@@ -497,10 +713,12 @@ jobs:
           if [ -n "${RELEASE_SIGNING_KEY_PEM:-}" ]; then
             printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$RUNNER_TEMP/release-signing.pem"
             chmod 600 "$RUNNER_TEMP/release-signing.pem"
-            for m in kbox-manifest.txt kbox-manifest-amd64.txt; do
-              openssl pkeyutl -sign -inkey "$RUNNER_TEMP/release-signing.pem" -rawin \
-                -in "release-out/${m}" -out "release-out/${m}.sig"
-            done
+            if [ "${BUILD_KBOX}" = "true" ]; then
+              for m in kbox-manifest.txt kbox-manifest-amd64.txt; do
+                openssl pkeyutl -sign -inkey "$RUNNER_TEMP/release-signing.pem" -rawin \
+                  -in "release-out/${m}" -out "release-out/${m}.sig"
+              done
+            fi
             openssl pkeyutl -sign -inkey "$RUNNER_TEMP/release-signing.pem" -rawin \
               -in release-out/checksums.txt -out release-out/checksums.txt.sig
             rm -f "$RUNNER_TEMP/release-signing.pem"
@@ -508,6 +726,11 @@ jobs:
             echo "ERROR: RELEASE_SIGNING_KEY_PEM secret is required when publishing to 0xSny/Ghost." >&2
             exit 1
           fi
+
+          REBUILT_TRIM="$(echo "${REBUILT}" | xargs)"
+          REUSED_TRIM="$(echo "${REUSED}" | xargs)"
+          echo "rebuilt=${REBUILT_TRIM:-none}" >> "$GITHUB_OUTPUT"
+          echo "reused=${REUSED_TRIM:-none}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Unified Release Bundle Artifact
         uses: actions/upload-artifact@v4
@@ -520,16 +743,20 @@ jobs:
         if: steps.prep.outputs.has_dist_token == 'true'
         env:
           GH_TOKEN: ${{ secrets.DIST_PUSH_TOKEN }}
+          REBUILT: ${{ steps.prep.outputs.rebuilt }}
+          REUSED: ${{ steps.prep.outputs.reused }}
+          PREV_TAG: ${{ needs.prepare-release.outputs.prev_tag }}
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_TAG" --repo 0xSny/Ghost >/dev/null 2>&1; then
             echo "ERROR: Release $RELEASE_TAG already exists on 0xSny/Ghost. Refusing to overwrite immutable release assets." >&2
             exit 1
           fi
+          NOTES="Automated incremental release (${RELEASE_TAG}, commit ${GITHUB_SHA}). Rebuilt: ${REBUILT}. Reused from ${PREV_TAG:-none}: ${REUSED}."
           gh release create "$RELEASE_TAG" release-out/* \
             --repo 0xSny/Ghost \
-            --title "Kestrel ${RELEASE_TAG} (All Platforms)" \
-            --notes "Automated verified multi-platform release (${RELEASE_TAG}, commit ${GITHUB_SHA})."
+            --title "Kestrel ${RELEASE_TAG} (Rebuilt: ${REBUILT})" \
+            --notes "${NOTES}"
 
       - name: Fallback Release on Current Repository (when DIST_PUSH_TOKEN not set)
         if: steps.prep.outputs.has_dist_token != 'true' && (github.ref_type == 'tag' || inputs.tag != '')
