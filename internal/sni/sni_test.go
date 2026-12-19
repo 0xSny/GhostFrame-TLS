@@ -140,17 +140,25 @@ func TestSelectNearestLowestLatencyPrefersNearbyCluster(t *testing.T) {
 	// Verify FlattenPool has verified non-CDN entries, zero duplicates, and interleaves all regions round-robin.
 	pool := LoadPool("")
 	flat := FlattenPool(pool)
-	if len(flat) < 200 {
-		t.Fatalf("expected cleaned pool to have >=200 candidates, got %d", len(flat))
+	if len(flat) < 275 {
+		t.Fatalf("expected cleaned pool to have >=275 candidates, got %d", len(flat))
 	}
-	if len(pool["NA-WEST"]) < 65 {
-		t.Fatalf("expected NA-WEST pool to have >=65 verified US-West candidates, got %d", len(pool["NA-WEST"]))
+	if len(pool["NA-WEST"]) < 90 {
+		t.Fatalf("expected NA-WEST pool to have >=90 verified US-West/CA-West candidates, got %d", len(pool["NA-WEST"]))
 	}
-	if len(pool["APAC-JP-KR"]) < 40 {
-		t.Fatalf("expected APAC-JP-KR pool to have >=40 verified JP/KR candidates, got %d", len(pool["APAC-JP-KR"]))
+	if len(pool["APAC-JP-KR"]) < 60 {
+		t.Fatalf("expected APAC-JP-KR pool to have >=60 verified JP/KR candidates, got %d", len(pool["APAC-JP-KR"]))
 	}
-	if len(pool["APAC-SG-HK"]) < 45 {
-		t.Fatalf("expected APAC-SG-HK pool to have >=45 verified HK/TW/SG candidates, got %d", len(pool["APAC-SG-HK"]))
+	if len(pool["APAC-SG-HK"]) < 40 {
+		t.Fatalf("expected APAC-SG-HK pool to have >=40 verified pure East Asia HK/TW candidates, got %d", len(pool["APAC-SG-HK"]))
+	}
+	if len(pool["EU"]) < 70 {
+		t.Fatalf("expected EU pool to have >=70 verified EU candidates, got %d", len(pool["EU"]))
+	}
+	for _, d := range pool["APAC-SG-HK"] {
+		if len(d) >= 3 && d[len(d)-3:] == ".sg" {
+			t.Fatalf("unexpected SEA/Singapore domain %q in pure East Asia HK/TW pool", d)
+		}
 	}
 	seenDomains := make(map[string]string, len(flat))
 	for _, c := range flat {
@@ -194,5 +202,79 @@ func TestSelectSNIExcluding(t *testing.T) {
 	}
 	if fallbackPick.Domain != "www.marinwater.org" {
 		t.Fatalf("expected fallback www.marinwater.org, got %q", fallbackPick.Domain)
+	}
+}
+
+func TestDetectCDNExpandedHeadersAndPreservesSelfHostedVarnish(t *testing.T) {
+	obsMap := map[string]ProbeObservation{
+		"cf.example": {
+			IPs:         []net.IP{net.ParseIP("93.184.216.1")},
+			TLSVersion:  tls.VersionTLS13,
+			ALPN:        "h2",
+			Headers:     http.Header{"X-Amz-Cf-Id": []string{"abc123"}},
+			HandshakeRT: 10 * time.Millisecond,
+		},
+		"azurefd.example": {
+			IPs:         []net.IP{net.ParseIP("93.184.216.2")},
+			TLSVersion:  tls.VersionTLS13,
+			ALPN:        "h2",
+			Headers:     http.Header{"X-Azure-Ref": []string{"ref123"}},
+			HandshakeRT: 10 * time.Millisecond,
+		},
+		"bunny.example": {
+			IPs:         []net.IP{net.ParseIP("93.184.216.3")},
+			TLSVersion:  tls.VersionTLS13,
+			ALPN:        "h2",
+			Headers:     http.Header{"Server": []string{"BunnyCDN-DE1-756"}},
+			HandshakeRT: 10 * time.Millisecond,
+		},
+		"vercel.example": {
+			IPs:         []net.IP{net.ParseIP("93.184.216.4")},
+			TLSVersion:  tls.VersionTLS13,
+			ALPN:        "h2",
+			Headers:     http.Header{"X-Vercel-Id": []string{"sfo1::xyz"}},
+			HandshakeRT: 10 * time.Millisecond,
+		},
+		"imperva.example": {
+			IPs:         []net.IP{net.ParseIP("93.184.216.5")},
+			TLSVersion:  tls.VersionTLS13,
+			ALPN:        "h2",
+			Headers:     http.Header{"X-Iinfo": []string{"12-3456"}},
+			HandshakeRT: 10 * time.Millisecond,
+		},
+		"varnish-origin.example": {
+			IPs:         []net.IP{net.ParseIP("130.1.2.3")},
+			TLSVersion:  tls.VersionTLS13,
+			ALPN:        "h2",
+			Issuer:      "Let's Encrypt",
+			Headers:     http.Header{"Server": []string{"Apache"}, "Via": []string{"1.1 varnish"}},
+			HandshakeRT: 12 * time.Millisecond,
+		},
+	}
+
+	cands := []Candidate{
+		{Region: "NA-WEST", Domain: "cf.example"},
+		{Region: "NA-WEST", Domain: "azurefd.example"},
+		{Region: "EU", Domain: "bunny.example"},
+		{Region: "NA-WEST", Domain: "vercel.example"},
+		{Region: "NA-WEST", Domain: "imperva.example"},
+		{Region: "EU", Domain: "varnish-origin.example"},
+	}
+
+	results := ProbeAll(context.Background(), cands, ProbeOptions{
+		ObserveFn: func(_ context.Context, d string) ProbeObservation {
+			return obsMap[d]
+		},
+	})
+	for _, r := range results {
+		if r.Domain == "varnish-origin.example" {
+			if !r.Qualified || r.CDNDetected {
+				t.Fatalf("expected self-hosted varnish origin to qualify without CDN false positive, got %+v", r)
+			}
+			continue
+		}
+		if r.Qualified || !r.CDNDetected {
+			t.Fatalf("expected %s to be rejected as CDN, got %+v", r.Domain, r)
+		}
 	}
 }

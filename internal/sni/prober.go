@@ -19,10 +19,10 @@ import (
 )
 
 const (
-	defaultConcurrency      = 32
-	defaultTotalBudget      = 7 * time.Second
-	perOriginTimeout        = 2200 * time.Millisecond
-	defaultSamplePerRegion  = 16
+	defaultConcurrency     = 32
+	defaultTotalBudget     = 7 * time.Second
+	perOriginTimeout       = 2200 * time.Millisecond
+	defaultSamplePerRegion = 16
 )
 
 var cdnKeywords = []string{
@@ -38,6 +38,18 @@ var cdnKeywords = []string{
 	"edgecast",
 	"cdn77",
 	"gcore",
+	"bunny",
+	"akamaighost",
+	"azurefd",
+	"azureedge",
+	"edgio",
+	"stackpath",
+	"limelight",
+	"ddos-guard",
+	"vercel",
+	"netlify",
+	"pantheon",
+	"arvancloud",
 }
 
 // ProbeResult captures all 4 hygiene & latency checks for one SNI candidate.
@@ -173,7 +185,34 @@ func detectCDN(issuer, subject string, sans []string, hdrs http.Header) string {
 	if hdrs.Get("CF-Ray") != "" {
 		return "header/CF-Ray (cloudflare)"
 	}
-	for _, key := range []string{"Server", "Via", "X-Served-By", "X-Cache", "X-CDN"} {
+	if hdrs.Get("X-Amz-Cf-Id") != "" || hdrs.Get("X-Amz-Cf-Pop") != "" {
+		return "header/X-Amz-Cf-Id (cloudfront)"
+	}
+	if hdrs.Get("X-Fastly-Request-ID") != "" {
+		return "header/X-Fastly-Request-ID (fastly)"
+	}
+	if hdrs.Get("X-Akamai-Transformed") != "" || hdrs.Get("Akamai-GRN") != "" {
+		return "header/Akamai (akamai)"
+	}
+	if hdrs.Get("X-Azure-Ref") != "" {
+		return "header/X-Azure-Ref (azure-front-door)"
+	}
+	if hdrs.Get("X-Sucuri-ID") != "" {
+		return "header/X-Sucuri-ID (sucuri)"
+	}
+	if hdrs.Get("X-Vercel-Id") != "" {
+		return "header/X-Vercel-Id (vercel)"
+	}
+	if hdrs.Get("X-NF-Request-Id") != "" {
+		return "header/X-NF-Request-Id (netlify)"
+	}
+	if hdrs.Get("X-Pantheon-Styx-Hostname") != "" {
+		return "header/X-Pantheon-Styx-Hostname (pantheon)"
+	}
+	if hdrs.Get("X-Iinfo") != "" {
+		return "header/X-Iinfo (imperva)"
+	}
+	for _, key := range []string{"Server", "Via", "X-Served-By", "X-Cache", "X-Cache-Hits", "X-CDN"} {
 		val := strings.ToLower(strings.Join(hdrs.Values(key), " "))
 		if val == "" {
 			continue
