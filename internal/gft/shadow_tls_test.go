@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
@@ -713,5 +714,71 @@ func TestShadowTLS13CrossFingerprintKeyShareFallback(t *testing.T) {
 				t.Fatalf("Flight2RecordLens mismatch: got %v want %v", snap.Flight2Lens, chromeSampledProfile.Flight2RecordLens)
 			}
 		})
+	}
+}
+
+func TestShadowTLS13P384KeyShare(t *testing.T) {
+	certDER, key, _ := generateTestShadowCert(t, "p384.shadow.test")
+	profile := &sni.CamouflageProfile{
+		CipherSuite:          tlsCipherAES256GCM,
+		KeyShareGroup:        tlsGroupP384,
+		ServerHelloExtOrder:  []uint16{tlsExtSupportedVersions, tlsExtKeyShare},
+		SendCCS:              true,
+		Flight2RecordLens:    []int{40, 1200, 160},
+		PostTicketRecordLens: []int{260},
+		ALPN:                 "h2",
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sc, _, err := PerformShadowTLS13Server(ctx, c2, certDER, key, profile)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		defer sc.Close()
+		var buf [64]byte
+		n, err := sc.Read(buf[:])
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		_, err = sc.Write(buf[:n])
+		srvErr <- err
+	}()
+
+	tc := tls.Client(c1, &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{"h2", "http/1.1"},
+		CurvePreferences:   []tls.CurveID{tls.CurveP384},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := tc.HandshakeContext(ctx); err != nil {
+		t.Fatalf("stdlib P-384 client handshake failed: %v", err)
+	}
+	if cs := tc.ConnectionState(); cs.CurveID != tls.CurveP384 {
+		t.Fatalf("expected negotiated CurveP384, got %v", cs.CurveID)
+	}
+	const msg = "shadowtls-p384-ok"
+	if _, err := tc.Write([]byte(msg)); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+	reply := make([]byte, len(msg))
+	if _, err := io.ReadFull(tc, reply); err != nil {
+		t.Fatalf("client read failed: %v", err)
+	}
+	if string(reply) != msg {
+		t.Fatalf("echo mismatch: got %q want %q", string(reply), msg)
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatalf("shadowtls p384 server err: %v", err)
 	}
 }

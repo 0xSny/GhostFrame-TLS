@@ -349,8 +349,9 @@ func (r *certReloader) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate,
 
 func (s *Server) buildTLSConfig(ctx context.Context) (*tls.Config, error) {
 	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		NextProtos: []string{"h2", "http/1.1"},
+		MinVersion:       tls.VersionTLS13,
+		NextProtos:       []string{"h2", "http/1.1"},
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384},
 	}
 	gft.OptimizeTLSConfigForHardware(tlsCfg)
 	switch strings.ToLower(s.cfg.CertMode) {

@@ -230,6 +230,7 @@ func observeLiveOrigin(ctx context.Context, domain string) ProbeObservation {
 		ServerName:         domain,
 		MinVersion:         tls.VersionTLS13,
 		NextProtos:         []string{"h2", "http/1.1"},
+		CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384},
 		InsecureSkipVerify: false,
 	}
 	tc := tls.Client(raw, tcfg)
@@ -258,8 +259,9 @@ func observeLiveOrigin(ctx context.Context, domain string) ProbeObservation {
 			return fixedDialer.DialContext(dctx, network, fixedAddr)
 		},
 		TLSClientConfig: &tls.Config{
-			ServerName: domain,
-			MinVersion: tls.VersionTLS13,
+			ServerName:       domain,
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384},
 		},
 		ForceAttemptHTTP2: true,
 		DisableKeepAlives: true,

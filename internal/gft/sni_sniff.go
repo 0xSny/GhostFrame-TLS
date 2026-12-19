@@ -28,7 +28,7 @@ func SniffTLSSNI(c net.Conn, timeout time.Duration) (string, net.Conn) {
 	}
 	rc := NewRewindConn(c)
 	deadline := time.Now().Add(timeout)
-	var buf [2048]byte
+	var buf [4096]byte
 	total := 0
 	var sni string
 	defer func() { _ = c.SetReadDeadline(time.Time{}) }()

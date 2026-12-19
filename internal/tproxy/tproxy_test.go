@@ -497,3 +497,65 @@ func TestBackendProxiesUDP(t *testing.T) {
 		}
 	}
 }
+
+func TestSniffTCPDomainLargePQCClientHello(t *testing.T) {
+	var ext []byte
+	ext = binary.BigEndian.AppendUint16(ext, 0x0015)
+	ext = binary.BigEndian.AppendUint16(ext, 2200)
+	ext = append(ext, make([]byte, 2200)...)
+
+	nameBytes := []byte("api.anthropic.com")
+	sniEntryLen := 3 + len(nameBytes)
+	ext = binary.BigEndian.AppendUint16(ext, 0x0000)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(2+sniEntryLen))
+	ext = binary.BigEndian.AppendUint16(ext, uint16(sniEntryLen))
+	ext = append(ext, 0x00)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(nameBytes)))
+	ext = append(ext, nameBytes...)
+
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00)
+	body = append(body, 0x00, 0x02, 0x13, 0x01)
+	body = append(body, 0x01, 0x00)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(ext)))
+	body = append(body, ext...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x01
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	rec := make([]byte, 5+len(hs))
+	rec[0] = 0x16
+	rec[1] = 0x03
+	rec[2] = 0x01
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
+	copy(rec[5:], hs)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	go func() {
+		_, _ = c2.Write(rec[:1400])
+		time.Sleep(4 * time.Millisecond)
+		_, _ = c2.Write(rec[1400:])
+		_ = c2.Close()
+	}()
+
+	domain, rewound := SniffTCPDomain(c1, 200*time.Millisecond)
+	if domain != "api.anthropic.com" {
+		t.Fatalf("expected api.anthropic.com from >2KB ClientHello, got %q", domain)
+	}
+	replayed, err := io.ReadAll(rewound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(replayed, rec) {
+		t.Fatalf("lossless rewind mismatch: got %dB want %dB", len(replayed), len(rec))
+	}
+}

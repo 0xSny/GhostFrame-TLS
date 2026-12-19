@@ -22,7 +22,7 @@ func SniffTCPDomain(c net.Conn, timeout time.Duration) (string, net.Conn) {
 	}
 	rc := gft.NewRewindConn(c)
 	deadline := time.Now().Add(timeout)
-	var buf [2048]byte
+	var buf [4096]byte
 	total := 0
 	var domain string
 	defer func() { _ = c.SetReadDeadline(time.Time{}) }()

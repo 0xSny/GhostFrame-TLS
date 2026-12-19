@@ -293,3 +293,26 @@ func TestPanelRTCHopChangeFirewallSyncStatus(t *testing.T) {
 		t.Fatalf("expected restart_required=true warning response, got %s", rec2.Body.String())
 	}
 }
+
+func TestServerBuildTLSConfigCurvePreferences(t *testing.T) {
+	srv, _, _, stop := startTestServer(t, InitOptions{
+		SNI:          "ftp.jaist.ac.jp",
+		CertMode:     "self_signed_90d",
+		FallbackMode: "builtin_blog",
+	}, false, nil)
+	defer stop()
+
+	tlsCfg, err := srv.buildTLSConfig(t.Context())
+	if err != nil {
+		t.Fatalf("buildTLSConfig failed: %v", err)
+	}
+	want := []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384}
+	if len(tlsCfg.CurvePreferences) != len(want) {
+		t.Fatalf("CurvePreferences len=%d want %d (%v)", len(tlsCfg.CurvePreferences), len(want), tlsCfg.CurvePreferences)
+	}
+	for i := range want {
+		if tlsCfg.CurvePreferences[i] != want[i] {
+			t.Fatalf("CurvePreferences[%d]=%v want %v (full=%v)", i, tlsCfg.CurvePreferences[i], want[i], tlsCfg.CurvePreferences)
+		}
+	}
+}

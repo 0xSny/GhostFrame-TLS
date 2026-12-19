@@ -477,3 +477,78 @@ func TestTunnelControlAuth(t *testing.T) {
 		t.Fatal("expected malformed header to fail")
 	}
 }
+
+func buildLargeTestTLSClientHello(serverName string, padLen int) []byte {
+	var ext []byte
+	// Dummy padding extension before server_name to push SNI past 2048B.
+	ext = binary.BigEndian.AppendUint16(ext, 0x0015)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(padLen))
+	ext = append(ext, make([]byte, padLen)...)
+
+	nameBytes := []byte(serverName)
+	sniEntryLen := 3 + len(nameBytes)
+	extLen := 2 + sniEntryLen
+	ext = binary.BigEndian.AppendUint16(ext, 0x0000)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(extLen))
+	ext = binary.BigEndian.AppendUint16(ext, uint16(sniEntryLen))
+	ext = append(ext, 0x00)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(nameBytes)))
+	ext = append(ext, nameBytes...)
+
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00)
+	body = append(body, 0x00, 0x02, 0x13, 0x01)
+	body = append(body, 0x01, 0x00)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(ext)))
+	body = append(body, ext...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x01
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	rec := make([]byte, 5+len(hs))
+	rec[0] = 0x16
+	rec[1] = 0x03
+	rec[2] = 0x01
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
+	copy(rec[5:], hs)
+	return rec
+}
+
+func TestSNISniffLargePQCClientHello(t *testing.T) {
+	ch := buildLargeTestTLSClientHello("claude.ai", 2200)
+	if len(ch) <= 2048 {
+		t.Fatalf("expected ClientHello > 2048B, got %d", len(ch))
+	}
+	trailing := []byte("POST-PQC-TRAILING-BYTES")
+	full := append(append([]byte(nil), ch...), trailing...)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	go func() {
+		_, _ = c1.Write(ch[:1200])
+		time.Sleep(4 * time.Millisecond)
+		_, _ = c1.Write(ch[1200:])
+		_, _ = c1.Write(trailing)
+		_ = c1.Close()
+	}()
+
+	sni, rc := SniffTLSSNI(c2, 200*time.Millisecond)
+	if sni != "claude.ai" {
+		t.Fatalf("expected sniffed SNI claude.ai from >2KB ClientHello, got %q", sni)
+	}
+	replayed, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(replayed, full) {
+		t.Fatalf("lossless rewind mismatch: got %dB want %dB", len(replayed), len(full))
+	}
+}

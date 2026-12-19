@@ -38,6 +38,7 @@ const (
 	tlsCipherChaCha20  uint16 = 0x1303
 
 	tlsGroupP256          uint16 = 0x0017
+	tlsGroupP384          uint16 = 0x0018
 	tlsGroupX25519        uint16 = 0x001d
 	tlsGroupX25519MLKEM   uint16 = 0x11ec
 	mlkem768EncapKeyBytes        = 1184
@@ -370,7 +371,7 @@ func PerformShadowTLS13Server(ctx context.Context, rawConn net.Conn, leafCertDER
 }
 
 func selectKeyShareGroup(profileGroup uint16, clientShares map[uint16][]byte) (uint16, []byte, bool) {
-	candidates := [4]uint16{profileGroup, tlsGroupX25519, tlsGroupP256, tlsGroupX25519MLKEM}
+	candidates := [5]uint16{profileGroup, tlsGroupX25519, tlsGroupP256, tlsGroupX25519MLKEM, tlsGroupP384}
 	for i, grp := range candidates {
 		if grp == 0 {
 			continue
@@ -397,8 +398,9 @@ func fallbackRewoundStdlibTLSServer(ctx context.Context, rc *RewindConn, leafCer
 		return nil, "", errors.New("gft: missing certificate for TLS fallback")
 	}
 	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		NextProtos: []string{"h2", "http/1.1"},
+		MinVersion:       tls.VersionTLS13,
+		NextProtos:       []string{"h2", "http/1.1"},
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384},
 		Certificates: []tls.Certificate{{
 			Certificate: [][]byte{leafCertDER},
 			PrivateKey:  signer,
@@ -408,11 +410,13 @@ func fallbackRewoundStdlibTLSServer(ctx context.Context, rc *RewindConn, leafCer
 	if profile != nil && profile.KeyShareGroup != 0 {
 		switch profile.KeyShareGroup {
 		case tlsGroupX25519MLKEM:
-			cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}
+			cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384}
 		case tlsGroupX25519:
-			cfg.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+			cfg.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}
 		case tlsGroupP256:
-			cfg.CurvePreferences = []tls.CurveID{tls.CurveP256, tls.X25519}
+			cfg.CurvePreferences = []tls.CurveID{tls.CurveP256, tls.X25519, tls.CurveP384}
+		case tlsGroupP384:
+			cfg.CurvePreferences = []tls.CurveID{tls.CurveP384, tls.X25519MLKEM768, tls.X25519, tls.CurveP256}
 		}
 	}
 	tc := tls.Server(rc, cfg)
@@ -647,6 +651,22 @@ func computeServerKeyShare(group uint16, clientPub []byte) (serverShare, sharedS
 		}
 		return priv.PublicKey().Bytes(), ss, nil
 
+	case tlsGroupP384:
+		curve := ecdh.P384()
+		priv, err := curve.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		peer, err := curve.NewPublicKey(clientPub)
+		if err != nil {
+			return nil, nil, err
+		}
+		ss, err := priv.ECDH(peer)
+		if err != nil {
+			return nil, nil, err
+		}
+		return priv.PublicKey().Bytes(), ss, nil
+
 	case tlsGroupX25519MLKEM:
 		if len(clientPub) != mlkem768EncapKeyBytes+x25519PubKeyBytes {
 			return nil, nil, errors.New("gft: invalid client X25519MLKEM768 key share length")
@@ -688,7 +708,7 @@ func pickSignatureScheme(signer crypto.Signer, clientAlgs []uint16) (uint16, cry
 		if pub.Curve.Params().BitSize == 256 && (len(clientAlgs) == 0 || containsUint16(clientAlgs, sigECDSAP256SHA256)) {
 			return sigECDSAP256SHA256, crypto.SHA256, nil
 		}
-		if pub.Curve.Params().BitSize == 384 && containsUint16(clientAlgs, sigECDSAP384SHA384) {
+		if pub.Curve.Params().BitSize == 384 && (len(clientAlgs) == 0 || containsUint16(clientAlgs, sigECDSAP384SHA384)) {
 			return sigECDSAP384SHA384, crypto.SHA384, nil
 		}
 	case *rsa.PublicKey:

@@ -604,8 +604,9 @@ func wrapChainProxyStreamWithTLS(st gft.DataStream, cfg ChainProxyConfig, target
 	tlsCfg := customTLS
 	if tlsCfg == nil {
 		tlsCfg = &tls.Config{
-			ServerName: cfg.Host,
-			MinVersion: tls.VersionTLS12,
+			ServerName:       cfg.Host,
+			MinVersion:       tls.VersionTLS12,
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384},
 		}
 	} else {
 		tlsCfg = tlsCfg.Clone()
@@ -614,6 +615,9 @@ func wrapChainProxyStreamWithTLS(st gft.DataStream, cfg ChainProxyConfig, target
 		}
 		if tlsCfg.MinVersion == 0 {
 			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		if len(tlsCfg.CurvePreferences) == 0 {
+			tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384}
 		}
 	}
 

@@ -337,6 +337,98 @@ func TestParseChainProxyURIHTTPSAndWrapStream(t *testing.T) {
 	}
 }
 
+func TestWrapChainProxyStreamWithTLSCurvePreferences(t *testing.T) {
+	cfg := ChainProxyConfig{Protocol: "https", Host: "edge.bringyour.com", Port: 7161}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "edge.bringyour.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"edge.bringyour.com"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	pool := x509.NewCertPool()
+	parsedCert, _ := x509.ParseCertificate(der)
+	pool.AddCert(parsedCert)
+
+	for _, tc := range []struct {
+		name  string
+		curve tls.CurveID
+	}{
+		{name: "x25519_only", curve: tls.X25519},
+		{name: "p384_only", curve: tls.CurveP384},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			srvErr := make(chan error, 1)
+			go func() {
+				c2, err := ln.Accept()
+				if err != nil {
+					srvErr <- err
+					return
+				}
+				defer c2.Close()
+				tlsSrv := tls.Server(c2, &tls.Config{
+					Certificates:     []tls.Certificate{cert},
+					MinVersion:       tls.VersionTLS13,
+					CurvePreferences: []tls.CurveID{tc.curve},
+				})
+				if err := tlsSrv.Handshake(); err != nil {
+					srvErr <- err
+					return
+				}
+				var req [512]byte
+				if _, err := tlsSrv.Read(req[:]); err != nil {
+					srvErr <- err
+					return
+				}
+				_, err = tlsSrv.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nOK"))
+				srvErr <- err
+			}()
+
+			c1, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c1.Close()
+
+			wrapped, err := wrapChainProxyStreamWithTLS(pipeDataStream{c1}, cfg, "claude.ai:443", &tls.Config{
+				RootCAs:    pool,
+				ServerName: "edge.bringyour.com",
+			})
+			if err != nil {
+				t.Fatalf("wrapChainProxyStreamWithTLS failed for %s: %v", tc.name, err)
+			}
+			var tail [2]byte
+			if _, err := io.ReadFull(wrapped, tail[:]); err != nil {
+				t.Fatalf("read tail failed: %v", err)
+			}
+			if string(tail[:]) != "OK" {
+				t.Fatalf("unexpected tail %q", string(tail[:]))
+			}
+			if err := <-srvErr; err != nil {
+				t.Fatalf("tls server err for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestEngineNodeGroupsAndResidentialCRUD(t *testing.T) {
 	SetNoSysProxy(true)
 	cfgPath := filepath.Join(t.TempDir(), "client.json")
