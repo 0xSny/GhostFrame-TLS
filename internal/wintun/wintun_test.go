@@ -7,11 +7,13 @@ import (
 	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -112,5 +114,68 @@ func TestRemoveDynamicBypassRoutesByDomain(t *testing.T) {
 	}
 	if strings.Contains(joined, "162.159.136.1/32") {
 		t.Fatalf("expected 162.159.136.1/32 removed from BypassRoutes=%v", st.BypassRoutes)
+	}
+}
+
+func TestNRPTPolicyLifecycleAndFallback(t *testing.T) {
+	origPS := runNRPTPowerShellFn
+	origRefresh := refreshDNSPolicyFn
+	origFlush := flushDNSCacheFn
+	origRemove := removeNRPTPolicyFn
+	defer func() {
+		runNRPTPowerShellFn = origPS
+		refreshDNSPolicyFn = origRefresh
+		flushDNSCacheFn = origFlush
+		removeNRPTPolicyFn = origRemove
+	}()
+
+	var scripts []string
+	var psErr error
+	refreshCount := 0
+	flushCount := 0
+	removeCount := 0
+
+	runNRPTPowerShellFn = func(_ time.Duration, script string) ([]byte, error) {
+		scripts = append(scripts, script)
+		return nil, psErr
+	}
+	refreshDNSPolicyFn = func() { refreshCount++ }
+	flushDNSCacheFn = func() { flushCount++ }
+
+	if err := applyNRPTPolicy("not-an-ip"); err == nil {
+		t.Fatal("expected error for invalid NRPT DNS server IP")
+	}
+	if len(scripts) != 0 {
+		t.Fatalf("expected PowerShell not invoked for invalid IP, got %d calls", len(scripts))
+	}
+
+	if err := applyNRPTPolicy("198.18.0.1"); err != nil {
+		t.Fatalf("applyNRPTPolicy(198.18.0.1) failed: %v", err)
+	}
+	if len(scripts) != 1 || !strings.Contains(scripts[0], "Add-DnsClientNrptRule") ||
+		!strings.Contains(scripts[0], "KestrelMaxTun") || !strings.Contains(scripts[0], "198.18.0.1") {
+		t.Fatalf("unexpected applyNRPTPolicy script: %v", scripts)
+	}
+
+	removeNRPTPolicy()
+	if len(scripts) != 2 || !strings.Contains(scripts[1], "Remove-DnsClientNrptRule") ||
+		!strings.Contains(scripts[1], "Get-DnsClientNrptPolicy") {
+		t.Fatalf("unexpected removeNRPTPolicy script: %v", scripts)
+	}
+
+	psErr = errors.New("powershell unavailable")
+	removeNRPTPolicy()
+	if refreshCount != 1 {
+		t.Fatalf("expected refreshDNSPolicyFn fallback when PowerShell fails, got %d", refreshCount)
+	}
+
+	removeNRPTPolicyFn = func() { removeCount++ }
+	TeardownAdapterConfig(nil)
+	if removeCount != 1 || flushCount != 1 {
+		t.Fatalf("expected TeardownAdapterConfig to remove NRPT and flush DNS, got remove=%d flush=%d", removeCount, flushCount)
+	}
+	CleanupStaleNetworkState()
+	if removeCount != 2 || flushCount != 2 {
+		t.Fatalf("expected CleanupStaleNetworkState to remove NRPT and flush DNS, got remove=%d flush=%d", removeCount, flushCount)
 	}
 }

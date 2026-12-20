@@ -3,6 +3,7 @@
 package wintun
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -20,6 +22,10 @@ import (
 
 const (
 	nrptRegPath         = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig\KestrelMaxTun`
+	nrptRuleComment     = "KestrelMaxTun"
+	nrptSyncComment     = "KestrelMaxTunSync"
+	nrptCommandTimeout  = 5 * time.Second
+	rpForce             = 0x1
 	tunIPv4Addr         = "198.18.0.2"
 	tunIPv4DNS          = "198.18.0.1"
 	tunIPv4Mask         = 15
@@ -41,18 +47,20 @@ var defaultLANBypassCIDRs = []string{
 }
 
 var (
-	iphlpapi                           = windows.NewLazySystemDLL("iphlpapi.dll")
-	dnsapi                             = windows.NewLazySystemDLL("dnsapi.dll")
-	pInitializeUnicastIpAddressEntry   = iphlpapi.NewProc("InitializeUnicastIpAddressEntry")
-	pCreateUnicastIpAddressEntry       = iphlpapi.NewProc("CreateUnicastIpAddressEntry")
-	pInitializeIpInterfaceEntry        = iphlpapi.NewProc("InitializeIpInterfaceEntry")
-	pGetIpInterfaceEntry               = iphlpapi.NewProc("GetIpInterfaceEntry")
-	pSetIpInterfaceEntry               = iphlpapi.NewProc("SetIpInterfaceEntry")
-	pInitializeIpForwardEntry          = iphlpapi.NewProc("InitializeIpForwardEntry")
-	pCreateIpForwardEntry2             = iphlpapi.NewProc("CreateIpForwardEntry2")
-	pDeleteIpForwardEntry2             = iphlpapi.NewProc("DeleteIpForwardEntry2")
-	pConvertInterfaceLuidToGuid        = iphlpapi.NewProc("ConvertInterfaceLuidToGuid")
-	pDnsFlushResolverCache             = dnsapi.NewProc("DnsFlushResolverCache")
+	iphlpapi                         = windows.NewLazySystemDLL("iphlpapi.dll")
+	dnsapi                           = windows.NewLazySystemDLL("dnsapi.dll")
+	userenv                          = windows.NewLazySystemDLL("userenv.dll")
+	pInitializeUnicastIpAddressEntry = iphlpapi.NewProc("InitializeUnicastIpAddressEntry")
+	pCreateUnicastIpAddressEntry     = iphlpapi.NewProc("CreateUnicastIpAddressEntry")
+	pInitializeIpInterfaceEntry      = iphlpapi.NewProc("InitializeIpInterfaceEntry")
+	pGetIpInterfaceEntry             = iphlpapi.NewProc("GetIpInterfaceEntry")
+	pSetIpInterfaceEntry             = iphlpapi.NewProc("SetIpInterfaceEntry")
+	pInitializeIpForwardEntry        = iphlpapi.NewProc("InitializeIpForwardEntry")
+	pCreateIpForwardEntry2           = iphlpapi.NewProc("CreateIpForwardEntry2")
+	pDeleteIpForwardEntry2           = iphlpapi.NewProc("DeleteIpForwardEntry2")
+	pConvertInterfaceLuidToGuid      = iphlpapi.NewProc("ConvertInterfaceLuidToGuid")
+	pDnsFlushResolverCache           = dnsapi.NewProc("DnsFlushResolverCache")
+	pRefreshPolicyEx                 = userenv.NewProc("RefreshPolicyEx")
 )
 
 type sockaddrInet [28]byte
@@ -134,13 +142,13 @@ func (r *mibIPInterfaceRow) setNlMtu(v uint32) {
 
 // NetConfigOptions specifies how Wintun IP, routes, and DNS are configured.
 type NetConfigOptions struct {
-	MTU            int
-	EnableIPv6     bool
-	StrictRoute    bool
-	PhysLUID       uint64
-	PhysGatewayV4  net.IP
-	PhysGatewayV6  net.IP
-	BypassCIDRs    []string
+	MTU           int
+	EnableIPv6    bool
+	StrictRoute   bool
+	PhysLUID      uint64
+	PhysGatewayV4 net.IP
+	PhysGatewayV6 net.IP
+	BypassCIDRs   []string
 }
 
 const maxDynamicHostRoutes = 256
@@ -159,9 +167,14 @@ type persistedTunState struct {
 }
 
 var (
-	addRouteFn     = addRoute
-	deleteRouteFn  = deleteRoute
-	saveTunStateFn = saveTunState
+	addRouteFn          = addRoute
+	deleteRouteFn       = deleteRoute
+	saveTunStateFn      = saveTunState
+	applyNRPTPolicyFn   = applyNRPTPolicy
+	removeNRPTPolicyFn  = removeNRPTPolicy
+	refreshDNSPolicyFn  = refreshWindowsDNSPolicy
+	flushDNSCacheFn     = FlushDNSCache
+	runNRPTPowerShellFn = runPowerShellHidden
 )
 
 func stateFilePath() string {
@@ -206,7 +219,7 @@ func FlushDNSCache() {
 
 // CleanupStaleNetworkState idempotently removes any leftover NRPT policy and bypass static routes.
 func CleanupStaleNetworkState() {
-	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nrptRegPath)
+	removeNRPTPolicyFn()
 
 	raw, err := os.ReadFile(stateFilePath())
 	if err == nil {
@@ -228,7 +241,7 @@ func CleanupStaleNetworkState() {
 		}
 	}
 	clearTunStateFile()
-	FlushDNSCache()
+	flushDNSCacheFn()
 }
 
 // ConfigureAdapter applies IPv4/IPv6 addresses, MTU, low metric, default routes,
@@ -289,19 +302,19 @@ func ConfigureAdapter(luid uint64, opts NetConfigOptions) (*persistedTunState, e
 	AddBypassRoutes(st, combinedBypass)
 
 	if opts.StrictRoute {
-		if err := applyNRPTPolicy(tunIPv4DNS); err == nil {
+		if err := applyNRPTPolicyFn(tunIPv4DNS); err == nil {
 			st.NRPTActive = true
 		}
 	}
 
 	saveTunState(st)
-	FlushDNSCache()
+	flushDNSCacheFn()
 	return st, nil
 }
 
 // TeardownAdapterConfig removes NRPT policies and static bypass routes added during ConfigureAdapter.
 func TeardownAdapterConfig(st *persistedTunState) {
-	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nrptRegPath)
+	removeNRPTPolicyFn()
 	if st != nil {
 		st.mu.Lock()
 		st.closed = true
@@ -325,7 +338,7 @@ func TeardownAdapterConfig(st *persistedTunState) {
 		}
 	}
 	clearTunStateFile()
-	FlushDNSCache()
+	flushDNSCacheFn()
 }
 
 func normalizeBypassCIDR(raw string) string {
@@ -457,7 +470,59 @@ func setInterfaceDNS(luid uint64, isIPv6 bool, dnsServer string) error {
 	return k.SetStringValue("NameServer", dnsServer)
 }
 
+func runPowerShellHidden(timeout time.Duration, script string) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = nrptCommandTimeout
+	}
+	psPath := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	if _, err := os.Stat(psPath); err != nil {
+		psPath = "powershell.exe"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	const createNoWindow = 0x08000000
+	cmd := exec.CommandContext(ctx, psPath, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	return cmd.CombinedOutput()
+}
+
+func refreshWindowsDNSPolicy() {
+	if pRefreshPolicyEx.Find() != nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = pRefreshPolicyEx.Call(1, rpForce)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+	}
+}
+
 func applyNRPTPolicy(dnsServer string) error {
+	ip := net.ParseIP(strings.TrimSpace(dnsServer))
+	if ip == nil {
+		return fmt.Errorf("wintun: invalid NRPT DNS server %q", dnsServer)
+	}
+	cleanDNS := ip.String()
+	// Remove any legacy non-GUID key written by older versions.
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nrptRegPath)
+
+	script := fmt.Sprintf(
+		`$ErrorActionPreference='Stop'; `+
+			`Get-DnsClientNrptRule -ErrorAction SilentlyContinue | `+
+			`Where-Object { $_.Comment -eq '%s' -or $_.Comment -eq '%s' -or ($_.Namespace -contains '.' -and $_.NameServers -contains '%s') } | `+
+			`ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }; `+
+			`Add-DnsClientNrptRule -Namespace '.' -NameServers '%s' -Comment '%s' -ErrorAction Stop | Out-Null`,
+		nrptRuleComment, nrptSyncComment, tunIPv4DNS, cleanDNS, nrptRuleComment,
+	)
+	if _, err := runNRPTPowerShellFn(nrptCommandTimeout, script); err == nil {
+		return nil
+	}
+
+	// Fallback if PowerShell/DnsClient module is unavailable.
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, nrptRegPath, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -469,10 +534,35 @@ func applyNRPTPolicy(dnsServer string) error {
 	if err := k.SetStringsValue("Name", []string{"."}); err != nil {
 		return err
 	}
-	if err := k.SetStringValue("GenericDNSServers", dnsServer); err != nil {
+	if err := k.SetStringValue("GenericDNSServers", cleanDNS); err != nil {
 		return err
 	}
-	return k.SetDWordValue("ConfigOptions", 0x8)
+	if err := k.SetDWordValue("ConfigOptions", 0x8); err != nil {
+		return err
+	}
+	refreshDNSPolicyFn()
+	return nil
+}
+
+func removeNRPTPolicy() {
+	legacyDeleted := registry.DeleteKey(registry.LOCAL_MACHINE, nrptRegPath) == nil
+
+	script := fmt.Sprintf(
+		`$ErrorActionPreference='SilentlyContinue'; `+
+			`Get-DnsClientNrptRule -ErrorAction SilentlyContinue | `+
+			`Where-Object { $_.Comment -eq '%s' -or $_.Comment -eq '%s' -or ($_.Namespace -contains '.' -and $_.NameServers -contains '%s') } | `+
+			`ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }; `+
+			`$ghost = Get-DnsClientNrptPolicy -ErrorAction SilentlyContinue | Where-Object { $_.Namespace -eq '.' -and $_.NameServers -contains '%s' }; `+
+			`if ($ghost) { `+
+			`$r = Add-DnsClientNrptRule -Namespace '.kestrel-nrpt-sync.invalid' -NameServers '127.0.0.1' -Comment '%s' -PassThru -ErrorAction SilentlyContinue; `+
+			`if ($r) { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction SilentlyContinue } `+
+			`}`,
+		nrptRuleComment, nrptSyncComment, tunIPv4DNS, tunIPv4DNS, nrptSyncComment,
+	)
+	_, psErr := runNRPTPowerShellFn(nrptCommandTimeout, script)
+	if legacyDeleted || psErr != nil {
+		refreshDNSPolicyFn()
+	}
 }
 
 // AddBypassRoutes idempotently installs static bypass routes onto the active physical interface

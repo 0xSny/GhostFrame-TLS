@@ -37,18 +37,18 @@ const (
 
 // ClientConfig holds saved client preferences, nodes, and routing mode.
 type ClientConfig struct {
-	Link          *gft.Link       `json:"link,omitempty"`
-	Nodes         []*gft.Link     `json:"nodes,omitempty"`
-	ActiveNode    int             `json:"active_node,omitempty"`
-	RouteMode     RouteMode       `json:"route_mode,omitempty"` // "rule" (default), "global", "direct"
-	SocksAddr     string          `json:"socks_addr"`
-	HTTPAddr      string          `json:"http_addr"`
-	SysProxy      bool            `json:"sys_proxy"`
-	AutoConnect   bool            `json:"auto_connect,omitempty"`
-	AutoFailover  bool            `json:"auto_failover,omitempty"`
-	EnableIPv6      bool            `json:"enable_ipv6,omitempty"`
-	BlockStunBypass *bool           `json:"block_stun_bypass,omitempty"` // nil = default on (STUN/TURN via proxy, anti WebRTC IP leak)
-	CloseToTray     *bool           `json:"close_to_tray,omitempty"`
+	Link              *gft.Link           `json:"link,omitempty"`
+	Nodes             []*gft.Link         `json:"nodes,omitempty"`
+	ActiveNode        int                 `json:"active_node,omitempty"`
+	RouteMode         RouteMode           `json:"route_mode,omitempty"` // "rule" (default), "global", "direct"
+	SocksAddr         string              `json:"socks_addr"`
+	HTTPAddr          string              `json:"http_addr"`
+	SysProxy          bool                `json:"sys_proxy"`
+	AutoConnect       bool                `json:"auto_connect,omitempty"`
+	AutoFailover      bool                `json:"auto_failover,omitempty"`
+	EnableIPv6        bool                `json:"enable_ipv6,omitempty"`
+	BlockStunBypass   *bool               `json:"block_stun_bypass,omitempty"` // nil = default on (STUN/TURN via proxy, anti WebRTC IP leak)
+	CloseToTray       *bool               `json:"close_to_tray,omitempty"`
 	CustomRules       []string            `json:"custom_rules,omitempty"`
 	RuleBundleURL     string              `json:"rule_bundle_url,omitempty"`
 	NodeGroups        []string            `json:"node_groups,omitempty"`
@@ -56,7 +56,7 @@ type ClientConfig struct {
 	ActiveResidential string              `json:"active_residential,omitempty"`
 	ChainProxy        *ChainProxyConfig   `json:"chain_proxy,omitempty"`
 	PortBindings      []PortBindingConfig `json:"port_bindings,omitempty"`
-	Gateway       json.RawMessage     `json:"gateway,omitempty"`
+	Gateway           json.RawMessage     `json:"gateway,omitempty"`
 
 	// Desktop TUN settings (used by Kestrel Max; omitted when untouched).
 	TunEnabled       bool     `json:"tun_enabled,omitempty"`
@@ -92,50 +92,51 @@ var ErrSwitchCancelled = errors.New("node switch cancelled")
 // Engine coordinates GFT v3 ApexScheduler, CN/Domain Router, SOCKS5 (TCP+UDP),
 // HTTP proxy, and crash-safe Windows system proxy.
 type Engine struct {
-	mu              sync.RWMutex
-	saveCfgMu       sync.Mutex
-	portSwapMu      sync.Mutex
-	cfgPath         string
-	configLoadErr   string
-	ruleDataDir     string
-	proxyBackupPath    string
-	config          ClientConfig
-	state           ConnState
-	lastErr         string
-	sched           *gft.ApexScheduler
-	activeSchedLink *gft.Link
-	connectingSched *gft.ApexScheduler
-	connectGen      uint64
-	switchingNode   int
-	switchingName   string
-	paramStore      *gft.ParamStore
-	router          *Router
-	tunnelDNS          *TunnelDNSResolver
-	smartCache         *smartRouteCache
-	recentRoutes       *recentRouteRing
-	trafficTracker     *targetTrafficTracker
-	trafficStore       *trafficStore
-	directCNResolveFn  DirectCNDNSFunc
-	tunnelDNSResolveFn TunnelDNSFunc
-	fakeIPLookupMu     sync.RWMutex
-	fakeIPLookupFn     func(net.IP) (string, bool)
-	systemLookupIPFn   func(context.Context, string, string) ([]net.IP, error)
-	socksSrv           *SOCKS5Server
-	httpSrv            *HTTPProxyServer
-	portBindingsMu     sync.Mutex
-	portSlots          []*portBindingSlot
-	sysProxyApplied     bool
-	tunSuppressSysProxy atomic.Bool
-	proxyDrifted        atomic.Bool
-	directDNSBypass     atomic.Bool
-	enableIPv6          atomic.Bool
-	blockStunBypass     atomic.Bool
-	lastAntiLoopTCPLogNs  atomic.Int64
-	lastAntiLoopUDPLogNs  atomic.Int64
-	antiLoopBlocked       atomic.Uint64
-	chainUDPBlocked       atomic.Uint64
-	lastChainUDPBlockLog  atomic.Int64
-	nodeHostsGen          atomic.Uint64
+	mu                   sync.RWMutex
+	saveCfgMu            sync.Mutex
+	portSwapMu           sync.Mutex
+	cfgPath              string
+	configLoadErr        string
+	ruleDataDir          string
+	proxyBackupPath      string
+	config               ClientConfig
+	state                ConnState
+	lastErr              string
+	sched                *gft.ApexScheduler
+	activeSchedLink      *gft.Link
+	connectingSched      *gft.ApexScheduler
+	connectGen           uint64
+	switchingNode        int
+	switchingName        string
+	paramStore           *gft.ParamStore
+	router               *Router
+	tunnelDNS            *TunnelDNSResolver
+	smartCache           *smartRouteCache
+	recentRoutes         *recentRouteRing
+	trafficTracker       *targetTrafficTracker
+	trafficStore         *trafficStore
+	directCNResolveFn    DirectCNDNSFunc
+	tunnelDNSResolveFn   TunnelDNSFunc
+	fakeIPLookupMu       sync.RWMutex
+	fakeIPLookupFn       func(net.IP) (string, bool)
+	systemLookupIPFn     func(context.Context, string, string) ([]net.IP, error)
+	socksSrv             *SOCKS5Server
+	httpSrv              *HTTPProxyServer
+	portBindingsMu       sync.Mutex
+	portSlots            []*portBindingSlot
+	sysProxyApplied      bool
+	tunSuppressSysProxy  atomic.Bool
+	proxyDrifted         atomic.Bool
+	directDNSBypass      atomic.Bool
+	sysDNSFailUntil      atomic.Int64
+	enableIPv6           atomic.Bool
+	blockStunBypass      atomic.Bool
+	lastAntiLoopTCPLogNs atomic.Int64
+	lastAntiLoopUDPLogNs atomic.Int64
+	antiLoopBlocked      atomic.Uint64
+	chainUDPBlocked      atomic.Uint64
+	lastChainUDPBlockLog atomic.Int64
+	nodeHostsGen         atomic.Uint64
 
 	activeStreamsMu   sync.Mutex
 	activeStreams     map[uint64]*trackedDataStream
@@ -232,15 +233,15 @@ func NewEngine(cfgPath string) (*Engine, error) {
 	}
 
 	e := &Engine{
-		cfgPath:         cfgPath,
-		ruleDataDir:     ruleDir,
-		proxyBackupPath: backupPath,
-		state:           StateDisconnected,
-		switchingNode:   -1,
-		paramStore:      gft.NewParamStore(gft.DefaultParams()),
-		router:          NewRouterWithDataDir(ruleDir),
-		tunnelDNS:       NewTunnelDNSResolver(),
-		smartCache:      newSmartRouteCache(smartRouteCacheCap),
+		cfgPath:           cfgPath,
+		ruleDataDir:       ruleDir,
+		proxyBackupPath:   backupPath,
+		state:             StateDisconnected,
+		switchingNode:     -1,
+		paramStore:        gft.NewParamStore(gft.DefaultParams()),
+		router:            NewRouterWithDataDir(ruleDir),
+		tunnelDNS:         NewTunnelDNSResolver(),
+		smartCache:        newSmartRouteCache(smartRouteCacheCap),
 		recentRoutes:      newRecentRouteRing(defaultRecentRouteCap),
 		trafficTracker:    newTargetTrafficTracker(),
 		trafficStore:      newTrafficStore(trafficPath),
@@ -248,8 +249,8 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		failoverCooldown:  60 * time.Second,
 		failoverTickLimit: 3,
 		history:           make([]TrafficPoint, 0, 60),
-		logRing:         NewLogRingBuffer(defaultLogRingCap),
-		stopStats:       make(chan struct{}),
+		logRing:           NewLogRingBuffer(defaultLogRingCap),
+		stopStats:         make(chan struct{}),
 		config: ClientConfig{
 			RouteMode: RouteRule,
 			SocksAddr: "127.0.0.1:10808",
@@ -1703,6 +1704,23 @@ func (e *Engine) lookupSystemIPs(ctx context.Context, network, host string) ([]n
 	return net.DefaultResolver.LookupIP(ctx, network, host)
 }
 
+var (
+	desktopSystemDNSTimeout          = 1200 * time.Millisecond
+	desktopSystemDNSFallbackCooldown = 30 * time.Second
+	directResolveMaxTimeout          = 3500 * time.Millisecond
+)
+
+func isDNSTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 func (e *Engine) resolveDirectTCPCandidates(ctx context.Context, addr string) ([]netbind.DirectEndpoint, error) {
 	allowIPv6 := e.IPv6Enabled()
 	if e.directDNSBypass.Load() {
@@ -1729,50 +1747,71 @@ func (e *Engine) resolveDirectTCPCandidates(ctx context.Context, addr string) ([
 	if allowIPv6 {
 		fam = "ip"
 	}
-	sysIPs, sysErr := e.lookupSystemIPs(ctx, fam, rawHost)
-	if sysErr == nil && len(sysIPs) > 0 {
-		var v4List, v6List []net.IP
-		seen := make(map[string]struct{}, len(sysIPs))
-		sawFake := false
-		for _, ip := range sysIPs {
-			if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
-				continue
-			}
-			if netbind.IsFakeIP(ip) {
-				sawFake = true
-				continue
-			}
-			k := ip.String()
-			if _, ok := seen[k]; ok {
-				continue
-			}
-			seen[k] = struct{}{}
-			if ip4 := ip.To4(); ip4 != nil {
-				v4List = append(v4List, ip4)
-			} else if allowIPv6 {
-				v6List = append(v6List, ip)
+	trySystem := time.Now().UnixNano() >= e.sysDNSFailUntil.Load()
+	sysTimeout := desktopSystemDNSTimeout
+	if trySystem && ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem < 300*time.Millisecond {
+				trySystem = false
+			} else if rem/2 < sysTimeout {
+				sysTimeout = rem / 2
 			}
 		}
-		if !sawFake && (len(v4List) > 0 || len(v6List) > 0) {
-			eps := make([]netbind.DirectEndpoint, 0, len(v4List)+len(v6List))
-			for _, ip4 := range v4List {
-				eps = append(eps, netbind.DirectEndpoint{
-					DialNet: "tcp4",
-					Addr:    net.JoinHostPort(ip4.String(), pStr),
-				})
+	}
+
+	if trySystem {
+		sysCtx, sysCancel := context.WithTimeout(ctx, sysTimeout)
+		sysIPs, sysErr := e.lookupSystemIPs(sysCtx, fam, rawHost)
+		sysCancel()
+		sawFake := false
+		if sysErr == nil && len(sysIPs) > 0 {
+			var v4List, v6List []net.IP
+			seen := make(map[string]struct{}, len(sysIPs))
+			for _, ip := range sysIPs {
+				if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+					continue
+				}
+				if netbind.IsFakeIP(ip) {
+					sawFake = true
+					continue
+				}
+				k := ip.String()
+				if _, ok := seen[k]; ok {
+					continue
+				}
+				seen[k] = struct{}{}
+				if ip4 := ip.To4(); ip4 != nil {
+					v4List = append(v4List, ip4)
+				} else if allowIPv6 {
+					v6List = append(v6List, ip)
+				}
 			}
-			for _, ip6 := range v6List {
-				eps = append(eps, netbind.DirectEndpoint{
-					DialNet: "tcp6",
-					Addr:    net.JoinHostPort(ip6.String(), pStr),
-				})
+			if !sawFake && (len(v4List) > 0 || len(v6List) > 0) {
+				e.sysDNSFailUntil.Store(0)
+				eps := make([]netbind.DirectEndpoint, 0, len(v4List)+len(v6List))
+				for _, ip4 := range v4List {
+					eps = append(eps, netbind.DirectEndpoint{
+						DialNet: "tcp4",
+						Addr:    net.JoinHostPort(ip4.String(), pStr),
+					})
+				}
+				for _, ip6 := range v6List {
+					eps = append(eps, netbind.DirectEndpoint{
+						DialNet: "tcp6",
+						Addr:    net.JoinHostPort(ip6.String(), pStr),
+					})
+				}
+				return eps, nil
 			}
-			return eps, nil
+		}
+		if (ctx == nil || ctx.Err() == nil) && (sawFake || isDNSTimeoutErr(sysErr)) {
+			e.sysDNSFailUntil.Store(time.Now().Add(desktopSystemDNSFallbackCooldown).UnixNano())
 		}
 	}
 
 	// Fallback to physical-interface direct DNS (223.5.5.5 / 119.29.29.29) when system DNS
-	// fails, returns empty/polluted answers, or returns Fake-IPs.
+	// fails, times out, is in cooldown, returns empty/polluted answers, or returns Fake-IPs.
 	return netbind.ResolveDirectTCPAddrs(ctx, addr, allowIPv6)
 }
 
@@ -1788,9 +1827,9 @@ func (e *Engine) DirectDialContext(ctx context.Context, _ string, addr string) (
 	resolveCtx := ctx
 	var cancel context.CancelFunc
 	if resolveCtx == nil {
-		resolveCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
-	} else if _, hasDeadline := resolveCtx.Deadline(); !hasDeadline {
-		resolveCtx, cancel = context.WithTimeout(resolveCtx, 3*time.Second)
+		resolveCtx, cancel = context.WithTimeout(context.Background(), directResolveMaxTimeout)
+	} else if dl, hasDeadline := resolveCtx.Deadline(); !hasDeadline || time.Until(dl) > directResolveMaxTimeout {
+		resolveCtx, cancel = context.WithTimeout(resolveCtx, directResolveMaxTimeout)
 	}
 	eps, rerr := e.resolveDirectTCPCandidates(resolveCtx, recovered)
 	if cancel != nil {
@@ -4729,67 +4768,67 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 
 	tunEnabled, tunMTU, tunStrict, tunBypass := e.TunConfig()
 	out := map[string]any{
-		"version":            Version,
-		"tun_enabled":        tunEnabled,
-		"tun_mtu":            tunMTU,
-		"tun_strict_route":   tunStrict,
-		"tun_stack":          e.TunStack(),
-		"tun_bypass_domains": tunBypass,
-		"tun_exclude_cidrs":  e.TunExcludeCIDRs(),
-		"block_stun_bypass":  e.BlockStunBypass(),
-		"state":            string(state),
-		"last_err":         lastErr,
-		"switching_node":   switchingNode,
-		"switching_name":   switchingName,
-		"active_transport": activeMode,
-		"transport_pref":   tPref,
-		"route_mode":       string(routeMode),
-		"rule_stats":       e.router.Stats(),
-		"verify_mode":      verifyMode,
-		"hop_range":        hopRange,
-		"rtc_port":         rtcPort,
-		"rtc_ports":        rtcPorts,
-		"hop_count":        hopCount,
-		"hop_state":        hopState,
-		"rekey_count":      rekeyCount,
-		"srtt_ms":          srttMs,
-		"min_rtt_ms":       minRTTMs,
-		"fec_recovered":    fecRecovered,
-		"loss_pct":         lossPct,
-		"pacing_mbps":      pacingMbps,
-		"up_mbps":          upMbps,
-		"down_mbps":        downMbps,
+		"version":                 Version,
+		"tun_enabled":             tunEnabled,
+		"tun_mtu":                 tunMTU,
+		"tun_strict_route":        tunStrict,
+		"tun_stack":               e.TunStack(),
+		"tun_bypass_domains":      tunBypass,
+		"tun_exclude_cidrs":       e.TunExcludeCIDRs(),
+		"block_stun_bypass":       e.BlockStunBypass(),
+		"state":                   string(state),
+		"last_err":                lastErr,
+		"switching_node":          switchingNode,
+		"switching_name":          switchingName,
+		"active_transport":        activeMode,
+		"transport_pref":          tPref,
+		"route_mode":              string(routeMode),
+		"rule_stats":              e.router.Stats(),
+		"verify_mode":             verifyMode,
+		"hop_range":               hopRange,
+		"rtc_port":                rtcPort,
+		"rtc_ports":               rtcPorts,
+		"hop_count":               hopCount,
+		"hop_state":               hopState,
+		"rekey_count":             rekeyCount,
+		"srtt_ms":                 srttMs,
+		"min_rtt_ms":              minRTTMs,
+		"fec_recovered":           fecRecovered,
+		"loss_pct":                lossPct,
+		"pacing_mbps":             pacingMbps,
+		"up_mbps":                 upMbps,
+		"down_mbps":               downMbps,
 		"active_conns":            activeConns,
 		"active_streams":          activeStreams,
 		"qos_degraded":            qosDegraded,
 		"auto_failover":           e.AutoFailover(),
 		"chain_proxy_udp_blocked": e.chainUDPBlocked.Load(),
 		"ping_ms":                 pingMs,
-		"up_bps":           upBps,
-		"down_bps":         downBps,
-		"total_up":         totalUp,
-		"total_down":       totalDown,
-		"sys_proxy":        sysProxy,
-		"enable_ipv6":      e.IPv6Enabled(),
-		"close_to_tray":    e.CloseToTray(),
-		"proxy_drifted":    e.proxyDrifted.Load(),
-		"socks_addr":       socksAddr,
-		"http_addr":        httpAddr,
-		"node_name":        nodeName,
-		"node_host":        nodeHost,
-		"node_port":        nodePort,
-		"sni":              nodeSNI,
-		"sni_rtt_ms":       sniRTTMs,
-		"sni_rotating":     e.sniRotating.Load(),
-		"active_node":       activeIdx,
-		"nodes":             nodes,
-		"node_groups":       nodeGroups,
-		"residential_nodes": resNodes,
-		"active_residential": activeRes,
-		"draining_nodes":    e.DrainingNodes(),
-		"config_load_err":  e.ConfigLoadError(),
-		"chain_proxy":      e.ChainProxy(),
-		"port_bindings":    e.PortBindingsStatus(),
+		"up_bps":                  upBps,
+		"down_bps":                downBps,
+		"total_up":                totalUp,
+		"total_down":              totalDown,
+		"sys_proxy":               sysProxy,
+		"enable_ipv6":             e.IPv6Enabled(),
+		"close_to_tray":           e.CloseToTray(),
+		"proxy_drifted":           e.proxyDrifted.Load(),
+		"socks_addr":              socksAddr,
+		"http_addr":               httpAddr,
+		"node_name":               nodeName,
+		"node_host":               nodeHost,
+		"node_port":               nodePort,
+		"sni":                     nodeSNI,
+		"sni_rtt_ms":              sniRTTMs,
+		"sni_rotating":            e.sniRotating.Load(),
+		"active_node":             activeIdx,
+		"nodes":                   nodes,
+		"node_groups":             nodeGroups,
+		"residential_nodes":       resNodes,
+		"active_residential":      activeRes,
+		"draining_nodes":          e.DrainingNodes(),
+		"config_load_err":         e.ConfigLoadError(),
+		"chain_proxy":             e.ChainProxy(),
+		"port_bindings":           e.PortBindingsStatus(),
 	}
 	if includeHistory {
 		out["history"] = histCopy

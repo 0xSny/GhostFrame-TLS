@@ -1343,6 +1343,104 @@ func TestDesktopDirectDialPrefersSystemDNSFallbackAndMultiIP(t *testing.T) {
 	_ = c2.Close()
 }
 
+func TestDesktopDirectDialSystemDNSTimeoutFallsBackAndTripsCooldown(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aerr := echoLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoPort := fmt.Sprintf("%d", echoLn.Addr().(*net.TCPAddr).Port)
+
+	origTimeout := desktopSystemDNSTimeout
+	origCooldown := desktopSystemDNSFallbackCooldown
+	desktopSystemDNSTimeout = 120 * time.Millisecond
+	desktopSystemDNSFallbackCooldown = 5 * time.Second
+	defer func() {
+		desktopSystemDNSTimeout = origTimeout
+		desktopSystemDNSFallbackCooldown = origCooldown
+	}()
+
+	restoreNAT64 := netbind.SetNAT64TestHooks(nil, nil, func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.IPv4(127, 0, 0, 1)}, nil
+	})
+	defer restoreNAT64()
+
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	eng.SetDirectDNSBypass(false)
+
+	var sysCalls atomic.Int32
+	eng.fakeIPLookupMu.Lock()
+	eng.systemLookupIPFn = func(ctx context.Context, _ string, _ string) ([]net.IP, error) {
+		sysCalls.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	eng.fakeIPLookupMu.Unlock()
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel1()
+	t0 := time.Now()
+	c1, err := eng.DirectDialContext(ctx1, "tcp", net.JoinHostPort("www.baidu.com", echoPort))
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("expected fallback dial to succeed after system DNS timeout, got: %v", err)
+	}
+	_ = c1.Close()
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected fast fallback (<2s), took %v", elapsed)
+	}
+	if got := sysCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 system DNS call on first dial, got %d", got)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel2()
+	c2, err := eng.DirectDialContext(ctx2, "tcp", net.JoinHostPort("www.qq.com", echoPort))
+	if err != nil {
+		t.Fatalf("expected cooldown fallback dial to succeed, got: %v", err)
+	}
+	_ = c2.Close()
+	if got := sysCalls.Load(); got != 1 {
+		t.Fatalf("expected cooldown to skip system DNS on second dial, got %d calls", got)
+	}
+
+	// External cancelled parent context must NOT trip system DNS cooldown.
+	eng2, err := NewEngine(filepath.Join(t.TempDir(), "cfg2.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	eng2.SetDirectDNSBypass(false)
+	eng2.fakeIPLookupMu.Lock()
+	eng2.systemLookupIPFn = func(ctx context.Context, _ string, _ string) ([]net.IP, error) {
+		return nil, ctx.Err()
+	}
+	eng2.fakeIPLookupMu.Unlock()
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = eng2.DirectDialContext(cancelledCtx, "tcp", net.JoinHostPort("cancelled.example.cn", echoPort))
+	if got := eng2.sysDNSFailUntil.Load(); got != 0 {
+		t.Fatalf("expected cancelled parent ctx not to trip sysDNSFailUntil cooldown, got %d", got)
+	}
+}
+
 func TestWindowsProxyOverrideAndNoSysProxyEnv(t *testing.T) {
 	for _, want := range []string{"[::1]", "169.254.*", "172.16.*", "172.20.*", "172.31.*", "192.168.*", "<local>"} {
 		if !strings.Contains(WindowsProxyOverride, want) {

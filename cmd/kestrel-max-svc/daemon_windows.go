@@ -397,9 +397,9 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 		},
 	})
 	if err != nil {
-		wintun.TeardownAdapterConfig(netState)
 		sess.Close()
 		adapter.Close()
+		wintun.TeardownAdapterConfig(netState)
 		d.setLastErr(err.Error())
 		return err
 	}
@@ -464,8 +464,8 @@ func (d *serviceDaemon) stopTUNLocked() {
 	close(rt.stopPump)
 	rt.session.Close()
 	rt.bridge.Close()
-	rt.teardown()
 	rt.adapter.Close()
+	rt.teardown()
 }
 
 func (d *serviceDaemon) watchdogLoop() {
