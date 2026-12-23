@@ -577,6 +577,60 @@ func TestInvokeActionAndMultiNodeRuntimeSnapshot(t *testing.T) {
 		t.Fatalf("POST /_ksl/action set_custom_rules failed: code=%d body=%s", code, string(body))
 	}
 
+	// Verify residential_sync preserves client UUID ID mapping on live activation & ping.
+	syncPayload := `{
+		"action": "residential_sync",
+		"payload": {
+			"nodes": [
+				{
+					"id": "res-uuid-alpha",
+					"name": "AlphaISP",
+					"protocol": "socks5",
+					"host": "203.0.113.10",
+					"port": 1080,
+					"username": "u1",
+					"password": "alpha-secret-password",
+					"front_node_idx": 0
+				},
+				{
+					"id": "res-uuid-beta",
+					"name": "LiveISP",
+					"protocol": "socks5",
+					"host": "203.0.113.11",
+					"port": 1080,
+					"username": "u2",
+					"password": "beta-secret-password",
+					"front_node_idx": 1
+				}
+			],
+			"active": "res-uuid-beta"
+		}
+	}`
+	code, _, body = handleLocalMgmt("POST", "/_ksl/action", hdr, []byte(syncPayload))
+	if code != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("POST /_ksl/action residential_sync activate failed: code=%d body=%s", code, string(body))
+	}
+	stAfterSync := GetStatusJSON()
+	if !strings.Contains(stAfterSync, `"chain_active":true`) || !strings.Contains(stAfterSync, `203.0.113.11:1080`) {
+		t.Fatalf("expected active chain 203.0.113.11:1080 after residential_sync, got: %s", stAfterSync)
+	}
+	for _, secret := range []string{"alpha-secret-password", "beta-secret-password"} {
+		if strings.Contains(stAfterSync, secret) {
+			t.Fatalf("residential password %q leaked in status JSON: %s", secret, stAfterSync)
+		}
+	}
+	rpRaw := InvokeAction("residential_ping", `{"id":"res-uuid-beta"}`)
+	if !strings.Contains(rpRaw, `"id":"res-uuid-beta"`) || strings.Contains(rpRaw, "家宽节点不存在") {
+		t.Fatalf("residential_ping failed to resolve UUID ID res-uuid-beta: %s", rpRaw)
+	}
+	code, _, body = handleLocalMgmt("POST", "/_ksl/action", hdr, []byte(`{"action":"residential_sync","payload":{"nodes":[],"active":""}}`))
+	if code != http.StatusOK {
+		t.Fatalf("POST /_ksl/action residential_sync deactivate failed: code=%d body=%s", code, string(body))
+	}
+	if stOff := GetStatusJSON(); !strings.Contains(stOff, `"chain_active":false`) {
+		t.Fatalf("expected chain_active=false after residential_sync deactivate, got: %s", stOff)
+	}
+
 	// Verify traffic_stats & traffic_reset work both online and offline.
 	if ts := InvokeAction("traffic_stats", "{}"); !strings.Contains(ts, `"ok":true`) || !strings.Contains(ts, `"daily"`) {
 		t.Fatalf("online traffic_stats failed: %s", ts)

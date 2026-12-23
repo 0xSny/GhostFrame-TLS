@@ -290,6 +290,17 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 	mgmtToken = tok
 	mu.Unlock()
 
+	resetResidentialIDMap()
+	if len(cfg.ResidentialNodes) > 0 {
+		seed := make(map[string]string, len(cfg.ResidentialNodes))
+		for _, rn := range cfg.ResidentialNodes {
+			if id := strings.TrimSpace(rn.ID); id != "" {
+				seed[id] = id
+			}
+		}
+		updateResidentialIDMap(seed)
+	}
+
 	var savedWriter TunPacketWriter
 	var savedMTU int
 	if oldEngine != nil {
@@ -567,6 +578,7 @@ func StopEngine() error {
 	stopReconnectLoopLocked()
 	stopMemScrubberLocked()
 	mu.Unlock()
+	resetResidentialIDMap()
 
 	if eng != nil {
 		eng.Close()

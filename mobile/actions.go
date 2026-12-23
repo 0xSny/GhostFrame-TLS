@@ -18,6 +18,35 @@ import (
 
 const defaultOmniSignSourceURL = "https://github.com/0xSny/Ghost/releases/latest/download/source.json"
 
+var (
+	resIDMapMu       sync.RWMutex
+	resExternalIDMap = map[string]string{}
+)
+
+func resetResidentialIDMap() {
+	resIDMapMu.Lock()
+	resExternalIDMap = map[string]string{}
+	resIDMapMu.Unlock()
+}
+
+func updateResidentialIDMap(m map[string]string) {
+	resIDMapMu.Lock()
+	resExternalIDMap = make(map[string]string, len(m))
+	for k, v := range m {
+		if k != "" && v != "" {
+			resExternalIDMap[k] = v
+		}
+	}
+	resIDMapMu.Unlock()
+}
+
+func lookupResidentialMappedID(id string) string {
+	resIDMapMu.RLock()
+	mapped := resExternalIDMap[id]
+	resIDMapMu.RUnlock()
+	return mapped
+}
+
 // InvokeAction executes an in-place hot action against the active mobile Engine
 // (or offline helper action when disconnected) and returns a JSON envelope {"ok":bool,"data":...,"error":string}.
 func InvokeAction(action, payload string) string {
@@ -340,23 +369,35 @@ func invokeActionImpl(action, payload string) (any, error) {
 		}
 
 		// Import / update desired nodes and map caller ID -> engine ID.
-		idMap := make(map[string]string, len(req.Nodes))
-		for _, rn := range req.Nodes {
+		idMap := make(map[string]string, len(req.Nodes)*4)
+		for i, rn := range req.Nodes {
 			rn2 := rn
 			if err := rn2.NormalizeAndValidate(); err != nil {
 				continue
+			}
+			if i > 0 {
+				time.Sleep(time.Microsecond)
 			}
 			saved, ierr := eng.ImportResidentialURI(rn2.FormatURI(), rn2.FrontNodeIdx)
 			if ierr != nil {
 				continue
 			}
 			_, _ = eng.SetResidentialFrontNode(saved.ID, rn2.FrontNodeIdx)
-			idMap[rn.ID] = saved.ID
+			if extID := strings.TrimSpace(rn.ID); extID != "" {
+				idMap[extID] = saved.ID
+			}
 			idMap[saved.ID] = saved.ID
+			if rn2.Name != "" {
+				idMap[rn2.Name] = saved.ID
+			}
+			idMap[fmt.Sprintf("%s:%d", rn2.Host, rn2.Port)] = saved.ID
 		}
+		updateResidentialIDMap(idMap)
 		if activeWanted != "" {
 			if mapped, ok := idMap[activeWanted]; ok {
 				activeTargetID = mapped
+			} else {
+				activeTargetID = resolveResidentialTarget(eng, activeWanted, "", "", 0, "")
 			}
 		}
 		frontIdx, needSwitch, err := eng.ActivateResidentialNode(activeTargetID)
@@ -376,47 +417,84 @@ func invokeActionImpl(action, payload string) (any, error) {
 
 	case "residential_ping":
 		var req struct {
-			ID string `json:"id"`
+			ID       string `json:"id"`
+			Protocol string `json:"protocol"`
+			Host     string `json:"host"`
+			Port     int    `json:"port"`
+			Username string `json:"username"`
 		}
 		if err := decodeActionPayload(payload, &req); err != nil {
 			return nil, err
 		}
-		targetID := resolveResidentialID(eng, req.ID)
+		targetID := resolveResidentialTarget(eng, req.ID, req.Protocol, req.Host, req.Port, req.Username)
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		return eng.PingResidentialNode(ctx, targetID), nil
+		res := eng.PingResidentialNode(ctx, targetID)
+		if extID := strings.TrimSpace(req.ID); extID != "" {
+			res.ID = extID
+		}
+		return res, nil
 
 	case "residential_check":
 		var req struct {
-			ID string `json:"id"`
+			ID       string `json:"id"`
+			Protocol string `json:"protocol"`
+			Host     string `json:"host"`
+			Port     int    `json:"port"`
+			Username string `json:"username"`
 		}
 		if err := decodeActionPayload(payload, &req); err != nil {
 			return nil, err
 		}
-		targetID := resolveResidentialID(eng, req.ID)
+		targetID := resolveResidentialTarget(eng, req.ID, req.Protocol, req.Host, req.Port, req.Username)
 		ctx, cancel := context.WithTimeout(context.Background(), 22*time.Second)
 		defer cancel()
-		return eng.CheckResidentialNode(ctx, targetID), nil
+		res := eng.CheckResidentialNode(ctx, targetID)
+		if extID := strings.TrimSpace(req.ID); extID != "" {
+			res.ID = extID
+		}
+		return res, nil
 
 	default:
 		return nil, fmt.Errorf("mobile: unknown action %q", action)
 	}
 }
 
-func resolveResidentialID(eng *client.Engine, id string) string {
+func resolveResidentialTarget(eng *client.Engine, id, proto, host string, port int, username string) string {
 	want := strings.TrimSpace(id)
-	if want == "" {
-		return ""
-	}
 	list, _ := eng.ResidentialNodes()
-	for _, rn := range list {
-		if rn.ID == want {
-			return rn.ID
+	if want != "" {
+		for _, rn := range list {
+			if rn.ID == want {
+				return rn.ID
+			}
+		}
+		if mapped := lookupResidentialMappedID(want); mapped != "" {
+			for _, rn := range list {
+				if rn.ID == mapped {
+					return rn.ID
+				}
+			}
 		}
 	}
-	for _, rn := range list {
-		if rn.Name == want || fmt.Sprintf("%s:%d", rn.Host, rn.Port) == want {
-			return rn.ID
+	wantHost := strings.TrimSpace(strings.Trim(host, "[]"))
+	wantProto := strings.ToLower(strings.TrimSpace(proto))
+	if wantProto == "" || wantProto == "socks" || wantProto == "socks5h" {
+		wantProto = "socks5"
+	}
+	wantUser := strings.TrimSpace(username)
+	if wantHost != "" && port > 0 {
+		for _, rn := range list {
+			if strings.EqualFold(rn.Host, wantHost) && rn.Port == port && rn.Protocol == wantProto && rn.Username == wantUser {
+				return rn.ID
+			}
+		}
+	}
+	if want != "" {
+		for _, rn := range list {
+			if rn.Name == want || fmt.Sprintf("%s:%d", rn.Host, rn.Port) == want {
+				return rn.ID
+			}
 		}
 	}
 	return want

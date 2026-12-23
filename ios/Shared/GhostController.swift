@@ -762,6 +762,9 @@ final class GhostAppViewModel: ObservableObject {
     func setResidentialFrontNode(id: String, frontNodeID: String) {
         guard let idx = residentialNodes.firstIndex(where: { $0.id == id }) else { return }
         residentialNodes[idx].frontNodeID = frontNodeID
+        if id == activeResidentialID {
+            syncSelectedNodeToPinnedFrontIfNeeded(for: residentialNodes[idx])
+        }
         savePreferences()
         syncResidentialToRunningEngine()
         showToast("前置节点已更新")
@@ -770,6 +773,9 @@ final class GhostAppViewModel: ObservableObject {
     func activateResidentialNode(_ id: String) {
         let nextID = (activeResidentialID == id) ? "" : id
         activeResidentialID = nextID
+        if let rn = residentialNodes.first(where: { $0.id == nextID }) {
+            syncSelectedNodeToPinnedFrontIfNeeded(for: rn)
+        }
         savePreferences()
         syncResidentialToRunningEngine()
         if nextID.isEmpty {
@@ -779,12 +785,32 @@ final class GhostAppViewModel: ObservableObject {
         }
     }
 
+    private func syncSelectedNodeToPinnedFrontIfNeeded(for rn: GhostResidentialNode) {
+        guard !rn.frontNodeID.isEmpty,
+              let frontNode = nodes.first(where: { $0.id == rn.frontNodeID }),
+              selectedNodeID != frontNode.id else { return }
+        selectedNodeID = frontNode.id
+        beginProgrammaticSync {
+            transportMode = GhostTransportMode(fromRaw: frontNode.transport)
+            hopRangeText = frontNode.hopRange
+            upMbpsText = "\(frontNode.upMbps)"
+            downMbpsText = "\(frontNode.downMbps)"
+        }
+    }
+
     func pingResidentialNode(_ id: String) {
         guard isConnected else {
             showToast("请先连接安全隧道后再测速家宽")
             return
         }
-        sendAction("residential_ping", payload: ["id": id], timeout: 10.0) { [weak self] result in
+        var payload: [String: Any] = ["id": id]
+        if let rn = residentialNodes.first(where: { $0.id == id }) {
+            payload["protocol"] = rn.protocolType
+            payload["host"] = rn.host
+            payload["port"] = rn.port
+            payload["username"] = rn.username
+        }
+        sendAction("residential_ping", payload: payload, timeout: 10.0) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .success(let raw):
@@ -806,7 +832,14 @@ final class GhostAppViewModel: ObservableObject {
         guard !checkingResIDs.contains(id) else { return }
         checkingResIDs.insert(id)
         showToast("正在执行 5 源家宽纯净度体检...")
-        sendAction("residential_check", payload: ["id": id], timeout: 25.0) { [weak self] result in
+        var payload: [String: Any] = ["id": id]
+        if let rn = residentialNodes.first(where: { $0.id == id }) {
+            payload["protocol"] = rn.protocolType
+            payload["host"] = rn.host
+            payload["port"] = rn.port
+            payload["username"] = rn.username
+        }
+        sendAction("residential_check", payload: payload, timeout: 25.0) { [weak self] result in
             guard let self = self else { return }
             self.checkingResIDs.remove(id)
             switch result {
@@ -862,10 +895,9 @@ final class GhostAppViewModel: ObservableObject {
                 "front_node_idx": frontIdx
             ]
         }
-        let activeName = activeResidentialNode?.displayName ?? ""
         let payload: [String: Any] = [
             "nodes": wires,
-            "active": activeResidentialID.isEmpty ? "" : activeName
+            "active": activeResidentialID
         ]
         sendAction("residential_sync", payload: payload, timeout: 10.0) { [weak self] _ in
             self?.syncProviderPrefs()
