@@ -62,74 +62,229 @@ private enum NodeGroupSelection: Hashable {
     case custom(String)
 }
 
+private enum ConsoleActiveSheet: Identifiable {
+    case importNode
+    case qrScanner
+    case diagnostic
+    case addResidential
+    case editResidential(GhostResidentialNode)
+    case residentialCheck(GhostResidentialCheckResult)
+    case qrShare(GhostNode)
+    case assignGroup(GhostNode)
+
+    var id: String {
+        switch self {
+        case .importNode: return "importNode"
+        case .qrScanner: return "qrScanner"
+        case .diagnostic: return "diagnostic"
+        case .addResidential: return "addResidential"
+        case .editResidential(let item): return "editRes-\(item.id)"
+        case .residentialCheck(let res): return "resCheck-\(res.id)"
+        case .qrShare(let node): return "qrShare-\(node.id)"
+        case .assignGroup(let node): return "assignGroup-\(node.id)"
+        }
+    }
+}
+
+private enum ConsoleHelpers {
+    @MainActor
+    static func dynamicVersionText(for viewModel: GhostAppViewModel) -> String {
+        let v = viewModel.status.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? GhostStatusSnapshot.bundleVersionLabel : v
+    }
+
+    @MainActor
+    static func statusColor(for viewModel: GhostAppViewModel) -> Color {
+        if viewModel.isConnected { return KestrelPalette.emerald }
+        if viewModel.isTransitioning { return KestrelPalette.amber }
+        if !viewModel.errorBanner.isEmpty { return KestrelPalette.crimson }
+        return KestrelPalette.textSecondary
+    }
+
+    @MainActor
+    static func primaryButtonColor(for viewModel: GhostAppViewModel) -> Color {
+        if viewModel.isConnected { return KestrelPalette.crimson }
+        if viewModel.isTransitioning { return KestrelPalette.amber }
+        return KestrelPalette.brand
+    }
+
+    @MainActor
+    static func primaryButtonTitle(for viewModel: GhostAppViewModel) -> String {
+        if viewModel.isConnected { return "断开安全隧道" }
+        if viewModel.isTransitioning { return "正在建立通道... (点击取消)" }
+        return "连接 Kestrel"
+    }
+
+    @MainActor
+    static func rttText(for viewModel: GhostAppViewModel) -> String {
+        let ms = viewModel.status.srttMs > 0 ? viewModel.status.srttMs : viewModel.status.pingMs
+        return ms > 0 ? "\(ms)ms" : "--"
+    }
+
+    @MainActor
+    static func activeTransportText(for viewModel: GhostAppViewModel) -> String {
+        if !viewModel.status.activeTransport.isEmpty {
+            return viewModel.status.activeTransport.uppercased()
+        }
+        return viewModel.transportMode.rawValue.uppercased()
+    }
+
+    @MainActor
+    static func hopPortsText(for viewModel: GhostAppViewModel) -> String {
+        let nonZero = viewModel.status.rtcPorts.filter { $0 > 0 }
+        if !nonZero.isEmpty {
+            return nonZero.map(String.init).joined(separator: "/")
+        }
+        if viewModel.status.rtcPort > 0 {
+            return ":\(String(viewModel.status.rtcPort))"
+        }
+        return "--"
+    }
+
+    static func routeActionColor(_ action: String) -> Color {
+        switch action.lowercased() {
+        case "direct": return KestrelPalette.emerald
+        case "reject": return KestrelPalette.crimson
+        case "chain": return KestrelPalette.amber
+        default: return KestrelPalette.brand
+        }
+    }
+
+    static func logColor(for msg: String) -> Color {
+        let lower = msg.lowercased()
+        if lower.contains("error") || lower.contains("fail") || lower.contains("timeout") || lower.contains("rejected") {
+            return KestrelPalette.crimson
+        }
+        if lower.contains("connected") || lower.contains("rekey") || lower.contains("hopped") {
+            return KestrelPalette.emerald
+        }
+        return KestrelPalette.textPrimary
+    }
+
+    static func portBindingStateLabel(config: GhostPortBindingConfig, live: GhostPortBindingStatus?) -> String {
+        if !config.enabled { return "已停用 · 全局直通" }
+        guard let live = live else { return "待机 · 全局直通 (HTTP/SOCKS5)" }
+        switch live.state {
+        case "connected":
+            let rtt = live.rttMs > 0 ? " · \(live.rttMs)ms" : ""
+            let tr = live.activeTransport.isEmpty ? "" : " · \(live.activeTransport.uppercased())"
+            return "已连通\(tr)\(rtt) · 全局"
+        case "connecting": return "连接中..."
+        case "error": return live.lastErr.isEmpty ? "连接失败" : "失败: \(live.lastErr)"
+        default: return "待机 · 全局直通 (HTTP/SOCKS5)"
+        }
+    }
+
+    static func portBindingStateColor(config: GhostPortBindingConfig, live: GhostPortBindingStatus?) -> Color {
+        if !config.enabled { return KestrelPalette.textSecondary }
+        guard let live = live else { return KestrelPalette.textSecondary }
+        switch live.state {
+        case "connected": return KestrelPalette.emerald
+        case "connecting": return KestrelPalette.amber
+        case "error": return KestrelPalette.crimson
+        default: return KestrelPalette.textSecondary
+        }
+    }
+
+    static func renderQRCodeImage(from text: String) -> UIImage? {
+        guard let data = text.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let ctx = CIContext()
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+// MARK: - Root Shell View (Shallow Generic Tree)
+
 struct ConsoleView: View {
     @ObservedObject var viewModel: GhostAppViewModel
 
     @State private var selectedTab: ConsoleMainTab = .console
     @State private var routeLogSegment: RouteLogSegment = .routes
-    @State private var trafficStatsTab: TrafficStatsTab = .daily
     @State private var nodeFilter: NodeGroupSelection = .all
 
-    @State private var showImportSheet = false
-    @State private var showQRScanner = false
-    @State private var showDiagnosticSheet = false
+    @State private var activeSheet: ConsoleActiveSheet? = nil
+    @State private var importURIText = ""
     @State private var showAddGroupAlert = false
     @State private var newGroupName = ""
-    @State private var showAddResSheet = false
-    @State private var resURIDraft = ""
-    @State private var resNameDraft = ""
-    @State private var editingResNode: GhostResidentialNode? = nil
-    @State private var resCheckModal: GhostResidentialCheckResult? = nil
-    @State private var qrShareNode: GhostNode? = nil
     @State private var quotaNode: GhostNode? = nil
     @State private var quotaDraftText = ""
-    @State private var groupAssignNode: GhostNode? = nil
 
-    @State private var newPortBindPortText: String = ""
-    @State private var newPortBindNodeID: String = ""
-    @State private var newPortBindRemark: String = ""
-    @State private var importURIText = ""
-    @State private var renamingNodeID: String?
-    @State private var renameDraftText = ""
-    @State private var pulseBreath = false
+    private var currentCustomGroupName: String {
+        if case .custom(let g) = nodeFilter { return g }
+        return ""
+    }
 
     var body: some View {
         ZStack {
             KestrelPalette.background.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, 10)
-                    .background(KestrelPalette.card)
-                    .overlay(
-                        Rectangle()
-                            .frame(height: 1)
-                            .foregroundColor(KestrelPalette.border),
-                        alignment: .bottom
-                    )
+                ConsoleTopBarView(
+                    viewModel: viewModel,
+                    onTapScan: { activeSheet = .qrScanner },
+                    onTapImport: openImportSheetWithClipboardCheck
+                )
 
                 TabView(selection: $selectedTab) {
-                    consoleTab
-                        .tabItem {
-                            Label("控制台", systemImage: "bolt.horizontal.circle.fill")
+                    ConsoleTabView(
+                        viewModel: viewModel,
+                        onSelectNodesTab: { selectedTab = .nodes },
+                        onOpenTrafficStats: {
+                            routeLogSegment = .stats
+                            selectedTab = .routingAndLogs
+                            viewModel.refreshTrafficStats()
                         }
-                        .tag(ConsoleMainTab.console)
+                    )
+                    .tabItem {
+                        Label("控制台", systemImage: "bolt.horizontal.circle.fill")
+                    }
+                    .tag(ConsoleMainTab.console)
 
-                    nodesTab
-                        .tabItem {
-                            Label("节点", systemImage: "server.rack")
+                    NodesTabView(
+                        viewModel: viewModel,
+                        nodeFilter: $nodeFilter,
+                        onSwitchToConsole: { selectedTab = .console },
+                        onTapScan: { activeSheet = .qrScanner },
+                        onTapImport: openImportSheetWithClipboardCheck,
+                        onTapAddGroup: {
+                            newGroupName = ""
+                            showAddGroupAlert = true
+                        },
+                        onTapAddResidential: { activeSheet = .addResidential },
+                        onEditResidential: { activeSheet = .editResidential($0) },
+                        onShowResidentialCheck: { activeSheet = .residentialCheck($0) },
+                        onShareQR: { activeSheet = .qrShare($0) },
+                        onAssignGroup: { activeSheet = .assignGroup($0) },
+                        onEditQuota: { node in
+                            quotaNode = node
+                            quotaDraftText = node.monthlyQuotaGB > 0 ? String(format: "%g", node.monthlyQuotaGB) : ""
                         }
-                        .tag(ConsoleMainTab.nodes)
+                    )
+                    .tabItem {
+                        Label("节点", systemImage: "server.rack")
+                    }
+                    .tag(ConsoleMainTab.nodes)
 
-                    routingAndLogsTab
-                        .tabItem {
-                            Label("流量与分流", systemImage: "list.bullet.rectangle")
+                    RoutingAndLogsTabView(
+                        viewModel: viewModel,
+                        routeLogSegment: $routeLogSegment,
+                        onTapDiagnostic: {
+                            viewModel.refreshDiagnostic()
+                            activeSheet = .diagnostic
                         }
-                        .tag(ConsoleMainTab.routingAndLogs)
+                    )
+                    .tabItem {
+                        Label("流量与分流", systemImage: "list.bullet.rectangle")
+                    }
+                    .tag(ConsoleMainTab.routingAndLogs)
 
-                    settingsTab
+                    SettingsTabView(viewModel: viewModel)
                         .tabItem {
                             Label("设置", systemImage: "slider.horizontal.3")
                         }
@@ -139,58 +294,28 @@ struct ConsoleView: View {
             }
 
             if !viewModel.toastMessage.isEmpty {
-                VStack {
-                    Spacer()
-                    toastOverlay(viewModel.toastMessage)
-                        .padding(.bottom, 64)
-                }
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(false)
-                .transition(.opacity)
+                ConsoleToastOverlayView(message: viewModel.toastMessage)
             }
         }
         .preferredColorScheme(.light)
-        .onAppear {
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                pulseBreath = true
-            }
-        }
-        .sheet(isPresented: $showImportSheet) {
-            importNodeSheet
-        }
-        .sheet(isPresented: $showQRScanner) {
-            QRScannerSheetView { scanned in
-                showQRScanner = false
-                if viewModel.importLink(scanned, targetGroup: currentCustomGroupName) {
-                    importURIText = ""
-                    showImportSheet = false
-                } else {
+        .sheet(item: $activeSheet) { sheet in
+            ConsoleSheetRouterView(
+                sheet: sheet,
+                viewModel: viewModel,
+                importURIText: $importURIText,
+                currentCustomGroupName: currentCustomGroupName,
+                onDismiss: { activeSheet = nil },
+                onPresentImportAfterScanFailure: { scanned in
                     importURIText = scanned
-                    showImportSheet = true
+                    activeSheet = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        activeSheet = .importNode
+                    }
                 }
-            }
-            .preferredColorScheme(.dark)
-        }
-        .sheet(isPresented: $showDiagnosticSheet) {
-            diagnosticSheet
-        }
-        .sheet(isPresented: $showAddResSheet) {
-            addOrEditResidentialSheet(editing: nil)
-        }
-        .sheet(item: $editingResNode) { item in
-            addOrEditResidentialSheet(editing: item)
-        }
-        .sheet(item: $resCheckModal) { res in
-            residentialCheckSheet(res)
-        }
-        .sheet(item: $qrShareNode) { node in
-            qrShareSheet(node)
-        }
-        .sheet(item: $groupAssignNode) { node in
-            assignGroupSheet(node)
+            )
         }
         .sheet(item: $viewModel.tunnelErrorReport) { report in
-            tunnelErrorSheet(report)
+            TunnelErrorSheetView(report: report, viewModel: viewModel)
         }
         .alert("新建分组", isPresented: $showAddGroupAlert) {
             TextField("分组名称 (如 HK / US)", text: $newGroupName)
@@ -222,20 +347,34 @@ struct ConsoleView: View {
         }
     }
 
-    private var currentCustomGroupName: String {
-        if case .custom(let g) = nodeFilter { return g }
-        return ""
+    private func openImportSheetWithClipboardCheck() {
+        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+           clip.hasPrefix("ksl") || clip.hasPrefix("gft") {
+            importURIText = clip
+        }
+        activeSheet = .importNode
     }
+}
 
-    // MARK: - Top Bar
+// MARK: - Top Bar & Toast
 
-    private var topBar: some View {
+private struct ConsoleTopBarView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onTapScan: () -> Void
+    let onTapImport: () -> Void
+
+    @State private var pulseBreath = false
+
+    var body: some View {
+        let statusColor = ConsoleHelpers.statusColor(for: viewModel)
+        let activePulse = (viewModel.isConnected || viewModel.isTransitioning) && pulseBreath
+
         HStack(spacing: 10) {
             Circle()
                 .fill(statusColor)
                 .frame(width: 10, height: 10)
-                .scaleEffect((viewModel.isConnected || viewModel.isTransitioning) && pulseBreath ? 1.22 : 1.0)
-                .opacity((viewModel.isConnected || viewModel.isTransitioning) && pulseBreath ? 0.72 : 1.0)
+                .scaleEffect(activePulse ? 1.22 : 1.0)
+                .opacity(activePulse ? 0.72 : 1.0)
 
             Text("Kestrel")
                 .font(.system(size: 20, weight: .bold, design: .rounded))
@@ -249,7 +388,7 @@ struct ConsoleView: View {
                 .background(KestrelPalette.brand.opacity(0.10))
                 .cornerRadius(6)
 
-            Text(dynamicVersionText)
+            Text(ConsoleHelpers.dynamicVersionText(for: viewModel))
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .monospacedDigit()
                 .foregroundColor(KestrelPalette.textSecondary)
@@ -257,7 +396,7 @@ struct ConsoleView: View {
 
             Spacer()
 
-            Button(action: { showQRScanner = true }) {
+            Button(action: onTapScan) {
                 Image(systemName: "qrcode.viewfinder")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(KestrelPalette.textPrimary)
@@ -267,7 +406,7 @@ struct ConsoleView: View {
                     .cornerRadius(9)
             }
 
-            Button(action: openImportSheetWithClipboardCheck) {
+            Button(action: onTapImport) {
                 HStack(spacing: 4) {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .bold))
@@ -281,28 +420,86 @@ struct ConsoleView: View {
                 .cornerRadius(9)
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+        .background(KestrelPalette.card)
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundColor(KestrelPalette.border),
+            alignment: .bottom
+        )
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+                pulseBreath = true
+            }
+        }
     }
+}
 
-    // MARK: - Tab 1: 控制台
+private struct ConsoleToastOverlayView: View {
+    let message: String
 
-    private var consoleTab: some View {
+    var body: some View {
+        VStack {
+            Spacer()
+            Text(message)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(KestrelPalette.textPrimary)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(KestrelPalette.card.opacity(0.97))
+                .overlay(RoundedRectangle(cornerRadius: 20).stroke(KestrelPalette.brand.opacity(0.6), lineWidth: 1))
+                .cornerRadius(20)
+                .shadow(color: Color.black.opacity(0.10), radius: 10, x: 0, y: 4)
+                .padding(.bottom, 64)
+        }
+        .frame(maxWidth: .infinity)
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+}
+
+// MARK: - Tab 1: 控制台
+
+private struct ConsoleTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onSelectNodesTab: () -> Void
+    let onOpenTrafficStats: () -> Void
+
+    var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                connectionHeroCard
+                ConnectionHeroCardView(
+                    viewModel: viewModel,
+                    onSelectNodesTab: onSelectNodesTab
+                )
                 if !viewModel.status.drainingNodes.isEmpty {
-                    drainingBannerCard
+                    DrainingBannerCardView(viewModel: viewModel)
                 }
-                trafficNumericCard
-                quickModeCard
-                telemetryGrid
+                TrafficNumericCardView(
+                    viewModel: viewModel,
+                    onOpenTrafficStats: onOpenTrafficStats
+                )
+                QuickModeCardView(viewModel: viewModel)
+                TelemetryGridView(viewModel: viewModel)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
         }
         .background(KestrelPalette.background)
     }
+}
 
-    private var connectionHeroCard: some View {
+private struct ConnectionHeroCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onSelectNodesTab: () -> Void
+
+    var body: some View {
+        let primaryColor = ConsoleHelpers.primaryButtonColor(for: viewModel)
+        let statusColor = ConsoleHelpers.statusColor(for: viewModel)
+
         VStack(spacing: 12) {
             HStack(spacing: 8) {
                 Button(action: { viewModel.switchAdjacentNode(delta: -1) }) {
@@ -316,7 +513,7 @@ struct ConsoleView: View {
                 }
                 .disabled(viewModel.nodes.count <= 1)
 
-                Button(action: { selectedTab = .nodes }) {
+                Button(action: onSelectNodesTab) {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 3) {
                             if let node = viewModel.activeNode {
@@ -396,15 +593,15 @@ struct ConsoleView: View {
                         Image(systemName: viewModel.isConnected ? "stop.circle.fill" : "bolt.fill")
                             .font(.system(size: 18, weight: .bold))
                     }
-                    Text(primaryButtonTitle)
+                    Text(ConsoleHelpers.primaryButtonTitle(for: viewModel))
                         .font(.system(size: 16, weight: .bold))
                 }
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)
-                .background(primaryButtonColor)
+                .background(primaryColor)
                 .cornerRadius(12)
-                .shadow(color: primaryButtonColor.opacity(0.24), radius: 8, x: 0, y: 4)
+                .shadow(color: primaryColor.opacity(0.24), radius: 8, x: 0, y: 4)
             }
 
             if viewModel.isConnected {
@@ -479,10 +676,14 @@ struct ConsoleView: View {
         }
         .kestrelCard()
     }
+}
 
-    private var drainingBannerCard: some View {
+private struct DrainingBannerCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         let totalStreams = viewModel.status.drainingNodes.reduce(0) { $0 + $1.activeStreams }
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             Image(systemName: "arrow.left.arrow.right.circle.fill")
                 .foregroundColor(KestrelPalette.amber)
             VStack(alignment: .leading, spacing: 2) {
@@ -509,8 +710,13 @@ struct ConsoleView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(KestrelPalette.amber.opacity(0.30), lineWidth: 1))
         .cornerRadius(12)
     }
+}
 
-    private var trafficNumericCard: some View {
+private struct TrafficNumericCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onOpenTrafficStats: () -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("实时流量统计")
@@ -524,46 +730,47 @@ struct ConsoleView: View {
             }
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                numericTrafficCell(
+                NumericTrafficCellView(
                     label: "实时上行速率",
                     value: "↑ \(GhostByteFormatter.formatRate(viewModel.status.upBps))",
                     accent: KestrelPalette.brand
                 )
-                numericTrafficCell(
+                NumericTrafficCellView(
                     label: "实时下行速率",
                     value: "↓ \(GhostByteFormatter.formatRate(viewModel.status.downBps))",
                     accent: KestrelPalette.emerald
                 )
-                numericTrafficCell(
+                NumericTrafficCellView(
                     label: "本次上行",
                     value: GhostByteFormatter.formatBytes(viewModel.status.totalUp),
                     accent: KestrelPalette.textPrimary
                 )
-                numericTrafficCell(
+                NumericTrafficCellView(
                     label: "本次下行",
                     value: GhostByteFormatter.formatBytes(viewModel.status.totalDown),
                     accent: KestrelPalette.textPrimary
                 )
             }
 
-            Button(action: {
-                routeLogSegment = .stats
-                selectedTab = .routingAndLogs
-                viewModel.refreshTrafficStats()
-            }) {
+            Button(action: onOpenTrafficStats) {
                 HStack(spacing: 6) {
-                    overviewPill(title: "今日", bytes: viewModel.status.trafficOverview.today.total)
-                    overviewPill(title: "本周", bytes: viewModel.status.trafficOverview.week.total)
-                    overviewPill(title: "本月", bytes: viewModel.status.trafficOverview.month.total)
-                    overviewPill(title: "累计", bytes: viewModel.status.trafficOverview.allTime.total)
+                    OverviewPillView(title: "今日", bytes: viewModel.status.trafficOverview.today.total)
+                    OverviewPillView(title: "本周", bytes: viewModel.status.trafficOverview.week.total)
+                    OverviewPillView(title: "本月", bytes: viewModel.status.trafficOverview.month.total)
+                    OverviewPillView(title: "累计", bytes: viewModel.status.trafficOverview.allTime.total)
                 }
             }
             .buttonStyle(.plain)
         }
         .kestrelCard()
     }
+}
 
-    private func overviewPill(title: String, bytes: UInt64) -> some View {
+private struct OverviewPillView: View {
+    let title: String
+    let bytes: UInt64
+
+    var body: some View {
         VStack(spacing: 2) {
             Text(title)
                 .font(.system(size: 10))
@@ -581,8 +788,14 @@ struct ConsoleView: View {
         .background(KestrelPalette.cardAlt)
         .cornerRadius(7)
     }
+}
 
-    private func numericTrafficCell(label: String, value: String, accent: Color) -> some View {
+private struct NumericTrafficCellView: View {
+    let label: String
+    let value: String
+    let accent: Color
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
                 .font(.system(size: 11))
@@ -600,8 +813,12 @@ struct ConsoleView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(KestrelPalette.border, lineWidth: 1))
         .cornerRadius(10)
     }
+}
 
-    private var quickModeCard: some View {
+private struct QuickModeCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("运行模式")
@@ -662,27 +879,57 @@ struct ConsoleView: View {
         .kestrelCard()
     }
 
-    private var telemetryGrid: some View {
+    private func openInShadowrocket() {
+        let deepLink = viewModel.buildShadowrocketURLString()
+        guard let url = URL(string: deepLink) else {
+            viewModel.showToast("生成 Shadowrocket 链接失败")
+            return
+        }
+        UIApplication.shared.open(url) { success in
+            if !success {
+                UIPasteboard.general.string = deepLink
+                viewModel.showToast("未检测到 Shadowrocket，已复制节点导入链接")
+            } else {
+                viewModel.showToast("已拉起 Shadowrocket 导入本地节点")
+            }
+        }
+    }
+
+    private func copyBypassRule() {
+        let rule = viewModel.buildBypassRuleString()
+        if rule.isEmpty {
+            viewModel.showToast("请先导入并选择一个节点")
+            return
+        }
+        UIPasteboard.general.string = rule
+        viewModel.showToast("已复制：\(rule)")
+    }
+}
+
+private struct TelemetryGridView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-            telemetryTile(
+            TelemetryTileView(
                 title: "延迟 · 协议",
-                value: "\(rttText) · \(activeTransportText)",
+                value: "\(ConsoleHelpers.rttText(for: viewModel)) · \(ConsoleHelpers.activeTransportText(for: viewModel))",
                 subtitle: String(format: "丢包 %.1f%% · FEC %llu", viewModel.status.lossPct, viewModel.status.fecRecovered),
                 accent: KestrelPalette.brand
             )
-            telemetryTile(
+            TelemetryTileView(
                 title: "通道端口 · 跃迁",
-                value: "\(hopPortsText)  H\(viewModel.status.hopCount)/R\(viewModel.status.rekeyCount)",
+                value: "\(ConsoleHelpers.hopPortsText(for: viewModel))  H\(viewModel.status.hopCount)/R\(viewModel.status.rekeyCount)",
                 subtitle: viewModel.status.hopState.isEmpty ? "等待跃迁探测" : viewModel.status.hopState,
                 accent: KestrelPalette.emerald
             )
-            telemetryTile(
+            TelemetryTileView(
                 title: "物理网卡 · 绑定",
                 value: viewModel.status.physicalIface.isEmpty ? "自动探测" : viewModel.status.physicalIface,
                 subtitle: viewModel.status.netbindEnabled ? "IP_BOUND_IF 已启用" : "系统默认路由",
                 accent: viewModel.status.netbindEnabled ? KestrelPalette.emerald : KestrelPalette.amber
             )
-            telemetryTile(
+            TelemetryTileView(
                 title: "扩展内存",
                 value: String(format: "%.1f / 50 MB", viewModel.status.memAllocMB),
                 subtitle: viewModel.status.lowMemMode ? "LowMem 守护中" : "标准模式",
@@ -695,7 +942,7 @@ struct ConsoleView: View {
                         viewModel.rotateActiveSNI()
                     }
                 }) {
-                    telemetryTile(
+                    TelemetryTileView(
                         title: "伪装 SNI (点按更换)",
                         value: sniMs > 0 ? "\(sniMs) ms" : "--",
                         subtitle: viewModel.status.sni,
@@ -706,8 +953,15 @@ struct ConsoleView: View {
             }
         }
     }
+}
 
-    private func telemetryTile(title: String, value: String, subtitle: String, accent: Color) -> some View {
+private struct TelemetryTileView: View {
+    let title: String
+    let value: String
+    let subtitle: String
+    let accent: Color
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
@@ -728,8 +982,26 @@ struct ConsoleView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .kestrelCard()
     }
+}
 
-    // MARK: - Tab 2: 节点矩阵 (分组 + 测速 + 配额 + 家宽)
+// MARK: - Tab 2: 节点矩阵 (分组 + 测速 + 配额 + 家宽)
+
+private struct NodesTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    @Binding var nodeFilter: NodeGroupSelection
+    let onSwitchToConsole: () -> Void
+    let onTapScan: () -> Void
+    let onTapImport: () -> Void
+    let onTapAddGroup: () -> Void
+    let onTapAddResidential: () -> Void
+    let onEditResidential: (GhostResidentialNode) -> Void
+    let onShowResidentialCheck: (GhostResidentialCheckResult) -> Void
+    let onShareQR: (GhostNode) -> Void
+    let onAssignGroup: (GhostNode) -> Void
+    let onEditQuota: (GhostNode) -> Void
+
+    @State private var renamingNodeID: String? = nil
+    @State private var renameDraftText = ""
 
     private var filteredNodes: [GhostNode] {
         switch nodeFilter {
@@ -742,20 +1014,19 @@ struct ConsoleView: View {
         }
     }
 
-    private var nodesTab: some View {
+    var body: some View {
         VStack(spacing: 10) {
-            // Group filter pill bar
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    groupChip(label: "全部 (\(viewModel.nodes.count))", active: nodeFilter == .all) {
+                    NodeGroupChipView(label: "全部 (\(viewModel.nodes.count))", active: nodeFilter == .all) {
                         nodeFilter = .all
                     }
-                    groupChip(label: "家宽 (\(viewModel.residentialNodes.count))", active: nodeFilter == .residential) {
+                    NodeGroupChipView(label: "家宽 (\(viewModel.residentialNodes.count))", active: nodeFilter == .residential) {
                         nodeFilter = .residential
                     }
                     ForEach(viewModel.nodeGroups, id: \.self) { g in
                         let cnt = viewModel.nodes.filter { $0.group == g }.count
-                        groupChip(label: "\(g) (\(cnt))", active: nodeFilter == .custom(g)) {
+                        NodeGroupChipView(label: "\(g) (\(cnt))", active: nodeFilter == .custom(g)) {
                             nodeFilter = .custom(g)
                         }
                         .contextMenu {
@@ -767,10 +1038,7 @@ struct ConsoleView: View {
                             }
                         }
                     }
-                    Button(action: {
-                        newGroupName = ""
-                        showAddGroupAlert = true
-                    }) {
+                    Button(action: onTapAddGroup) {
                         HStack(spacing: 3) {
                             Image(systemName: "plus")
                             Text("分组")
@@ -787,14 +1055,9 @@ struct ConsoleView: View {
             }
             .padding(.top, 10)
 
-            // Action toolbar
             HStack(spacing: 8) {
                 if nodeFilter == .residential {
-                    Button(action: {
-                        resURIDraft = ""
-                        resNameDraft = ""
-                        showAddResSheet = true
-                    }) {
+                    Button(action: onTapAddResidential) {
                         Label("添加家宽", systemImage: "plus.circle.fill")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.white)
@@ -838,7 +1101,7 @@ struct ConsoleView: View {
                     }
                     .disabled(viewModel.isPingingAll || viewModel.nodes.isEmpty)
 
-                    Button(action: openImportSheetWithClipboardCheck) {
+                    Button(action: onTapImport) {
                         Label("导入链接", systemImage: "plus")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(KestrelPalette.textPrimary)
@@ -856,17 +1119,34 @@ struct ConsoleView: View {
                 VStack(spacing: 12) {
                     if nodeFilter == .residential {
                         if viewModel.residentialNodes.isEmpty {
-                            emptyResidentialCard
+                            EmptyResidentialCardView()
                         } else {
                             ForEach(viewModel.residentialNodes) { rn in
-                                residentialRowCard(rn)
+                                ResidentialRowCardView(
+                                    rn: rn,
+                                    viewModel: viewModel,
+                                    onEdit: { onEditResidential(rn) },
+                                    onShowCheck: onShowResidentialCheck
+                                )
                             }
                         }
                     } else if filteredNodes.isEmpty {
-                        emptyNodesCard
+                        EmptyNodesCardView(
+                            onTapScan: onTapScan,
+                            onTapImport: onTapImport
+                        )
                     } else {
                         ForEach(filteredNodes) { node in
-                            nodeRowCard(node)
+                            NodeRowCardView(
+                                node: node,
+                                viewModel: viewModel,
+                                renamingNodeID: $renamingNodeID,
+                                renameDraftText: $renameDraftText,
+                                onSwitchToConsole: onSwitchToConsole,
+                                onShareQR: { onShareQR(node) },
+                                onAssignGroup: { onAssignGroup(node) },
+                                onEditQuota: { onEditQuota(node) }
+                            )
                         }
                     }
                 }
@@ -876,8 +1156,14 @@ struct ConsoleView: View {
         }
         .background(KestrelPalette.background)
     }
+}
 
-    private func groupChip(label: String, active: Bool, action: @escaping () -> Void) -> some View {
+private struct NodeGroupChipView: View {
+    let label: String
+    let active: Bool
+    let action: () -> Void
+
+    var body: some View {
         Button(action: action) {
             Text(label)
                 .font(.system(size: 12, weight: active ? .bold : .medium))
@@ -889,8 +1175,13 @@ struct ConsoleView: View {
                 .cornerRadius(16)
         }
     }
+}
 
-    private var emptyNodesCard: some View {
+private struct EmptyNodesCardView: View {
+    let onTapScan: () -> Void
+    let onTapImport: () -> Void
+
+    var body: some View {
         VStack(spacing: 14) {
             Image(systemName: "antenna.radiowaves.left.and.right")
                 .font(.system(size: 34))
@@ -903,7 +1194,7 @@ struct ConsoleView: View {
                 .foregroundColor(KestrelPalette.textSecondary)
                 .multilineTextAlignment(.center)
             HStack(spacing: 10) {
-                Button(action: { showQRScanner = true }) {
+                Button(action: onTapScan) {
                     Label("扫码导入", systemImage: "qrcode.viewfinder")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(.white)
@@ -912,7 +1203,7 @@ struct ConsoleView: View {
                         .background(KestrelPalette.brand)
                         .cornerRadius(10)
                 }
-                Button(action: openImportSheetWithClipboardCheck) {
+                Button(action: onTapImport) {
                     Label("粘贴链接", systemImage: "doc.on.clipboard")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(KestrelPalette.textPrimary)
@@ -927,8 +1218,10 @@ struct ConsoleView: View {
         .padding(.vertical, 20)
         .kestrelCard()
     }
+}
 
-    private var emptyResidentialCard: some View {
+private struct EmptyResidentialCardView: View {
+    var body: some View {
         VStack(spacing: 12) {
             Image(systemName: "house.fill")
                 .font(.system(size: 32))
@@ -945,14 +1238,25 @@ struct ConsoleView: View {
         .frame(maxWidth: .infinity)
         .kestrelCard()
     }
+}
 
-    private func nodeRowCard(_ node: GhostNode) -> some View {
+private struct NodeRowCardView: View {
+    let node: GhostNode
+    @ObservedObject var viewModel: GhostAppViewModel
+    @Binding var renamingNodeID: String?
+    @Binding var renameDraftText: String
+    let onSwitchToConsole: () -> Void
+    let onShareQR: () -> Void
+    let onAssignGroup: () -> Void
+    let onEditQuota: () -> Void
+
+    var body: some View {
         let isSelected = (viewModel.activeNode?.id == node.id)
         let lat = viewModel.nodeLatencies[node.id]
         let usedBytes = viewModel.nodeMonthUsedBytes(for: node)
         let quotaBytes = node.monthlyQuotaGB > 0 ? UInt64(node.monthlyQuotaGB * 1024 * 1024 * 1024) : 0
 
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             if renamingNodeID == node.id {
                 HStack(spacing: 8) {
                     TextField("输入新节点名称", text: $renameDraftText)
@@ -985,7 +1289,7 @@ struct ConsoleView: View {
                 HStack(alignment: .center, spacing: 8) {
                     Button(action: {
                         viewModel.selectNode(node)
-                        selectedTab = .console
+                        onSwitchToConsole()
                     }) {
                         HStack(spacing: 9) {
                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -1028,10 +1332,18 @@ struct ConsoleView: View {
                     }
                     .buttonStyle(.plain)
 
-                    // Latency badge / single ping button
                     Button(action: { viewModel.pingSingleNode(node) }) {
-                        let label = lat == nil ? "测速" : (lat!.ok ? "\(lat!.rttMs)ms" : "超时")
-                        let col = lat == nil ? KestrelPalette.textSecondary : (lat!.ok ? (lat!.rttMs <= 120 ? KestrelPalette.emerald : (lat!.rttMs <= 260 ? KestrelPalette.amber : KestrelPalette.crimson)) : KestrelPalette.crimson)
+                        let label: String = {
+                            guard let lat = lat else { return "测速" }
+                            return lat.ok ? "\(lat.rttMs)ms" : "超时"
+                        }()
+                        let col: Color = {
+                            guard let lat = lat else { return KestrelPalette.textSecondary }
+                            if !lat.ok { return KestrelPalette.crimson }
+                            if lat.rttMs <= 120 { return KestrelPalette.emerald }
+                            if lat.rttMs <= 260 { return KestrelPalette.amber }
+                            return KestrelPalette.crimson
+                        }()
                         Text(label)
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
                             .monospacedDigit()
@@ -1049,9 +1361,7 @@ struct ConsoleView: View {
                         } label: {
                             Label("复制 ksl4:// 链接", systemImage: "doc.on.doc")
                         }
-                        Button {
-                            qrShareNode = node
-                        } label: {
+                        Button(action: onShareQR) {
                             Label("分享二维码", systemImage: "qrcode")
                         }
                         Button {
@@ -1060,15 +1370,10 @@ struct ConsoleView: View {
                         } label: {
                             Label("重命名", systemImage: "pencil")
                         }
-                        Button {
-                            groupAssignNode = node
-                        } label: {
+                        Button(action: onAssignGroup) {
                             Label("设置分组", systemImage: "folder")
                         }
-                        Button {
-                            quotaNode = node
-                            quotaDraftText = node.monthlyQuotaGB > 0 ? String(format: "%g", node.monthlyQuotaGB) : ""
-                        } label: {
+                        Button(action: onEditQuota) {
                             Label("设置月流量配额", systemImage: "chart.bar")
                         }
                         Divider()
@@ -1124,8 +1429,15 @@ struct ConsoleView: View {
         .cornerRadius(13)
         .shadow(color: Color.black.opacity(0.03), radius: 5, x: 0, y: 2)
     }
+}
 
-    private func residentialRowCard(_ rn: GhostResidentialNode) -> some View {
+private struct ResidentialRowCardView: View {
+    let rn: GhostResidentialNode
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onEdit: () -> Void
+    let onShowCheck: (GhostResidentialCheckResult) -> Void
+
+    var body: some View {
         let isActive = (viewModel.activeResidentialID == rn.id)
         let ping = viewModel.resLatencies[rn.id]
         let check = viewModel.resChecks[rn.id]
@@ -1134,7 +1446,7 @@ struct ConsoleView: View {
             ? "跟随当前节点"
             : (viewModel.nodes.first(where: { $0.id == rn.frontNodeID })?.remark ?? "跟随当前节点")
 
-        return VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -1177,7 +1489,7 @@ struct ConsoleView: View {
             }
 
             if let check = check, check.ok {
-                Button(action: { resCheckModal = check }) {
+                Button(action: { onShowCheck(check) }) {
                     HStack(spacing: 6) {
                         Text("\(check.ipType) · 综合分 \(check.compositeScore)")
                             .font(.system(size: 11, weight: .bold))
@@ -1200,7 +1512,11 @@ struct ConsoleView: View {
 
             HStack(spacing: 6) {
                 Button(action: { viewModel.pingResidentialNode(rn.id) }) {
-                    Text(ping == nil ? "测速" : (ping!.ok ? "\(ping!.rttMs)ms" : "超时"))
+                    let pingLabel: String = {
+                        guard let ping = ping else { return "测速" }
+                        return ping.ok ? "\(ping.rttMs)ms" : "超时"
+                    }()
+                    Text(pingLabel)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(KestrelPalette.brand)
                         .padding(.horizontal, 9)
@@ -1242,11 +1558,7 @@ struct ConsoleView: View {
                 Spacer()
 
                 Menu {
-                    Button {
-                        resNameDraft = rn.name
-                        resURIDraft = rn.formattedURI()
-                        editingResNode = rn
-                    } label: {
+                    Button(action: onEdit) {
                         Label("编辑", systemImage: "pencil")
                     }
                     Button {
@@ -1257,7 +1569,7 @@ struct ConsoleView: View {
                     }
                     if let c = check, c.ok {
                         Button {
-                            resCheckModal = c
+                            onShowCheck(c)
                         } label: {
                             Label("查看体检详情", systemImage: "checkmark.shield")
                         }
@@ -1286,10 +1598,18 @@ struct ConsoleView: View {
         )
         .cornerRadius(13)
     }
+}
 
-    // MARK: - Tab 3: 流量与分流 (5 子视图)
+// MARK: - Tab 3: 流量与分流 (5 子视图)
 
-    private var routingAndLogsTab: some View {
+private struct RoutingAndLogsTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    @Binding var routeLogSegment: RouteLogSegment
+    let onTapDiagnostic: () -> Void
+
+    @State private var trafficStatsTab: TrafficStatsTab = .daily
+
+    var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 Picker("视图切换", selection: $routeLogSegment) {
@@ -1304,10 +1624,7 @@ struct ConsoleView: View {
                     }
                 }
 
-                Button(action: {
-                    viewModel.refreshDiagnostic()
-                    showDiagnosticSheet = true
-                }) {
+                Button(action: onTapDiagnostic) {
                     Image(systemName: "stethoscope")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(KestrelPalette.brand)
@@ -1324,15 +1641,15 @@ struct ConsoleView: View {
                 VStack(spacing: 10) {
                     switch routeLogSegment {
                     case .streams:
-                        liveStreamsView
+                        LiveStreamsTabView(viewModel: viewModel)
                     case .routes:
-                        recentRoutesView
+                        RecentRoutesTabView(viewModel: viewModel)
                     case .stats:
-                        trafficStatsView
+                        TrafficStatsTabView(viewModel: viewModel, trafficStatsTab: $trafficStatsTab)
                     case .topUploads:
-                        topUploadsView
+                        TopUploadsTabView(viewModel: viewModel)
                     case .logs:
-                        runtimeLogsView
+                        RuntimeLogsTabView(viewModel: viewModel)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1341,8 +1658,12 @@ struct ConsoleView: View {
         }
         .background(KestrelPalette.background)
     }
+}
 
-    private var liveStreamsView: some View {
+private struct LiveStreamsTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             let items = viewModel.status.liveStreams
             if items.isEmpty {
@@ -1353,6 +1674,7 @@ struct ConsoleView: View {
                     .kestrelCard()
             } else {
                 ForEach(items) { st in
+                    let actColor = ConsoleHelpers.routeActionColor(st.action)
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(st.target)
@@ -1362,10 +1684,10 @@ struct ConsoleView: View {
                             HStack(spacing: 6) {
                                 Text(st.action.uppercased())
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .foregroundColor(routeActionColor(st.action))
+                                    .foregroundColor(actColor)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
-                                    .background(routeActionColor(st.action).opacity(0.10))
+                                    .background(actColor.opacity(0.10))
                                     .cornerRadius(4)
                                 Text("\(st.source) · \(GhostByteFormatter.formatDuration(st.durationS))")
                                     .font(.system(size: 10, design: .monospaced))
@@ -1390,13 +1712,40 @@ struct ConsoleView: View {
             }
         }
     }
+}
 
-    private var recentRoutesView: some View {
+private struct HitCounterBadgeView: View {
+    let title: String
+    let count: UInt64
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 11))
+                .foregroundColor(KestrelPalette.textSecondary)
+            Text("\(count)")
+                .font(.system(size: 16, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(KestrelPalette.card)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(KestrelPalette.border, lineWidth: 1))
+        .cornerRadius(10)
+    }
+}
+
+private struct RecentRoutesTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                hitCounterBadge(title: "直连命中", count: viewModel.ruleStats.directHits, accent: KestrelPalette.emerald)
-                hitCounterBadge(title: "代理命中", count: viewModel.ruleStats.proxyHits, accent: KestrelPalette.brand)
-                hitCounterBadge(title: "拦截", count: viewModel.ruleStats.rejectHits, accent: KestrelPalette.crimson)
+                HitCounterBadgeView(title: "直连命中", count: viewModel.ruleStats.directHits, accent: KestrelPalette.emerald)
+                HitCounterBadgeView(title: "代理命中", count: viewModel.ruleStats.proxyHits, accent: KestrelPalette.brand)
+                HitCounterBadgeView(title: "拦截", count: viewModel.ruleStats.rejectHits, accent: KestrelPalette.crimson)
             }
 
             let items = viewModel.status.recentRoutes
@@ -1408,14 +1757,15 @@ struct ConsoleView: View {
                     .kestrelCard()
             } else {
                 ForEach(items) { item in
+                    let actColor = ConsoleHelpers.routeActionColor(item.action)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .center, spacing: 8) {
                             Text(item.action.uppercased())
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundColor(routeActionColor(item.action))
+                                .foregroundColor(actColor)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .background(routeActionColor(item.action).opacity(0.10))
+                                .background(actColor.opacity(0.10))
                                 .cornerRadius(4)
                             Text(item.target.isEmpty ? item.host : item.target)
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
@@ -1465,14 +1815,19 @@ struct ConsoleView: View {
             }
         }
     }
+}
 
-    private var trafficStatsView: some View {
+private struct TrafficStatsTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    @Binding var trafficStatsTab: TrafficStatsTab
+
+    var body: some View {
         VStack(spacing: 10) {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                numericTrafficCell(label: "今日合计", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.today.total), accent: KestrelPalette.brand)
-                numericTrafficCell(label: "本周合计", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.week.total), accent: KestrelPalette.emerald)
-                numericTrafficCell(label: "本月合计", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.month.total), accent: KestrelPalette.textPrimary)
-                numericTrafficCell(label: "累计总流量", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.allTime.total), accent: KestrelPalette.textPrimary)
+                NumericTrafficCellView(label: "今日合计", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.today.total), accent: KestrelPalette.brand)
+                NumericTrafficCellView(label: "本周合计", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.week.total), accent: KestrelPalette.emerald)
+                NumericTrafficCellView(label: "本月合计", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.month.total), accent: KestrelPalette.textPrimary)
+                NumericTrafficCellView(label: "累计总流量", value: GhostByteFormatter.formatBytes(viewModel.trafficStats.allTime.total), accent: KestrelPalette.textPrimary)
             }
 
             HStack(spacing: 8) {
@@ -1503,11 +1858,11 @@ struct ConsoleView: View {
             VStack(spacing: 6) {
                 switch trafficStatsTab {
                 case .daily:
-                    periodBucketRows(viewModel.trafficStats.daily)
+                    PeriodBucketRowsView(buckets: viewModel.trafficStats.daily)
                 case .weekly:
-                    periodBucketRows(viewModel.trafficStats.weekly)
+                    PeriodBucketRowsView(buckets: viewModel.trafficStats.weekly)
                 case .monthly:
-                    periodBucketRows(viewModel.trafficStats.monthly)
+                    PeriodBucketRowsView(buckets: viewModel.trafficStats.monthly)
                 case .nodes:
                     let rows = viewModel.trafficStats.nodesMonth
                     if rows.isEmpty {
@@ -1536,9 +1891,12 @@ struct ConsoleView: View {
             .kestrelCard()
         }
     }
+}
 
-    @ViewBuilder
-    private func periodBucketRows(_ buckets: [GhostTrafficPeriodBucket]) -> some View {
+private struct PeriodBucketRowsView: View {
+    let buckets: [GhostTrafficPeriodBucket]
+
+    var body: some View {
         let nonEmpty = buckets.filter { $0.total > 0 }
         let display = nonEmpty.isEmpty ? Array(buckets.prefix(7)) : nonEmpty
         if display.isEmpty {
@@ -1564,8 +1922,12 @@ struct ConsoleView: View {
             }
         }
     }
+}
 
-    private var topUploadsView: some View {
+private struct TopUploadsTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             let items = viewModel.status.topUploads
             if items.isEmpty {
@@ -1615,25 +1977,12 @@ struct ConsoleView: View {
             }
         }
     }
+}
 
-    private func hitCounterBadge(title: String, count: UInt64, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundColor(KestrelPalette.textSecondary)
-            Text("\(count)")
-                .font(.system(size: 16, weight: .bold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(accent)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(KestrelPalette.card)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(KestrelPalette.border, lineWidth: 1))
-        .cornerRadius(10)
-    }
+private struct RuntimeLogsTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
 
-    private var runtimeLogsView: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("运行日志 (\(viewModel.combinedLogs.count))")
@@ -1672,7 +2021,7 @@ struct ConsoleView: View {
                                 .foregroundColor(KestrelPalette.textSecondary)
                             Text(item.message)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(logColor(for: item.message))
+                                .foregroundColor(ConsoleHelpers.logColor(for: item.message))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
@@ -1681,361 +2030,479 @@ struct ConsoleView: View {
             .kestrelCard()
         }
     }
+}
 
-    // MARK: - Tab 4: 设置
+// MARK: - Tab 4: 设置
 
-    private var settingsTab: some View {
+private struct SettingsTabView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                // High availability & leak guards
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("高可用与防泄露")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(KestrelPalette.textPrimary)
-
-                    Toggle(isOn: Binding(
-                        get: { viewModel.autoFailover },
-                        set: { viewModel.setAutoFailover($0) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("节点自动故障转移")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(KestrelPalette.textPrimary)
-                            Text("当前节点失联 15s 自动测速切换至最快备用节点。")
-                                .font(.system(size: 11))
-                                .foregroundColor(KestrelPalette.textSecondary)
-                        }
-                    }
-                    .tint(KestrelPalette.brand)
-
-                    Toggle(isOn: Binding(
-                        get: { viewModel.blockStunBypass },
-                        set: { viewModel.setBlockStunBypass($0) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("STUN / WebRTC 防泄露")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(KestrelPalette.textPrimary)
-                            Text("强制 STUN/TURN 流量走代理，避免真实 IP 泄露。")
-                                .font(.system(size: 11))
-                                .foregroundColor(KestrelPalette.textSecondary)
-                        }
-                    }
-                    .tint(KestrelPalette.brand)
-
-                    Toggle(isOn: Binding(
-                        get: { viewModel.enableIPv6 },
-                        set: { viewModel.setEnableIPv6($0) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("开启 IPv6 双栈分流")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(KestrelPalette.textPrimary)
-                            Text("关闭时 AAAA 立即返回 NODATA 防泄露；纯 IPv6 蜂窝仍自动走 NAT64。")
-                                .font(.system(size: 11))
-                                .foregroundColor(KestrelPalette.textSecondary)
-                        }
-                    }
-                    .tint(KestrelPalette.brand)
-                }
-                .kestrelCard()
-
-                // Bandwidth, HopRange & Ports
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("带宽限速、端口跃迁与本地端口")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(KestrelPalette.textPrimary)
-
-                    HStack(spacing: 10) {
-                        labeledNumberField(title: "上行限速 (Mbps, 0=自动)", text: $viewModel.upMbpsText)
-                        labeledNumberField(title: "下行限速 (Mbps, 0=自动)", text: $viewModel.downMbpsText)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("UDP 端口跃迁范围 (如 20000-32000)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(KestrelPalette.textSecondary)
-                        TextField("留空关闭跃迁", text: $viewModel.hopRangeText)
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundColor(KestrelPalette.textPrimary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 9)
-                            .background(KestrelPalette.cardAlt)
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(KestrelPalette.border, lineWidth: 1))
-                            .cornerRadius(8)
-                    }
-
-                    HStack(spacing: 10) {
-                        labeledNumberField(title: "SOCKS5 本地端口", text: $viewModel.socksPortText)
-                        labeledNumberField(title: "HTTP 本地端口", text: $viewModel.httpPortText)
-                    }
-
-                    Button(action: { viewModel.applySettings() }) {
-                        Text("保存并热应用参数")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(KestrelPalette.brand)
-                            .cornerRadius(10)
-                    }
-                }
-                .kestrelCard()
-
-                // Ruleset
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("离线 KSLR 规则库")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(KestrelPalette.textPrimary)
-                        Spacer()
-                        Text(viewModel.ruleStats.rulesetVersion)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(KestrelPalette.brand)
-                    }
-
-                    Text("内置域名 \(viewModel.ruleStats.builtinDomains) 条 · CIDR \(viewModel.ruleStats.builtinCidrs) 条 · 自定义 \(viewModel.ruleStats.customRules) 条 · 来源: \(viewModel.ruleStats.rulesSource)")
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundColor(KestrelPalette.textSecondary)
-
-                    Button(action: { viewModel.updateRuleBundle() }) {
-                        HStack(spacing: 8) {
-                            if viewModel.isUpdatingRules {
-                                ProgressView()
-                                    .progressViewStyle(CircularProgressViewStyle(tint: KestrelPalette.brand))
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 13, weight: .semibold))
-                            }
-                            Text(viewModel.isUpdatingRules ? "正在更新规则库..." : "更新分流规则库")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        .foregroundColor(KestrelPalette.brand)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(KestrelPalette.brand.opacity(0.09))
-                        .cornerRadius(9)
-                    }
-                    .disabled(viewModel.isUpdatingRules)
-                }
-                .kestrelCard()
-
-                // Custom rules
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("自定义规则 (Clash / Surge 格式)")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(KestrelPalette.textPrimary)
-                    Text("每行一条，例如：DOMAIN-SUFFIX,baidu.com,DIRECT 或 IP-CIDR,1.1.1.1/32,PROXY")
-                        .font(.system(size: 11))
-                        .foregroundColor(KestrelPalette.textSecondary)
-
-                    TextEditor(text: $viewModel.customRulesText)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(KestrelPalette.textPrimary)
-                        .frame(minHeight: 100)
-                        .padding(8)
-                        .background(KestrelPalette.cardAlt)
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(KestrelPalette.border, lineWidth: 1))
-                        .cornerRadius(9)
-
-                    Button(action: { viewModel.applySettings() }) {
-                        Text("保存自定义规则")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(KestrelPalette.brand)
-                            .cornerRadius(10)
-                    }
-                }
-                .kestrelCard()
-
-                // Multi-port bindings
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("多端口节点映射（独立端口 · 全局直通）")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(KestrelPalette.textPrimary)
-                    Text("同一端口同时支持 HTTP 与 SOCKS5，接入该端口的流量全部全局走对应节点。")
-                        .font(.system(size: 11))
-                        .foregroundColor(KestrelPalette.textSecondary)
-
-                    if viewModel.nodes.isEmpty {
-                        Text("请先导入至少一个节点")
-                            .font(.system(size: 12))
-                            .foregroundColor(KestrelPalette.textSecondary)
-                    } else {
-                        let effectiveNodeID = viewModel.nodes.contains(where: { $0.id == newPortBindNodeID })
-                            ? newPortBindNodeID
-                            : (viewModel.nodes.first?.id ?? "")
-
-                        HStack(spacing: 8) {
-                            TextField("端口 如 7894", text: $newPortBindPortText)
-                                .textFieldStyle(.plain)
-                                .keyboardType(.numberPad)
-                                .font(.system(size: 13, design: .monospaced))
-                                .frame(width: 96)
-                                .padding(8)
-                                .background(KestrelPalette.cardAlt)
-                                .cornerRadius(8)
-
-                            Picker("节点", selection: Binding(
-                                get: { effectiveNodeID },
-                                set: { newPortBindNodeID = $0 }
-                            )) {
-                                ForEach(viewModel.nodes) { node in
-                                    Text(node.remark).tag(node.id)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(KestrelPalette.cardAlt)
-                            .cornerRadius(8)
-
-                            Button("添加") {
-                                if viewModel.addOrUpdatePortBinding(
-                                    portText: newPortBindPortText,
-                                    nodeID: effectiveNodeID,
-                                    remark: newPortBindRemark
-                                ) {
-                                    newPortBindPortText = ""
-                                    newPortBindRemark = ""
-                                }
-                            }
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(KestrelPalette.brand)
-                            .cornerRadius(8)
-                        }
-
-                        if viewModel.portBindings.isEmpty {
-                            Text("暂无独立端口映射")
-                                .font(.system(size: 12))
-                                .foregroundColor(KestrelPalette.textSecondary)
-                                .padding(.vertical, 4)
-                        } else {
-                            ForEach(viewModel.portBindings) { b in
-                                let live = viewModel.status.portBindings.first(where: { $0.port == b.port })
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("127.0.0.1:\(b.port) → \(viewModel.nodeRemarkForPortBinding(b))")
-                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                            .foregroundColor(KestrelPalette.textPrimary)
-                                            .lineLimit(1)
-                                        Text(portBindingStateLabel(config: b, live: live))
-                                            .font(.system(size: 11))
-                                            .foregroundColor(portBindingStateColor(config: b, live: live))
-                                    }
-                                    Spacer()
-                                    Button(b.enabled ? "停用" : "启用") {
-                                        viewModel.togglePortBinding(port: b.port)
-                                    }
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(KestrelPalette.brand)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(KestrelPalette.brand.opacity(0.10))
-                                    .cornerRadius(6)
-
-                                    Button("删除") {
-                                        viewModel.removePortBinding(port: b.port)
-                                    }
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(KestrelPalette.crimson)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(KestrelPalette.crimson.opacity(0.10))
-                                    .cornerRadius(6)
-                                }
-                                .padding(8)
-                                .background(KestrelPalette.cardAlt)
-                                .cornerRadius(8)
-                            }
-                        }
-                    }
-                }
-                .kestrelCard()
-
-                // Version Update & OmniSign Source
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("版本更新与全能签源")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(KestrelPalette.textPrimary)
-
-                    HStack(spacing: 10) {
-                        Button(action: { viewModel.checkAppUpdate() }) {
-                            HStack(spacing: 6) {
-                                if viewModel.isCheckingUpdate {
-                                    ProgressView()
-                                        .progressViewStyle(CircularProgressViewStyle(tint: KestrelPalette.brand))
-                                        .scaleEffect(0.75)
-                                } else {
-                                    Image(systemName: "arrow.down.circle")
-                                }
-                                Text(viewModel.isCheckingUpdate ? "检查中..." : "检查新版本")
-                            }
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(KestrelPalette.brand)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(KestrelPalette.brand.opacity(0.09))
-                            .cornerRadius(8)
-                        }
-                        .disabled(viewModel.isCheckingUpdate)
-
-                        Button(action: {
-                            let srcURL = viewModel.updateInfo?.omniSignSourceURL ?? "https://github.com/0xSny/Ghost/releases/latest/download/source.json"
-                            UIPasteboard.general.string = srcURL
-                            viewModel.showToast("已复制全能签源订阅地址")
-                        }) {
-                            Label("复制软件源", systemImage: "doc.on.doc")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(KestrelPalette.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(KestrelPalette.cardAlt)
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(KestrelPalette.border, lineWidth: 1))
-                                .cornerRadius(8)
-                        }
-                    }
-
-                    if let info = viewModel.updateInfo {
-                        Text(info.hasUpdate
-                             ? "发现新版 \(info.tagName)（当前 \(info.currentVersion)），请在全能签下拉刷新软件源重签更新。"
-                             : "当前已是最新版本 (\(info.tagName))")
-                            .font(.system(size: 11))
-                            .foregroundColor(info.hasUpdate ? KestrelPalette.emerald : KestrelPalette.textSecondary)
-                    }
-
-                    Divider()
-                    Text("Kestrel Duo · \(dynamicVersionText)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(KestrelPalette.textPrimary)
-                    Text("Main Bundle: \(Bundle.main.bundleIdentifier ?? "-")")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(KestrelPalette.textSecondary)
-                        .lineLimit(1)
-                    Text("Tunnel Extension: \(viewModel.detectedExtensionBundleID)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(KestrelPalette.textSecondary)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .kestrelCard()
+                SettingsAvailabilityCardView(viewModel: viewModel)
+                SettingsNetworkParamsCardView(viewModel: viewModel)
+                SettingsRulesetCardView(viewModel: viewModel)
+                SettingsCustomRulesCardView(viewModel: viewModel)
+                SettingsPortBindingsCardView(viewModel: viewModel)
+                SettingsUpdateCardView(viewModel: viewModel)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
         }
         .background(KestrelPalette.background)
     }
+}
 
-    // MARK: - Sheets
+private struct SettingsAvailabilityCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
 
-    private var importNodeSheet: some View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("高可用与防泄露")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(KestrelPalette.textPrimary)
+
+            Toggle(isOn: Binding(
+                get: { viewModel.autoFailover },
+                set: { viewModel.setAutoFailover($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("节点自动故障转移")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(KestrelPalette.textPrimary)
+                    Text("当前节点失联 15s 自动测速切换至最快备用节点。")
+                        .font(.system(size: 11))
+                        .foregroundColor(KestrelPalette.textSecondary)
+                }
+            }
+            .tint(KestrelPalette.brand)
+
+            Toggle(isOn: Binding(
+                get: { viewModel.blockStunBypass },
+                set: { viewModel.setBlockStunBypass($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("STUN / WebRTC 防泄露")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(KestrelPalette.textPrimary)
+                    Text("强制 STUN/TURN 流量走代理，避免真实 IP 泄露。")
+                        .font(.system(size: 11))
+                        .foregroundColor(KestrelPalette.textSecondary)
+                }
+            }
+            .tint(KestrelPalette.brand)
+
+            Toggle(isOn: Binding(
+                get: { viewModel.enableIPv6 },
+                set: { viewModel.setEnableIPv6($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("开启 IPv6 双栈分流")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(KestrelPalette.textPrimary)
+                    Text("关闭时 AAAA 立即返回 NODATA 防泄露；纯 IPv6 蜂窝仍自动走 NAT64。")
+                        .font(.system(size: 11))
+                        .foregroundColor(KestrelPalette.textSecondary)
+                }
+            }
+            .tint(KestrelPalette.brand)
+        }
+        .kestrelCard()
+    }
+}
+
+private struct LabeledNumberFieldView: View {
+    let title: String
+    @Binding var text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(KestrelPalette.textSecondary)
+            TextField("", text: $text)
+                .keyboardType(.numberPad)
+                .font(.system(size: 14, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(KestrelPalette.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(KestrelPalette.cardAlt)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(KestrelPalette.border, lineWidth: 1))
+                .cornerRadius(8)
+        }
+    }
+}
+
+private struct SettingsNetworkParamsCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("带宽限速、端口跃迁与本地端口")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(KestrelPalette.textPrimary)
+
+            HStack(spacing: 10) {
+                LabeledNumberFieldView(title: "上行限速 (Mbps, 0=自动)", text: $viewModel.upMbpsText)
+                LabeledNumberFieldView(title: "下行限速 (Mbps, 0=自动)", text: $viewModel.downMbpsText)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("UDP 端口跃迁范围 (如 20000-32000)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(KestrelPalette.textSecondary)
+                TextField("留空关闭跃迁", text: $viewModel.hopRangeText)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundColor(KestrelPalette.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(KestrelPalette.cardAlt)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(KestrelPalette.border, lineWidth: 1))
+                    .cornerRadius(8)
+            }
+
+            HStack(spacing: 10) {
+                LabeledNumberFieldView(title: "SOCKS5 本地端口", text: $viewModel.socksPortText)
+                LabeledNumberFieldView(title: "HTTP 本地端口", text: $viewModel.httpPortText)
+            }
+
+            Button(action: { viewModel.applySettings() }) {
+                Text("保存并热应用参数")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(KestrelPalette.brand)
+                    .cornerRadius(10)
+            }
+        }
+        .kestrelCard()
+    }
+}
+
+private struct SettingsRulesetCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("离线 KSLR 规则库")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(KestrelPalette.textPrimary)
+                Spacer()
+                Text(viewModel.ruleStats.rulesetVersion)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(KestrelPalette.brand)
+            }
+
+            Text("内置域名 \(viewModel.ruleStats.builtinDomains) 条 · CIDR \(viewModel.ruleStats.builtinCidrs) 条 · 自定义 \(viewModel.ruleStats.customRules) 条 · 来源: \(viewModel.ruleStats.rulesSource)")
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundColor(KestrelPalette.textSecondary)
+
+            Button(action: { viewModel.updateRuleBundle() }) {
+                HStack(spacing: 8) {
+                    if viewModel.isUpdatingRules {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: KestrelPalette.brand))
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    Text(viewModel.isUpdatingRules ? "正在更新规则库..." : "更新分流规则库")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundColor(KestrelPalette.brand)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(KestrelPalette.brand.opacity(0.09))
+                .cornerRadius(9)
+            }
+            .disabled(viewModel.isUpdatingRules)
+        }
+        .kestrelCard()
+    }
+}
+
+private struct SettingsCustomRulesCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("自定义规则 (Clash / Surge 格式)")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(KestrelPalette.textPrimary)
+            Text("每行一条，例如：DOMAIN-SUFFIX,baidu.com,DIRECT 或 IP-CIDR,1.1.1.1/32,PROXY")
+                .font(.system(size: 11))
+                .foregroundColor(KestrelPalette.textSecondary)
+
+            TextEditor(text: $viewModel.customRulesText)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(KestrelPalette.textPrimary)
+                .frame(minHeight: 100)
+                .padding(8)
+                .background(KestrelPalette.cardAlt)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(KestrelPalette.border, lineWidth: 1))
+                .cornerRadius(9)
+
+            Button(action: { viewModel.applySettings() }) {
+                Text("保存自定义规则")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(KestrelPalette.brand)
+                    .cornerRadius(10)
+            }
+        }
+        .kestrelCard()
+    }
+}
+
+private struct SettingsPortBindingsCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    @State private var newPortBindPortText: String = ""
+    @State private var newPortBindNodeID: String = ""
+    @State private var newPortBindRemark: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("多端口节点映射（独立端口 · 全局直通）")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(KestrelPalette.textPrimary)
+            Text("同一端口同时支持 HTTP 与 SOCKS5，接入该端口的流量全部全局走对应节点。")
+                .font(.system(size: 11))
+                .foregroundColor(KestrelPalette.textSecondary)
+
+            if viewModel.nodes.isEmpty {
+                Text("请先导入至少一个节点")
+                    .font(.system(size: 12))
+                    .foregroundColor(KestrelPalette.textSecondary)
+            } else {
+                let effectiveNodeID = viewModel.nodes.contains(where: { $0.id == newPortBindNodeID })
+                    ? newPortBindNodeID
+                    : (viewModel.nodes.first?.id ?? "")
+
+                HStack(spacing: 8) {
+                    TextField("端口 如 7894", text: $newPortBindPortText)
+                        .textFieldStyle(.plain)
+                        .keyboardType(.numberPad)
+                        .font(.system(size: 13, design: .monospaced))
+                        .frame(width: 96)
+                        .padding(8)
+                        .background(KestrelPalette.cardAlt)
+                        .cornerRadius(8)
+
+                    Picker("节点", selection: Binding(
+                        get: { effectiveNodeID },
+                        set: { newPortBindNodeID = $0 }
+                    )) {
+                        ForEach(viewModel.nodes) { node in
+                            Text(node.remark).tag(node.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(KestrelPalette.cardAlt)
+                    .cornerRadius(8)
+
+                    Button("添加") {
+                        if viewModel.addOrUpdatePortBinding(
+                            portText: newPortBindPortText,
+                            nodeID: effectiveNodeID,
+                            remark: newPortBindRemark
+                        ) {
+                            newPortBindPortText = ""
+                            newPortBindRemark = ""
+                        }
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(KestrelPalette.brand)
+                    .cornerRadius(8)
+                }
+
+                if viewModel.portBindings.isEmpty {
+                    Text("暂无独立端口映射")
+                        .font(.system(size: 12))
+                        .foregroundColor(KestrelPalette.textSecondary)
+                        .padding(.vertical, 4)
+                } else {
+                    ForEach(viewModel.portBindings) { b in
+                        let live = viewModel.status.portBindings.first(where: { $0.port == b.port })
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("127.0.0.1:\(b.port) → \(viewModel.nodeRemarkForPortBinding(b))")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(KestrelPalette.textPrimary)
+                                    .lineLimit(1)
+                                Text(ConsoleHelpers.portBindingStateLabel(config: b, live: live))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(ConsoleHelpers.portBindingStateColor(config: b, live: live))
+                            }
+                            Spacer()
+                            Button(b.enabled ? "停用" : "启用") {
+                                viewModel.togglePortBinding(port: b.port)
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(KestrelPalette.brand)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(KestrelPalette.brand.opacity(0.10))
+                            .cornerRadius(6)
+
+                            Button("删除") {
+                                viewModel.removePortBinding(port: b.port)
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(KestrelPalette.crimson)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(KestrelPalette.crimson.opacity(0.10))
+                            .cornerRadius(6)
+                        }
+                        .padding(8)
+                        .background(KestrelPalette.cardAlt)
+                        .cornerRadius(8)
+                    }
+                }
+            }
+        }
+        .kestrelCard()
+    }
+}
+
+private struct SettingsUpdateCardView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("版本更新与全能签源")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(KestrelPalette.textPrimary)
+
+            HStack(spacing: 10) {
+                Button(action: { viewModel.checkAppUpdate() }) {
+                    HStack(spacing: 6) {
+                        if viewModel.isCheckingUpdate {
+                            ProgressView()
+                                .progressViewStyle(CircularProgressViewStyle(tint: KestrelPalette.brand))
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                        }
+                        Text(viewModel.isCheckingUpdate ? "检查中..." : "检查新版本")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(KestrelPalette.brand)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(KestrelPalette.brand.opacity(0.09))
+                    .cornerRadius(8)
+                }
+                .disabled(viewModel.isCheckingUpdate)
+
+                Button(action: {
+                    let srcURL = viewModel.updateInfo?.omniSignSourceURL ?? "https://github.com/0xSny/Ghost/releases/latest/download/source.json"
+                    UIPasteboard.general.string = srcURL
+                    viewModel.showToast("已复制全能签源订阅地址")
+                }) {
+                    Label("复制软件源", systemImage: "doc.on.doc")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(KestrelPalette.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(KestrelPalette.cardAlt)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(KestrelPalette.border, lineWidth: 1))
+                        .cornerRadius(8)
+                }
+            }
+
+            if let info = viewModel.updateInfo {
+                Text(info.hasUpdate
+                     ? "发现新版 \(info.tagName)（当前 \(info.currentVersion)），请在全能签下拉刷新软件源重签更新。"
+                     : "当前已是最新版本 (\(info.tagName))")
+                    .font(.system(size: 11))
+                    .foregroundColor(info.hasUpdate ? KestrelPalette.emerald : KestrelPalette.textSecondary)
+            }
+
+            Divider()
+            Text("Kestrel Duo · \(ConsoleHelpers.dynamicVersionText(for: viewModel))")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(KestrelPalette.textPrimary)
+            Text("Main Bundle: \(Bundle.main.bundleIdentifier ?? "-")")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(KestrelPalette.textSecondary)
+                .lineLimit(1)
+            Text("Tunnel Extension: \(viewModel.detectedExtensionBundleID)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(KestrelPalette.textSecondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .kestrelCard()
+    }
+}
+
+// MARK: - Sheet Router & Standalone Sheet Views
+
+private struct ConsoleSheetRouterView: View {
+    let sheet: ConsoleActiveSheet
+    @ObservedObject var viewModel: GhostAppViewModel
+    @Binding var importURIText: String
+    let currentCustomGroupName: String
+    let onDismiss: () -> Void
+    let onPresentImportAfterScanFailure: (String) -> Void
+
+    var body: some View {
+        switch sheet {
+        case .importNode:
+            ImportNodeSheetView(
+                viewModel: viewModel,
+                importURIText: $importURIText,
+                targetGroup: currentCustomGroupName,
+                onDismiss: onDismiss
+            )
+        case .qrScanner:
+            QRScannerSheetView { scanned in
+                if viewModel.importLink(scanned, targetGroup: currentCustomGroupName) {
+                    importURIText = ""
+                    onDismiss()
+                } else {
+                    onPresentImportAfterScanFailure(scanned)
+                }
+            }
+            .preferredColorScheme(.dark)
+        case .diagnostic:
+            DiagnosticSheetView(viewModel: viewModel, onDismiss: onDismiss)
+        case .addResidential:
+            AddOrEditResidentialSheetView(editing: nil, viewModel: viewModel, onDismiss: onDismiss)
+        case .editResidential(let item):
+            AddOrEditResidentialSheetView(editing: item, viewModel: viewModel, onDismiss: onDismiss)
+        case .residentialCheck(let res):
+            ResidentialCheckSheetView(res: res, viewModel: viewModel, onDismiss: onDismiss)
+        case .qrShare(let node):
+            QRShareSheetView(node: node, viewModel: viewModel, onDismiss: onDismiss)
+        case .assignGroup(let node):
+            AssignGroupSheetView(node: node, viewModel: viewModel, onDismiss: onDismiss)
+        }
+    }
+}
+
+private struct ImportNodeSheetView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    @Binding var importURIText: String
+    let targetGroup: String
+    let onDismiss: () -> Void
+
+    var body: some View {
         NavigationView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("粘贴 ksl4://、gft3://、gft2:// 或 gft:// 节点链接（支持多行批量导入）")
@@ -2066,9 +2533,9 @@ struct ConsoleView: View {
                     .cornerRadius(10)
 
                     Button("解析并导入") {
-                        if viewModel.importLink(importURIText, targetGroup: currentCustomGroupName) {
+                        if viewModel.importLink(importURIText, targetGroup: targetGroup) {
                             importURIText = ""
-                            showImportSheet = false
+                            onDismiss()
                         }
                     }
                     .font(.system(size: 13, weight: .bold))
@@ -2086,14 +2553,31 @@ struct ConsoleView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showImportSheet = false }
+                    Button("关闭", action: onDismiss)
                 }
             }
         }
         .preferredColorScheme(.light)
     }
+}
 
-    private func addOrEditResidentialSheet(editing: GhostResidentialNode?) -> some View {
+private struct AddOrEditResidentialSheetView: View {
+    let editing: GhostResidentialNode?
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onDismiss: () -> Void
+
+    @State private var nameDraft: String
+    @State private var uriDraft: String
+
+    init(editing: GhostResidentialNode?, viewModel: GhostAppViewModel, onDismiss: @escaping () -> Void) {
+        self.editing = editing
+        self.viewModel = viewModel
+        self.onDismiss = onDismiss
+        _nameDraft = State(initialValue: editing?.name ?? "")
+        _uriDraft = State(initialValue: editing?.formattedURI() ?? "")
+    }
+
+    var body: some View {
         NavigationView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("支持 socks5://user:pass@ip:port、http://、https:// 或 ip:port:user:pass")
@@ -2101,7 +2585,7 @@ struct ConsoleView: View {
                     .foregroundColor(KestrelPalette.textSecondary)
 
                 if editing != nil {
-                    TextField("备注名称", text: $resNameDraft)
+                    TextField("备注名称", text: $nameDraft)
                         .font(.system(size: 13))
                         .padding(10)
                         .background(KestrelPalette.card)
@@ -2109,7 +2593,7 @@ struct ConsoleView: View {
                         .cornerRadius(8)
                 }
 
-                TextEditor(text: $resURIDraft)
+                TextEditor(text: $uriDraft)
                     .font(.system(size: 12, design: .monospaced))
                     .frame(height: 120)
                     .padding(8)
@@ -2120,13 +2604,12 @@ struct ConsoleView: View {
                 Button(editing == nil ? "解析并添加" : "保存修改") {
                     let ok: Bool
                     if let ed = editing {
-                        ok = viewModel.updateResidentialNode(id: ed.id, name: resNameDraft, uri: resURIDraft)
+                        ok = viewModel.updateResidentialNode(id: ed.id, name: nameDraft, uri: uriDraft)
                     } else {
-                        ok = viewModel.importResidentialText(resURIDraft)
+                        ok = viewModel.importResidentialText(uriDraft)
                     }
                     if ok {
-                        showAddResSheet = false
-                        editingResNode = nil
+                        onDismiss()
                     }
                 }
                 .font(.system(size: 14, weight: .bold))
@@ -2144,17 +2627,20 @@ struct ConsoleView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") {
-                        showAddResSheet = false
-                        editingResNode = nil
-                    }
+                    Button("关闭", action: onDismiss)
                 }
             }
         }
         .preferredColorScheme(.light)
     }
+}
 
-    private func residentialCheckSheet(_ res: GhostResidentialCheckResult) -> some View {
+private struct ResidentialCheckSheetView: View {
+    let res: GhostResidentialCheckResult
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onDismiss: () -> Void
+
+    var body: some View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -2225,21 +2711,27 @@ struct ConsoleView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { resCheckModal = nil }
+                    Button("关闭", action: onDismiss)
                 }
             }
         }
         .preferredColorScheme(.light)
     }
+}
 
-    private func qrShareSheet(_ node: GhostNode) -> some View {
+private struct QRShareSheetView: View {
+    let node: GhostNode
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onDismiss: () -> Void
+
+    var body: some View {
         NavigationView {
             VStack(spacing: 16) {
                 Text(node.remark)
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(KestrelPalette.textPrimary)
 
-                if let img = renderQRCodeImage(from: node.uri) {
+                if let img = ConsoleHelpers.renderQRCodeImage(from: node.uri) {
                     Image(uiImage: img)
                         .interpolation(.none)
                         .resizable()
@@ -2276,24 +2768,30 @@ struct ConsoleView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { qrShareNode = nil }
+                    Button("关闭", action: onDismiss)
                 }
             }
         }
         .preferredColorScheme(.light)
     }
+}
 
-    private func assignGroupSheet(_ node: GhostNode) -> some View {
+private struct AssignGroupSheetView: View {
+    let node: GhostNode
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onDismiss: () -> Void
+
+    var body: some View {
         NavigationView {
             List {
                 Button("未分组") {
                     viewModel.setNodeGroup(node, group: "")
-                    groupAssignNode = nil
+                    onDismiss()
                 }
                 ForEach(viewModel.nodeGroups, id: \.self) { g in
                     Button {
                         viewModel.setNodeGroup(node, group: g)
-                        groupAssignNode = nil
+                        onDismiss()
                     } label: {
                         HStack {
                             Text(g)
@@ -2310,14 +2808,19 @@ struct ConsoleView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { groupAssignNode = nil }
+                    Button("关闭", action: onDismiss)
                 }
             }
         }
         .preferredColorScheme(.light)
     }
+}
 
-    private var diagnosticSheet: some View {
+private struct DiagnosticSheetView: View {
+    @ObservedObject var viewModel: GhostAppViewModel
+    let onDismiss: () -> Void
+
+    var body: some View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -2348,14 +2851,19 @@ struct ConsoleView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showDiagnosticSheet = false }
+                    Button("关闭", action: onDismiss)
                 }
             }
         }
         .preferredColorScheme(.light)
     }
+}
 
-    private func tunnelErrorSheet(_ report: GhostTunnelErrorReport) -> some View {
+private struct TunnelErrorSheetView: View {
+    let report: GhostTunnelErrorReport
+    @ObservedObject var viewModel: GhostAppViewModel
+
+    var body: some View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -2411,176 +2919,6 @@ struct ConsoleView: View {
             }
         }
         .preferredColorScheme(.light)
-    }
-
-    // MARK: - Helpers
-
-    private func renderQRCodeImage(from text: String) -> UIImage? {
-        guard let data = text.data(using: .utf8) else { return nil }
-        let filter = CIFilter.qrCodeGenerator()
-        filter.setValue(data, forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
-        guard let output = filter.outputImage else { return nil }
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let ctx = CIContext()
-        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cg)
-    }
-
-    private func openImportSheetWithClipboardCheck() {
-        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-           clip.hasPrefix("ksl") || clip.hasPrefix("gft") {
-            importURIText = clip
-        }
-        showImportSheet = true
-    }
-
-    private func labeledNumberField(title: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(KestrelPalette.textSecondary)
-            TextField("", text: text)
-                .keyboardType(.numberPad)
-                .font(.system(size: 14, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(KestrelPalette.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-                .background(KestrelPalette.cardAlt)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(KestrelPalette.border, lineWidth: 1))
-                .cornerRadius(8)
-        }
-    }
-
-    private func toastOverlay(_ message: String) -> some View {
-        Text(message)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundColor(KestrelPalette.textPrimary)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(KestrelPalette.card.opacity(0.97))
-            .overlay(RoundedRectangle(cornerRadius: 20).stroke(KestrelPalette.brand.opacity(0.6), lineWidth: 1))
-            .cornerRadius(20)
-            .shadow(color: Color.black.opacity(0.10), radius: 10, x: 0, y: 4)
-    }
-
-    private var dynamicVersionText: String {
-        let v = viewModel.status.version.trimmingCharacters(in: .whitespacesAndNewlines)
-        return v.isEmpty ? GhostStatusSnapshot.bundleVersionLabel : v
-    }
-
-    private var statusColor: Color {
-        if viewModel.isConnected { return KestrelPalette.emerald }
-        if viewModel.isTransitioning { return KestrelPalette.amber }
-        if !viewModel.errorBanner.isEmpty { return KestrelPalette.crimson }
-        return KestrelPalette.textSecondary
-    }
-
-    private var primaryButtonColor: Color {
-        if viewModel.isConnected { return KestrelPalette.crimson }
-        if viewModel.isTransitioning { return KestrelPalette.amber }
-        return KestrelPalette.brand
-    }
-
-    private var primaryButtonTitle: String {
-        if viewModel.isConnected { return "断开安全隧道" }
-        if viewModel.isTransitioning { return "正在建立通道... (点击取消)" }
-        return "连接 Kestrel"
-    }
-
-    private var rttText: String {
-        let ms = viewModel.status.srttMs > 0 ? viewModel.status.srttMs : viewModel.status.pingMs
-        return ms > 0 ? "\(ms)ms" : "--"
-    }
-
-    private var activeTransportText: String {
-        if !viewModel.status.activeTransport.isEmpty {
-            return viewModel.status.activeTransport.uppercased()
-        }
-        return viewModel.transportMode.rawValue.uppercased()
-    }
-
-    private var hopPortsText: String {
-        let nonZero = viewModel.status.rtcPorts.filter { $0 > 0 }
-        if !nonZero.isEmpty {
-            return nonZero.map(String.init).joined(separator: "/")
-        }
-        if viewModel.status.rtcPort > 0 {
-            return ":\(String(viewModel.status.rtcPort))"
-        }
-        return "--"
-    }
-
-    private func routeActionColor(_ action: String) -> Color {
-        switch action.lowercased() {
-        case "direct": return KestrelPalette.emerald
-        case "reject": return KestrelPalette.crimson
-        case "chain": return KestrelPalette.amber
-        default: return KestrelPalette.brand
-        }
-    }
-
-    private func logColor(for msg: String) -> Color {
-        let lower = msg.lowercased()
-        if lower.contains("error") || lower.contains("fail") || lower.contains("timeout") || lower.contains("rejected") {
-            return KestrelPalette.crimson
-        }
-        if lower.contains("connected") || lower.contains("rekey") || lower.contains("hopped") {
-            return KestrelPalette.emerald
-        }
-        return KestrelPalette.textPrimary
-    }
-
-    private func portBindingStateLabel(config: GhostPortBindingConfig, live: GhostPortBindingStatus?) -> String {
-        if !config.enabled { return "已停用 · 全局直通" }
-        guard let live = live else { return "待机 · 全局直通 (HTTP/SOCKS5)" }
-        switch live.state {
-        case "connected":
-            let rtt = live.rttMs > 0 ? " · \(live.rttMs)ms" : ""
-            let tr = live.activeTransport.isEmpty ? "" : " · \(live.activeTransport.uppercased())"
-            return "已连通\(tr)\(rtt) · 全局"
-        case "connecting": return "连接中..."
-        case "error": return live.lastErr.isEmpty ? "连接失败" : "失败: \(live.lastErr)"
-        default: return "待机 · 全局直通 (HTTP/SOCKS5)"
-        }
-    }
-
-    private func portBindingStateColor(config: GhostPortBindingConfig, live: GhostPortBindingStatus?) -> Color {
-        if !config.enabled { return KestrelPalette.textSecondary }
-        guard let live = live else { return KestrelPalette.textSecondary }
-        switch live.state {
-        case "connected": return KestrelPalette.emerald
-        case "connecting": return KestrelPalette.amber
-        case "error": return KestrelPalette.crimson
-        default: return KestrelPalette.textSecondary
-        }
-    }
-
-    private func openInShadowrocket() {
-        let deepLink = viewModel.buildShadowrocketURLString()
-        guard let url = URL(string: deepLink) else {
-            viewModel.showToast("生成 Shadowrocket 链接失败")
-            return
-        }
-        UIApplication.shared.open(url) { success in
-            if !success {
-                UIPasteboard.general.string = deepLink
-                viewModel.showToast("未检测到 Shadowrocket，已复制节点导入链接")
-            } else {
-                viewModel.showToast("已拉起 Shadowrocket 导入本地节点")
-            }
-        }
-    }
-
-    private func copyBypassRule() {
-        let rule = viewModel.buildBypassRuleString()
-        if rule.isEmpty {
-            viewModel.showToast("请先导入并选择一个节点")
-            return
-        }
-        UIPasteboard.general.string = rule
-        viewModel.showToast("已复制：\(rule)")
     }
 }
 
