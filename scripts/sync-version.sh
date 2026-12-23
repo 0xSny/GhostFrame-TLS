@@ -137,7 +137,7 @@ if "server" in scopes:
 if "kbox" in scopes:
     sub_once("cmd/0ghost/main.go", r'(var\s+gatewayVersion\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2')
 
-if scopes & {"kbox", "windows", "ios", "android"}:
+if "windows" in scopes:
     sub_once("internal/client/engine.go", r'(var\s+Version\s*=\s*")[^"]*(")', rf'\g<1>{tag_ver}\2')
 
 if scopes & {"ios", "android"}:

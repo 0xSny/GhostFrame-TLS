@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"ghostframe/internal/client"
 	"ghostframe/internal/gft"
 	"ghostframe/internal/netbind"
 )
@@ -243,7 +244,7 @@ func TestIdleLifecycleAndStatusJSON(t *testing.T) {
 
 type noopTunWriter struct{}
 
-func (noopTunWriter) WritePacket([]byte, int)                     {}
+func (noopTunWriter) WritePacket([]byte, int)                   {}
 func (noopTunWriter) WritePacketBatch([]byte, []byte, int, int) {}
 
 func TestHTTPReloadPreservesTUNAndDirectDNSBypass(t *testing.T) {
@@ -467,4 +468,129 @@ func TestMobilePortBindingsConfigAndStatus(t *testing.T) {
 	if got := eng.PortBindingsStatus(); len(got) != 0 {
 		t.Fatalf("expected 0 port bindings after clearing reload, got %+v", got)
 	}
+}
+
+func TestInvokeActionAndMultiNodeRuntimeSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	InitCore(tmp, true)
+	t.Cleanup(func() {
+		_ = StopEngine()
+		InitCore(tmp, false)
+	})
+
+	l1 := &gft.Link{
+		V:         4,
+		Host:      "198.51.100.11",
+		Port:      443,
+		SNI:       "old.example.net",
+		PSK:       strings.Repeat("33", 16),
+		Verify:    "spki",
+		Pin:       strings.Repeat("aa", 32),
+		Transport: "rtc",
+		Remark:    "NodeOne",
+	}
+	l2 := &gft.Link{
+		V:         4,
+		Host:      "198.51.100.12",
+		Port:      443,
+		SNI:       "two.example.net",
+		PSK:       strings.Repeat("44", 16),
+		Verify:    "ca",
+		Transport: "tcp",
+		Remark:    "NodeTwo",
+	}
+
+	// 1. Offline update_link re-encodes ksl4:// URI with rotated SNI & new remark.
+	updRaw := InvokeAction("update_link", `{"uri":`+mustQuoteJSON(l1.Encode())+`,"sni":"new.example.net","remark":"NodeOne-New","hop_range":"21000-22000"}`)
+	if !strings.Contains(updRaw, `"ok":true`) || !strings.Contains(updRaw, `"sni":"new.example.net"`) || !strings.Contains(updRaw, `"hop_range":"21000-22000"`) {
+		t.Fatalf("update_link failed: %s", updRaw)
+	}
+
+	// 2. Offline parse_chain_uri supports colon format host:port:user:pass.
+	cpRaw := InvokeAction("parse_chain_uri", `{"uri":"203.0.113.5:1080:alice:secretpass"}`)
+	if !strings.Contains(cpRaw, `"ok":true`) || !strings.Contains(cpRaw, `"host":"203.0.113.5"`) || !strings.Contains(cpRaw, `"username":"alice"`) {
+		t.Fatalf("parse_chain_uri failed: %s", cpRaw)
+	}
+
+	// 3. StartEngine with full nodes, node_groups, residential_nodes, block_stun_bypass, auto_failover.
+	blockStun := true
+	autoFO := true
+	cfgBytes, err := json.Marshal(mobileStartConfig{
+		LinkURI: l1.Encode(),
+		Nodes: []mobileNodeEntry{
+			{URI: l1.Encode(), Group: "HK", MonthlyQuotaGB: 100},
+			{URI: l2.Encode(), Group: "US", MonthlyQuotaGB: 200},
+		},
+		NodeGroups: []string{"HK", "US"},
+		ResidentialNodes: []client.ResidentialNode{
+			{
+				ID:           "res-1",
+				Name:         "HomeUS",
+				Protocol:     "socks5",
+				Host:         "203.0.113.9",
+				Port:         1080,
+				Username:     "bob",
+				Password:     "supersecretpw",
+				FrontNodeIdx: 0,
+			},
+		},
+		ActiveResidential: "res-1",
+		SocksPort:         29291,
+		HTTPPort:          29292,
+		RouteMode:         "rule",
+		AsyncConnect:      true,
+		BlockStunBypass:   &blockStun,
+		AutoFailover:      &autoFO,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StartEngine(string(cfgBytes)); err != nil {
+		t.Fatalf("StartEngine multi-node failed: %v", err)
+	}
+
+	// Verify status contains MAX parity metadata and NEVER leaks secrets/passwords.
+	st := GetStatusJSON()
+	for _, want := range []string{`"traffic_overview"`, `"node_groups"`, `"active_residential":"res-1"`, `"chain_active":true`, `"auto_failover":true`, `"block_stun_bypass":true`} {
+		if !strings.Contains(st, want) {
+			t.Fatalf("expected %s in status JSON, got: %s", want, st)
+		}
+	}
+	for _, forbidden := range []string{"supersecretpw", l1.PSK, l2.PSK, "ksl4://", "gft3://"} {
+		if strings.Contains(st, forbidden) {
+			t.Fatalf("forbidden secret %q leaked in status JSON: %s", forbidden, st)
+		}
+	}
+
+	// Verify /_ksl/action HTTP endpoint handles in-place hot mutations without dropping engine.
+	hdr := http.Header{"X-Kestrel-Token": []string{GetMgmtToken()}}
+	code, _, body := handleLocalMgmt("POST", "/_ksl/action", hdr, []byte(`{"action":"set_block_stun","payload":{"enabled":false}}`))
+	if code != http.StatusOK || !strings.Contains(string(body), `"block_stun_bypass":false`) {
+		t.Fatalf("POST /_ksl/action set_block_stun failed: code=%d body=%s", code, string(body))
+	}
+	code, _, body = handleLocalMgmt("POST", "/_ksl/action", hdr, []byte(`{"action":"set_auto_failover","payload":{"enabled":false}}`))
+	if code != http.StatusOK || !strings.Contains(string(body), `"auto_failover":false`) {
+		t.Fatalf("POST /_ksl/action set_auto_failover failed: code=%d body=%s", code, string(body))
+	}
+	code, _, body = handleLocalMgmt("POST", "/_ksl/action", hdr, []byte(`{"action":"set_custom_rules","payload":{"lines":["DOMAIN-SUFFIX,example.cn,DIRECT"]}}`))
+	if code != http.StatusOK || !strings.Contains(string(body), `"DOMAIN-SUFFIX,example.cn,DIRECT"`) {
+		t.Fatalf("POST /_ksl/action set_custom_rules failed: code=%d body=%s", code, string(body))
+	}
+
+	// Verify traffic_stats & traffic_reset work both online and offline.
+	if ts := InvokeAction("traffic_stats", "{}"); !strings.Contains(ts, `"ok":true`) || !strings.Contains(ts, `"daily"`) {
+		t.Fatalf("online traffic_stats failed: %s", ts)
+	}
+	_ = StopEngine()
+	if tsOff := InvokeAction("traffic_stats", "{}"); !strings.Contains(tsOff, `"ok":true`) || !strings.Contains(tsOff, `"daily"`) {
+		t.Fatalf("offline traffic_stats failed: %s", tsOff)
+	}
+	if tr := InvokeAction("traffic_reset", "{}"); !strings.Contains(tr, `"ok":true`) {
+		t.Fatalf("offline traffic_reset failed: %s", tr)
+	}
+}
+
+func mustQuoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

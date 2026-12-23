@@ -41,20 +41,33 @@ type mobilePortBinding struct {
 	Remark  string `json:"remark,omitempty"`
 }
 
+type mobileNodeEntry struct {
+	URI            string  `json:"uri"`
+	Group          string  `json:"group,omitempty"`
+	MonthlyQuotaGB float64 `json:"monthly_quota_gb,omitempty"`
+}
+
 type mobileStartConfig struct {
-	LinkURI      string                   `json:"link_uri"`
-	SocksPort    int                      `json:"socks_port"`
-	HTTPPort     int                      `json:"http_port"`
-	RouteMode    string                   `json:"route_mode"`
-	Transport    string                   `json:"transport,omitempty"`
-	UpMbps       *int                     `json:"up_mbps,omitempty"`
-	DownMbps     *int                     `json:"down_mbps,omitempty"`
-	AsyncConnect bool                     `json:"async_connect,omitempty"`
-	EnableIPv6   bool                     `json:"enable_ipv6,omitempty"`
-	CustomRules  []string                 `json:"custom_rules,omitempty"`
-	ChainProxy   *client.ChainProxyConfig `json:"chain_proxy,omitempty"`
-	PortBindings []mobilePortBinding      `json:"port_bindings,omitempty"`
-	MgmtToken    string                   `json:"mgmt_token,omitempty"`
+	LinkURI           string                   `json:"link_uri"`
+	Nodes             []mobileNodeEntry        `json:"nodes,omitempty"`
+	NodeGroups        []string                 `json:"node_groups,omitempty"`
+	ResidentialNodes  []client.ResidentialNode `json:"residential_nodes,omitempty"`
+	ActiveResidential string                   `json:"active_residential,omitempty"`
+	SocksPort         int                      `json:"socks_port"`
+	HTTPPort          int                      `json:"http_port"`
+	RouteMode         string                   `json:"route_mode"`
+	Transport         string                   `json:"transport,omitempty"`
+	HopRange          *string                  `json:"hop_range,omitempty"`
+	UpMbps            *int                     `json:"up_mbps,omitempty"`
+	DownMbps          *int                     `json:"down_mbps,omitempty"`
+	AsyncConnect      bool                     `json:"async_connect,omitempty"`
+	EnableIPv6        bool                     `json:"enable_ipv6,omitempty"`
+	BlockStunBypass   *bool                    `json:"block_stun_bypass,omitempty"`
+	AutoFailover      *bool                    `json:"auto_failover,omitempty"`
+	CustomRules       []string                 `json:"custom_rules,omitempty"`
+	ChainProxy        *client.ChainProxyConfig `json:"chain_proxy,omitempty"`
+	PortBindings      []mobilePortBinding      `json:"port_bindings,omitempty"`
+	MgmtToken         string                   `json:"mgmt_token,omitempty"`
 }
 
 type parsedLinkInfo struct {
@@ -221,6 +234,9 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 	if t := strings.ToLower(strings.TrimSpace(cfg.Transport)); t != "" {
 		link.Transport = t
 	}
+	if cfg.HopRange != nil {
+		link.HopRange = strings.TrimSpace(*cfg.HopRange)
+	}
 	if cfg.UpMbps != nil && *cfg.UpMbps >= 0 {
 		link.UpMbps = *cfg.UpMbps
 	}
@@ -308,53 +324,113 @@ func startEngineWithOptions(configJSON string, preserveTUN bool) error {
 	}
 
 	client.SetNoSysProxy(true)
-	eng, err := client.NewEngine(filepath.Join(dir, "mobile_runtime.json"))
-	if err != nil {
-		return rollbackPrevious(fmt.Errorf("mobile: init engine failed: %w", err))
+
+	// Build a clean runtime client.json snapshot so stale nodes/port bindings never linger
+	// across restarts while preserving traffic_stats.json and rules_bundle.zlib in dir.
+	rtNodes := make([]*gft.Link, 0, len(cfg.Nodes)+len(cfg.PortBindings)+1)
+	for _, entry := range cfg.Nodes {
+		rawU := strings.TrimSpace(entry.URI)
+		if rawU == "" {
+			continue
+		}
+		nl, nerr := gft.ParseLink(rawU)
+		if nerr != nil || nl == nil {
+			continue
+		}
+		if g := strings.TrimSpace(entry.Group); g != "" && g != "全部" && g != "家宽" {
+			nl.Group = g
+		}
+		if entry.MonthlyQuotaGB >= 0.01 {
+			nl.MonthlyQuotaGB = entry.MonthlyQuotaGB
+		}
+		rtNodes = append(rtNodes, nl)
+	}
+	activeIdx := 0
+	if len(rtNodes) == 0 {
+		rtNodes = []*gft.Link{link}
+		activeIdx = 0
+	} else {
+		activeIdx, rtNodes = findOrAppendLink(rtNodes, link, uri)
+		prevGroup := rtNodes[activeIdx].Group
+		prevQuota := rtNodes[activeIdx].MonthlyQuotaGB
+		if link.Group == "" {
+			link.Group = prevGroup
+		}
+		if link.MonthlyQuotaGB == 0 {
+			link.MonthlyQuotaGB = prevQuota
+		}
+		rtNodes[activeIdx] = link
 	}
 
-	socksAddr := fmt.Sprintf("127.0.0.1:%d", socksPort)
-	httpAddr := fmt.Sprintf("127.0.0.1:%d", httpPort)
-	eng.OverrideListenAddrs(socksAddr, httpAddr)
-
-	if err := eng.SetRouteMode(routeMode); err != nil {
-		eng.Close()
-		return rollbackPrevious(fmt.Errorf("mobile: invalid route_mode: %w", err))
-	}
-	_ = eng.SetEnableIPv6(cfg.EnableIPv6)
-	if cfg.CustomRules != nil {
-		if err := eng.SetCustomRules(cfg.CustomRules); err != nil {
-			eng.Logf("[Mobile] apply custom rules warning: %v", err)
-		}
-	}
-	if cfg.ChainProxy != nil {
-		if err := eng.SetChainProxy(*cfg.ChainProxy); err != nil {
-			eng.Logf("[Mobile] apply chain proxy warning: %v", err)
-		}
-	}
-	if err := eng.SetLink(link); err != nil {
-		eng.Close()
-		return rollbackPrevious(fmt.Errorf("mobile: apply link failed: %w", err))
-	}
-	var bindings []client.PortBindingConfig
+	var rtBindings []client.PortBindingConfig
+	seenBindPorts := make(map[int]struct{}, len(cfg.PortBindings))
 	for _, b := range cfg.PortBindings {
 		if !b.Enabled || b.Port < 1024 || b.Port > 65535 || strings.TrimSpace(b.LinkURI) == "" {
 			continue
 		}
-		idx, ierr := eng.ImportLink(b.LinkURI, false)
-		if ierr != nil || idx < 0 {
-			eng.Logf("[Mobile] port :%d import bound link warning: %v", b.Port, ierr)
+		if _, dup := seenBindPorts[b.Port]; dup {
 			continue
 		}
-		bindings = append(bindings, client.PortBindingConfig{
+		bl, berr := gft.ParseLink(strings.TrimSpace(b.LinkURI))
+		if berr != nil || bl == nil {
+			continue
+		}
+		bIdx, nextNodes := findOrAppendLink(rtNodes, bl, b.LinkURI)
+		rtNodes = nextNodes
+		seenBindPorts[b.Port] = struct{}{}
+		rtBindings = append(rtBindings, client.PortBindingConfig{
 			Port:      b.Port,
-			NodeIndex: idx,
+			NodeIndex: bIdx,
 			Enabled:   true,
 			Remark:    strings.TrimSpace(b.Remark),
 		})
 	}
-	if berr := eng.SetPortBindings(bindings); berr != nil {
-		eng.Logf("[Mobile] apply port bindings warning: %v", berr)
+
+	socksAddr := fmt.Sprintf("127.0.0.1:%d", socksPort)
+	httpAddr := fmt.Sprintf("127.0.0.1:%d", httpPort)
+	blockStun := true
+	if cfg.BlockStunBypass != nil {
+		blockStun = *cfg.BlockStunBypass
+	}
+	autoFailover := false
+	if cfg.AutoFailover != nil {
+		autoFailover = *cfg.AutoFailover
+	}
+	rtCfg := client.ClientConfig{
+		Link:              link,
+		Nodes:             rtNodes,
+		ActiveNode:        activeIdx,
+		RouteMode:         routeMode,
+		SocksAddr:         socksAddr,
+		HTTPAddr:          httpAddr,
+		SysProxy:          false,
+		AutoFailover:      autoFailover,
+		EnableIPv6:        cfg.EnableIPv6,
+		BlockStunBypass:   &blockStun,
+		CustomRules:       cfg.CustomRules,
+		NodeGroups:        cfg.NodeGroups,
+		ResidentialNodes:  cfg.ResidentialNodes,
+		ActiveResidential: strings.TrimSpace(cfg.ActiveResidential),
+		PortBindings:      rtBindings,
+	}
+	if rtCfg.ActiveResidential == "" && cfg.ChainProxy != nil {
+		cp := *cfg.ChainProxy
+		rtCfg.ChainProxy = &cp
+	}
+
+	cfgPath := filepath.Join(dir, "mobile_runtime.json")
+	if werr := writeAtomicRuntimeConfig(cfgPath, rtCfg); werr != nil {
+		return rollbackPrevious(fmt.Errorf("mobile: write runtime config failed: %w", werr))
+	}
+
+	eng, err := client.NewEngine(cfgPath)
+	if err != nil {
+		return rollbackPrevious(fmt.Errorf("mobile: init engine failed: %w", err))
+	}
+	eng.OverrideListenAddrs(socksAddr, httpAddr)
+	if err := eng.SetRouteMode(routeMode); err != nil {
+		eng.Close()
+		return rollbackPrevious(fmt.Errorf("mobile: invalid route_mode: %w", err))
 	}
 	if isTunnel && routeMode != client.RouteCore {
 		eng.SetDirectDNSBypass(true)
@@ -528,7 +604,7 @@ func OnNetworkChanged(ifaceName string) {
 }
 
 func filterMobileStatus(raw map[string]any) map[string]any {
-	out := make(map[string]any, 40)
+	out := make(map[string]any, 56)
 	for _, key := range []string{
 		"version", "state", "last_err", "active_transport", "transport_pref",
 		"route_mode", "rule_stats", "verify_mode", "hop_range", "rtc_port",
@@ -537,6 +613,9 @@ func filterMobileStatus(raw map[string]any) map[string]any {
 		"down_mbps", "active_conns", "active_streams", "ping_ms", "up_bps",
 		"down_bps", "total_up", "total_down", "enable_ipv6", "socks_addr",
 		"http_addr", "node_name", "node_host", "node_port", "sni", "sni_rtt_ms",
+		"sni_rotating", "auto_failover", "block_stun_bypass", "qos_degraded",
+		"switching_node", "switching_name", "draining_nodes", "node_groups",
+		"active_residential", "chain_proxy_udp_blocked",
 		"active_node", "nodes", "recent_routes", "port_bindings",
 	} {
 		if v, ok := raw[key]; ok {
@@ -558,6 +637,19 @@ func GetStatusJSON() string {
 	var logs []client.LogEntry
 	if eng != nil {
 		status = filterMobileStatus(eng.StatusForTab("routes"))
+		status["traffic_overview"] = eng.TrafficOverview()
+		streams := eng.ActiveStreams()
+		if len(streams) > 40 {
+			streams = streams[:40]
+		}
+		status["live_streams"] = streams
+		status["top_uploads"] = eng.TopUploadTargets(15)
+		cp := eng.ChainProxy()
+		chainActive := cp.Enabled && cp.Host != "" && cp.Port > 0
+		status["chain_active"] = chainActive
+		if chainActive {
+			status["chain_summary"] = safeChainSummary(cp)
+		}
 		if curErr, _ := status["last_err"].(string); curErr == "" && cachedErr != "" {
 			if st, _ := status["state"].(string); st != string(client.StateConnected) {
 				status["last_err"] = cachedErr
@@ -887,6 +979,25 @@ func handleLocalMgmt(method, path string, headers http.Header, body []byte) (int
 			return 405, "application/json; charset=utf-8", []byte(`{"ok":false,"error":"method not allowed"}`)
 		}
 		return 200, "application/json; charset=utf-8", []byte(marshalEnvelope(reloadEngineFromHTTP(string(body)), nil))
+	case "/_ksl/action":
+		if upperMethod != "POST" {
+			return 405, "application/json; charset=utf-8", []byte(`{"ok":false,"error":"method not allowed"}`)
+		}
+		var req struct {
+			Action  string          `json:"action"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			return 400, "application/json; charset=utf-8", []byte(`{"ok":false,"error":"invalid action request"}`)
+		}
+		payloadStr := string(req.Payload)
+		if strings.HasPrefix(strings.TrimSpace(payloadStr), `"`) {
+			var unwrapped string
+			if json.Unmarshal(req.Payload, &unwrapped) == nil {
+				payloadStr = unwrapped
+			}
+		}
+		return 200, "application/json; charset=utf-8", []byte(InvokeAction(req.Action, payloadStr))
 	default:
 		return 404, "application/json; charset=utf-8", []byte(`{"ok":false,"error":"not found"}`)
 	}

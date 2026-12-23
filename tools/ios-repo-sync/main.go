@@ -28,33 +28,31 @@ import (
 )
 
 const (
-	defaultRepo         = "0xSny/Ghost"
+	defaultReleaseRepo  = "0xSny/Ghost"
+	defaultSourceRepo   = "0xSny/GhostFrame-TLS"
 	defaultWorkflow     = "ios-dual-ipa.yml"
 	defaultDistDir      = ".ios-dist"
 	defaultListenAddr   = "0.0.0.0:18080"
 	vpnArtifactName     = "Kestrel-Duo-Unsigned-IPA"
-	compArtifactName    = "Kestrel-Air-Unsigned-IPA"
 	vpnIPAFileName      = "Kestrel-Duo-Unsigned.ipa"
-	compIPAFileName     = "Kestrel-Air-Unsigned.ipa"
 	vpnIconFileName     = "icon-duo.png"
-	compIconFileName    = "icon-air.png"
 	maxArtifactZipBytes = 256 << 20
 )
 
-// RepoMetadata records the latest synchronized CI build details on disk.
+// RepoMetadata records the latest synchronized release/CI build details on disk.
 type RepoMetadata struct {
-	Repo          string `json:"repo"`
-	Workflow      string `json:"workflow"`
-	RunID         int64  `json:"run_id"`
-	RunNumber     int64  `json:"run_number"`
-	Version       string `json:"version"`
-	SHA           string `json:"sha"`
-	CommitTitle   string `json:"commit_title"`
-	VersionDate   string `json:"version_date"`
-	SyncedAt      string `json:"synced_at"`
-	HTMLURL       string `json:"html_url"`
-	VPNSize       int64  `json:"vpn_size"`
-	CompanionSize int64  `json:"companion_size"`
+	Repo        string `json:"repo"`
+	Workflow    string `json:"workflow,omitempty"`
+	RunID       int64  `json:"run_id,omitempty"`
+	RunNumber   int64  `json:"run_number,omitempty"`
+	Version     string `json:"version"`
+	Tag         string `json:"tag,omitempty"`
+	SHA         string `json:"sha,omitempty"`
+	CommitTitle string `json:"commit_title"`
+	VersionDate string `json:"version_date"`
+	SyncedAt    string `json:"synced_at"`
+	HTMLURL     string `json:"html_url,omitempty"`
+	VPNSize     int64  `json:"vpn_size"`
 }
 
 // AppVersionEntry follows AltStore/SideStore version history schema.
@@ -91,6 +89,19 @@ type SourceManifest struct {
 	SourceURL  string      `json:"sourceURL"`
 	IconURL    string      `json:"iconURL"`
 	Apps       []SourceApp `json:"apps"`
+}
+
+type ghReleaseResp struct {
+	TagName     string `json:"tag_name"`
+	Name        string `json:"name"`
+	Body        string `json:"body"`
+	HTMLURL     string `json:"html_url"`
+	PublishedAt string `json:"published_at"`
+	Assets      []struct {
+		Name               string `json:"name"`
+		Size               int64  `json:"size"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+	} `json:"assets"`
 }
 
 type ghWorkflowRunsResp struct {
@@ -130,23 +141,29 @@ type ghArtifactsResp struct {
 }
 
 func main() {
-	repoFlag := flag.String("repo", "", "GitHub repository (owner/name, auto-detected from git remote origin if empty)")
-	workflow := flag.String("workflow", defaultWorkflow, "GitHub Actions workflow filename")
-	dir := flag.String("dir", defaultDistDir, "Local directory storing synced IPAs and source.json")
+	repoFlag := flag.String("repo", "", "GitHub repository (defaults to 0xSny/Ghost for releases, or origin for -from-actions)")
+	tagFlag := flag.String("tag", "", "Optional release tag to fetch (e.g. v4.2.33; empty = latest)")
+	fromActions := flag.Bool("from-actions", false, "Download from GitHub Actions ios-dual-ipa.yml artifacts instead of Releases")
+	workflow := flag.String("workflow", defaultWorkflow, "GitHub Actions workflow filename (used with -from-actions)")
+	dir := flag.String("dir", defaultDistDir, "Local directory storing synced IPA and source.json")
 	listen := flag.String("listen", defaultListenAddr, "HTTP listen address")
 	host := flag.String("host", "", "Override advertised LAN host IP (auto-detected if empty)")
 	proxyFlag := flag.String("proxy", "", "Optional proxy URL (e.g. http://127.0.0.1:7891)")
-	syncOnly := flag.Bool("sync", false, "Sync latest successful CI IPAs")
+	syncOnly := flag.Bool("sync", false, "Sync latest Kestrel Duo IPA")
 	serveOnly := flag.Bool("serve", false, "Start local OmniSign HTTP server")
 	once := flag.Bool("once", false, "Sync once and exit without starting HTTP server")
-	runID := flag.Int64("run-id", 0, "Optional specific GitHub Actions run ID to download")
+	runID := flag.Int64("run-id", 0, "Optional specific GitHub Actions run ID (implies -from-actions)")
 	flag.Parse()
 
+	useActions := *fromActions || *runID > 0
 	resolvedRepo := strings.TrimSpace(*repoFlag)
 	if resolvedRepo == "" {
-		resolvedRepo = detectRepoFromGitOrigin()
+		if useActions {
+			resolvedRepo = detectRepoFromGitOrigin()
+		} else {
+			resolvedRepo = defaultReleaseRepo
+		}
 	}
-	repo := &resolvedRepo
 
 	doSync := *syncOnly
 	doServe := *serveOnly
@@ -182,17 +199,21 @@ func main() {
 
 	if doSync {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		meta, err := syncLatestArtifacts(ctx, *repo, *workflow, absDir, *proxyFlag, *runID)
+		var meta *RepoMetadata
+		if useActions {
+			meta, err = syncLatestArtifacts(ctx, resolvedRepo, *workflow, absDir, *proxyFlag, *runID)
+		} else {
+			meta, err = syncLatestRelease(ctx, resolvedRepo, strings.TrimSpace(*tagFlag), absDir, *proxyFlag)
+		}
 		cancel()
 		if err != nil {
-			fatalf("sync artifacts failed: %v", err)
+			fatalf("sync Kestrel Duo failed: %v", err)
 		}
 		if err := writeStaticSourceFile(absDir, baseURL, meta); err != nil {
 			fatalf("write source.json failed: %v", err)
 		}
-		fmt.Printf("[OK] Synced Build #%d (version=%s, sha=%s)\n", meta.RunNumber, meta.Version, shortSHA(meta.SHA))
-		fmt.Printf("     VPN IPA       : %s (%.2f MB)\n", filepath.Join(absDir, vpnIPAFileName), float64(meta.VPNSize)/(1<<20))
-		fmt.Printf("     Companion IPA : %s (%.2f MB)\n", filepath.Join(absDir, compIPAFileName), float64(meta.CompanionSize)/(1<<20))
+		fmt.Printf("[OK] Synced Kestrel Duo v%s (repo=%s)\n", meta.Version, meta.Repo)
+		fmt.Printf("     VPN IPA        : %s (%.2f MB)\n", filepath.Join(absDir, vpnIPAFileName), float64(meta.VPNSize)/(1<<20))
 		fmt.Printf("     OmniSign Source: %s/source.json\n", baseURL)
 	}
 
@@ -232,13 +253,11 @@ func isPrivateRFC1918(ip net.IP) bool {
 		(ip4[0] == 192 && ip4[1] == 168)
 }
 
-// detectLANIPv4 detects the active physical LAN IPv4 address while ignoring VMware/virtual adapters.
 func detectLANIPv4() string {
 	type cand struct {
 		ip   string
 		prio int
 	}
-	nonVirtualIPs := make(map[string]string)
 	virtualIPs := make(map[string]bool)
 	var list []cand
 
@@ -266,7 +285,6 @@ func detectLANIPv4() string {
 				virtualIPs[s] = true
 				continue
 			}
-			nonVirtualIPs[s] = iface.Name
 			prio := 4
 			if ip4[0] == 192 && ip4[1] == 168 {
 				prio = 1
@@ -367,7 +385,6 @@ func buildHTTPClient(proxyURL *url.URL) *http.Client {
 	return &http.Client{
 		Transport: tr,
 		Timeout:   3 * time.Minute,
-		// Strip Authorization on cross-host redirects (required when GitHub redirects to Azure Blob Storage).
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
@@ -413,11 +430,6 @@ func resolveGitHubToken() string {
 	cmd.Stdin = strings.NewReader("protocol=https\nhost=github.com\n\n")
 	out, err := cmd.Output()
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			fmt.Fprintf(os.Stderr, "[WARN] git credential fill failed: %v (%s)\n", err, strings.TrimSpace(string(ee.Stderr)))
-		} else {
-			fmt.Fprintf(os.Stderr, "[WARN] git credential fill failed: %v\n", err)
-		}
 		return ""
 	}
 	for _, ln := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
@@ -426,6 +438,92 @@ func resolveGitHubToken() string {
 		}
 	}
 	return ""
+}
+
+func syncLatestRelease(ctx context.Context, repo, tag, distDir, proxyOverride string) (*RepoMetadata, error) {
+	proxyURL := resolveProxyURL(proxyOverride)
+	client := buildHTTPClient(proxyURL)
+	token := resolveGitHubToken()
+
+	var relURL string
+	if tag != "" {
+		relURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repo, url.PathEscape(tag))
+	} else {
+		relURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+	}
+	fmt.Printf("[SYNC] Fetching release metadata from %s (%s)...\n", repo, tagOrLatest(tag))
+	var rel ghReleaseResp
+	if err := apiGetJSON(ctx, client, relURL, token, &rel); err != nil {
+		return nil, fmt.Errorf("fetch release: %w", err)
+	}
+
+	var dlURL string
+	for _, a := range rel.Assets {
+		if a.Name == vpnIPAFileName {
+			dlURL = a.BrowserDownloadURL
+			break
+		}
+	}
+	if dlURL == "" {
+		return nil, fmt.Errorf("release %s does not contain %s", rel.TagName, vpnIPAFileName)
+	}
+
+	fmt.Printf("[SYNC] Downloading %s from %s...\n", vpnIPAFileName, rel.TagName)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Kestrel-Repo-Sync/2.0")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("download %s: HTTP %d: %s", vpnIPAFileName, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	vpnSize, err := writeReaderAtomic(filepath.Join(distDir, vpnIPAFileName), io.LimitReader(resp.Body, maxArtifactZipBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
+	if ver == "" {
+		ver = "4.2.33"
+	}
+	title := strings.TrimSpace(rel.Name)
+	if title == "" {
+		title = "Kestrel " + rel.TagName
+	}
+	vDate := strings.TrimSpace(rel.PublishedAt)
+	if vDate == "" {
+		vDate = time.Now().UTC().Format(time.RFC3339)
+	}
+	meta := &RepoMetadata{
+		Repo:        repo,
+		Version:     ver,
+		Tag:         strings.TrimSpace(rel.TagName),
+		CommitTitle: title,
+		VersionDate: vDate,
+		SyncedAt:    time.Now().UTC().Format(time.RFC3339),
+		HTMLURL:     rel.HTMLURL,
+		VPNSize:     vpnSize,
+	}
+	if err := saveMetadata(distDir, meta); err != nil {
+		return nil, err
+	}
+	return meta, nil
+}
+
+func tagOrLatest(tag string) string {
+	if tag == "" {
+		return "latest"
+	}
+	return tag
 }
 
 func syncLatestArtifacts(ctx context.Context, repo, workflow, distDir, proxyOverride string, specificRunID int64) (*RepoMetadata, error) {
@@ -487,7 +585,7 @@ func syncViaGHCLI(ctx context.Context, ghPath, repo, workflow, distDir string, p
 	defer os.RemoveAll(tmpDir)
 
 	dlCmd := exec.CommandContext(ctx, ghPath, "run", "download", fmt.Sprintf("%d", run.DatabaseID), "--repo", repo,
-		"--dir", tmpDir, "-n", vpnArtifactName, "-n", compArtifactName)
+		"--dir", tmpDir, "-n", vpnArtifactName)
 	dlCmd.Env = env
 	if out, err := dlCmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("gh run download: %v (%s)", err, strings.TrimSpace(string(out)))
@@ -495,23 +593,18 @@ func syncViaGHCLI(ctx context.Context, ghPath, repo, workflow, distDir string, p
 
 	vpnSrc, err := findFirstIPA(filepath.Join(tmpDir, vpnArtifactName))
 	if err != nil {
-		return nil, err
-	}
-	compSrc, err := findFirstIPA(filepath.Join(tmpDir, compArtifactName))
-	if err != nil {
-		return nil, err
+		vpnSrc, err = findFirstIPA(tmpDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	vpnSize, err := copyFileAtomic(vpnSrc, filepath.Join(distDir, vpnIPAFileName))
 	if err != nil {
 		return nil, err
 	}
-	compSize, err := copyFileAtomic(compSrc, filepath.Join(distDir, compIPAFileName))
-	if err != nil {
-		return nil, err
-	}
 
-	meta := buildMetadata(repo, workflow, run.DatabaseID, run.Number, run.HeadSHA, run.DisplayTitle, run.UpdatedAt, run.URL, vpnSize, compSize)
+	meta := buildMetadata(repo, workflow, run.DatabaseID, run.Number, run.HeadSHA, run.DisplayTitle, run.UpdatedAt, run.URL, vpnSize)
 	if err := saveMetadata(distDir, meta); err != nil {
 		return nil, err
 	}
@@ -550,23 +643,18 @@ func syncViaNativeAPI(ctx context.Context, repo, workflow, distDir string, proxy
 		return nil, fmt.Errorf("list artifacts for run %d: %w", run.ID, err)
 	}
 
-	var vpnURL, compURL string
+	var vpnURL string
 	for _, a := range arts.Artifacts {
-		if a.Expired {
-			continue
-		}
-		switch a.Name {
-		case vpnArtifactName:
+		if !a.Expired && a.Name == vpnArtifactName {
 			vpnURL = a.ArchiveDownloadURL
-		case compArtifactName:
-			compURL = a.ArchiveDownloadURL
+			break
 		}
 	}
-	if vpnURL == "" || compURL == "" {
-		return nil, fmt.Errorf("run %d missing %s or %s", run.ID, vpnArtifactName, compArtifactName)
+	if vpnURL == "" {
+		return nil, fmt.Errorf("run %d missing %s", run.ID, vpnArtifactName)
 	}
 
-	fmt.Printf("[SYNC] Downloading Build #%d (%s) artifacts...\n", run.RunNumber, shortSHA(run.HeadSHA))
+	fmt.Printf("[SYNC] Downloading Build #%d (%s) artifact...\n", run.RunNumber, shortSHA(run.HeadSHA))
 	vpnZip, err := apiDownloadBytes(ctx, client, vpnURL, token)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", vpnArtifactName, err)
@@ -574,15 +662,6 @@ func syncViaNativeAPI(ctx context.Context, repo, workflow, distDir string, proxy
 	vpnSize, err := extractIPAFromZip(vpnZip, filepath.Join(distDir, vpnIPAFileName))
 	if err != nil {
 		return nil, fmt.Errorf("extract %s: %w", vpnIPAFileName, err)
-	}
-
-	compZip, err := apiDownloadBytes(ctx, client, compURL, token)
-	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", compArtifactName, err)
-	}
-	compSize, err := extractIPAFromZip(compZip, filepath.Join(distDir, compIPAFileName))
-	if err != nil {
-		return nil, fmt.Errorf("extract %s: %w", compIPAFileName, err)
 	}
 
 	title := strings.TrimSpace(run.DisplayTitle)
@@ -594,7 +673,7 @@ func syncViaNativeAPI(ctx context.Context, repo, workflow, distDir string, proxy
 		vDate = run.CreatedAt
 	}
 
-	meta := buildMetadata(repo, workflow, run.ID, run.RunNumber, run.HeadSHA, title, vDate, run.HTMLURL, vpnSize, compSize)
+	meta := buildMetadata(repo, workflow, run.ID, run.RunNumber, run.HeadSHA, title, vDate, run.HTMLURL, vpnSize)
 	if err := saveMetadata(distDir, meta); err != nil {
 		return nil, err
 	}
@@ -607,7 +686,7 @@ func apiGetJSON(ctx context.Context, client *http.Client, u, token string, out a
 		return err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Kestrel-Repo-Sync/1.0")
+	req.Header.Set("User-Agent", "Kestrel-Repo-Sync/2.0")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -629,7 +708,7 @@ func apiDownloadBytes(ctx context.Context, client *http.Client, u, token string)
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Kestrel-Repo-Sync/1.0")
+	req.Header.Set("User-Agent", "Kestrel-Repo-Sync/2.0")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -732,23 +811,29 @@ func writeReaderAtomic(dst string, r io.Reader) (int64, error) {
 	return n, nil
 }
 
-func buildMetadata(repo, workflow string, runID, runNum int64, sha, title, vDate, htmlURL string, vpnSize, compSize int64) *RepoMetadata {
+func buildMetadata(repo, workflow string, runID, runNum int64, sha, title, vDate, htmlURL string, vpnSize int64) *RepoMetadata {
 	if strings.TrimSpace(vDate) == "" {
 		vDate = time.Now().UTC().Format(time.RFC3339)
 	}
+	ver := fmt.Sprintf("4.2.%d", runNum)
+	if b, err := os.ReadFile("VERSION"); err == nil {
+		raw := strings.TrimPrefix(strings.TrimSpace(string(b)), "v")
+		if raw != "" {
+			ver = raw
+		}
+	}
 	return &RepoMetadata{
-		Repo:          repo,
-		Workflow:      workflow,
-		RunID:         runID,
-		RunNumber:     runNum,
-		Version:       fmt.Sprintf("4.0.%d", runNum),
-		SHA:           sha,
-		CommitTitle:   title,
-		VersionDate:   vDate,
-		SyncedAt:      time.Now().UTC().Format(time.RFC3339),
-		HTMLURL:       htmlURL,
-		VPNSize:       vpnSize,
-		CompanionSize: compSize,
+		Repo:        repo,
+		Workflow:    workflow,
+		RunID:       runID,
+		RunNumber:   runNum,
+		Version:     ver,
+		SHA:         sha,
+		CommitTitle: title,
+		VersionDate: vDate,
+		SyncedAt:    time.Now().UTC().Format(time.RFC3339),
+		HTMLURL:     htmlURL,
+		VPNSize:     vpnSize,
 	}
 }
 
@@ -764,20 +849,16 @@ func saveMetadata(distDir string, meta *RepoMetadata) error {
 
 func loadMetadata(distDir string) *RepoMetadata {
 	meta := &RepoMetadata{
-		Repo:        defaultRepo,
-		Workflow:    defaultWorkflow,
-		Version:     "4.0.15",
+		Repo:        defaultReleaseRepo,
+		Version:     "4.2.33",
 		VersionDate: time.Now().UTC().Format(time.RFC3339),
-		CommitTitle: "GhostFrame-RTC iOS Build",
+		CommitTitle: "Kestrel Duo Release",
 	}
 	if b, err := os.ReadFile(filepath.Join(distDir, "metadata.json")); err == nil {
 		_ = json.Unmarshal(b, meta)
 	}
 	if fi, err := os.Stat(filepath.Join(distDir, vpnIPAFileName)); err == nil {
 		meta.VPNSize = fi.Size()
-	}
-	if fi, err := os.Stat(filepath.Join(distDir, compIPAFileName)); err == nil {
-		meta.CompanionSize = fi.Size()
 	}
 	return meta
 }
@@ -786,30 +867,27 @@ func buildSourceManifest(baseURL string, meta *RepoMetadata) SourceManifest {
 	baseURL = strings.TrimRight(baseURL, "/")
 	ver := meta.Version
 	if ver == "" {
-		ver = "4.0.15"
+		ver = "4.2.33"
 	}
 	vDate := meta.VersionDate
 	if vDate == "" {
 		vDate = time.Now().UTC().Format(time.RFC3339)
 	}
-	short := shortSHA(meta.SHA)
-	desc := fmt.Sprintf("Build #%d", meta.RunNumber)
-	if short != "" {
-		desc += " (" + short + ")"
+	desc := meta.CommitTitle
+	if desc == "" {
+		desc = "Kestrel Duo v" + ver
 	}
-	if meta.CommitTitle != "" {
-		desc += ": " + meta.CommitTitle
+	if short := shortSHA(meta.SHA); short != "" {
+		desc = fmt.Sprintf("Build #%d (%s): %s", meta.RunNumber, short, desc)
 	}
 
 	vpnURL := baseURL + "/" + vpnIPAFileName
-	compURL := baseURL + "/" + compIPAFileName
 	vpnIcon := baseURL + "/" + vpnIconFileName
-	compIcon := baseURL + "/" + compIconFileName
 
 	return SourceManifest{
 		Name:       "Kestrel iOS Repo",
 		Identifier: "com.kestrel.ios.repo",
-		Subtitle:   fmt.Sprintf("Build #%d · Kestrel-RTC v4", meta.RunNumber),
+		Subtitle:   fmt.Sprintf("v%s · Kestrel-RTC", ver),
 		SourceURL:  baseURL + "/source.json",
 		IconURL:    vpnIcon,
 		Apps: []SourceApp{
@@ -818,9 +896,9 @@ func buildSourceManifest(baseURL string, meta *RepoMetadata) SourceManifest {
 				BundleIdentifier:     "com.kestrel.duo",
 				DeveloperName:        "Kestrel Project",
 				Subtitle:             "系统级全局通道 + iOS 18 控制中心开关",
-				LocalizedDescription: "Kestrel-RTC 双栈系统通道正式版（零 App Group，适配全能签重签与 iOS 18 控制中心开关 + 智能分流引擎）。",
+				LocalizedDescription: "Kestrel-RTC 双栈系统通道正式版（零 App Group，适配全能签重签、iOS 18 控制中心开关、家宽链式矩阵与智能分流引擎）。",
 				IconURL:              vpnIcon,
-				TintColor:            "00D4FF",
+				TintColor:            "0284C7",
 				Version:              ver,
 				VersionDate:          vDate,
 				VersionDescription:   desc,
@@ -832,27 +910,6 @@ func buildSourceManifest(baseURL string, meta *RepoMetadata) SourceManifest {
 					LocalizedDescription: desc,
 					DownloadURL:          vpnURL,
 					Size:                 meta.VPNSize,
-				}},
-			},
-			{
-				Name:                 "Kestrel Air",
-				BundleIdentifier:     "com.kestrel.air",
-				DeveloperName:        "Kestrel Project",
-				Subtitle:             "免扩展权限单进程轻量版",
-				LocalizedDescription: "单进程静音保活版（无需额外通道权限，适配免费个人签/重签工具，内置智能分流引擎）。",
-				IconURL:              compIcon,
-				TintColor:            "10B981",
-				Version:              ver,
-				VersionDate:          vDate,
-				VersionDescription:   desc,
-				DownloadURL:          compURL,
-				Size:                 meta.CompanionSize,
-				Versions: []AppVersionEntry{{
-					Version:              ver,
-					Date:                 vDate,
-					LocalizedDescription: desc,
-					DownloadURL:          compURL,
-					Size:                 meta.CompanionSize,
 				}},
 			},
 		},
@@ -874,13 +931,9 @@ func ensureRepoIcons(distDir string) error {
 	vpnDst := filepath.Join(distDir, vpnIconFileName)
 	repoAppIcon := filepath.Join("ios", "Shared", "Assets.xcassets", "AppIcon.appiconset", "AppIcon-1024.png")
 	if b, err := os.ReadFile(repoAppIcon); err == nil && len(b) > 0 {
-		if werr := os.WriteFile(vpnDst, b, 0o644); werr != nil {
-			return werr
-		}
-	} else if err := generateShieldIcon(vpnDst, color.RGBA{0x00, 0xD4, 0xFF, 0xFF}, color.RGBA{0x02, 0x84, 0xC7, 0xFF}); err != nil {
-		return err
+		return os.WriteFile(vpnDst, b, 0o644)
 	}
-	return generateShieldIcon(filepath.Join(distDir, compIconFileName), color.RGBA{0x10, 0xB9, 0x81, 0xFF}, color.RGBA{0x05, 0x96, 0x69, 0xFF})
+	return generateShieldIcon(vpnDst, color.RGBA{0x00, 0xD4, 0xFF, 0xFF}, color.RGBA{0x02, 0x84, 0xC7, 0xFF})
 }
 
 func generateShieldIcon(dst string, topCol, botCol color.RGBA) error {
@@ -896,7 +949,6 @@ func generateShieldIcon(dst string, topCol, botCol color.RGBA) error {
 			img.SetRGBA(x, y, bg)
 			nx := (float64(x) - 90.0) / 56.0
 			ny := (float64(y) - 86.0) / 62.0
-			// Clean geometric shield silhouette centered at (90, 86)
 			if ny >= -0.82 && ny <= 0.92 {
 				halfW := 0.92
 				if ny > 0.05 {
@@ -950,41 +1002,39 @@ var indexHTMLTmpl = template.Must(template.New("index").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>Kestrel iOS 软件源</title>
+<title>Kestrel Duo iOS 软件源</title>
 <style>
-:root{color-scheme:dark;--bg:#090d16;--card:#111827;--bd:#1f2937;--cyan:#00d4ff;--green:#10b981;--txt:#f3f4f6;--muted:#9ca3af}
+:root{color-scheme:light;--bg:#f6f7fa;--card:#fff;--bd:#e2e8f0;--brand:#0284c7;--txt:#0f172a;--muted:#64748b}
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;padding:20px 16px 40px;line-height:1.5}
 .wrap{max-width:560px;margin:0 auto}
-.hero{background:linear-gradient(145deg,#111827,#0c1424);border:1px solid #1e3a5f;border-radius:16px;padding:18px;margin-bottom:16px}
+.hero,.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:18px;margin-bottom:14px;box-shadow:0 2px 6px rgba(15,23,42,.03)}
 .top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
-h1{font-size:20px;font-weight:700;letter-spacing:.3px}
-.badge{background:rgba(0,212,255,.15);color:var(--cyan);border:1px solid rgba(0,212,255,.4);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;white-space:nowrap}
+h1{font-size:20px;font-weight:700}
+.badge{background:rgba(2,132,199,.12);color:var(--brand);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;white-space:nowrap}
 .meta{color:var(--muted);font-size:13px;word-break:break-word}
-.urlbox{background:#070a11;border:1px solid var(--bd);border-radius:10px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;color:#7dd3fc;margin:12px 0;word-break:break-all}
-.btn{display:block;width:100%;border:none;border-radius:12px;padding:13px 16px;font-size:15px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer;transition:.15s}
-.btn-primary{background:linear-gradient(90deg,#0284c7,#06b6d4);color:#fff}
-.btn-green{background:rgba(16,185,129,.18);color:#34d399;border:1px solid rgba(16,185,129,.45)}
-.btn-outline{background:#161f30;color:var(--txt);border:1px solid var(--bd)}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:16px;margin-bottom:14px}
+.urlbox{background:#f1f5f9;border:1px solid var(--bd);border-radius:10px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;color:var(--brand);margin:12px 0;word-break:break-all}
+.btn{display:block;width:100%;border:none;border-radius:12px;padding:13px 16px;font-size:15px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer}
+.btn-primary{background:var(--brand);color:#fff}
+.btn-outline{background:#f1f5f9;color:var(--txt);border:1px solid var(--bd)}
 .app{display:flex;align-items:center;gap:14px;margin-bottom:12px}
-.app img{width:54px;height:54px;border-radius:13px;border:1px solid #263449;flex-shrink:0}
+.app img{width:54px;height:54px;border-radius:13px;border:1px solid var(--bd);flex-shrink:0}
 .app h2{font-size:17px;font-weight:600}
 .app p{font-size:13px;color:var(--muted)}
-.size{font-size:12px;color:#60a5fa;font-family:ui-monospace,Menlo,monospace;margin-top:2px}
+.size{font-size:12px;color:var(--brand);font-family:ui-monospace,Menlo,monospace;margin-top:2px}
 .tips{font-size:13px;color:var(--muted);padding-left:18px}
 .tips li{margin:4px 0}
-.toast{display:none;margin-top:10px;text-align:center;color:#34d399;font-size:13px;font-weight:600}
+.toast{display:none;margin-top:10px;text-align:center;color:#059669;font-size:13px;font-weight:600}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="hero">
     <div class="top">
-      <h1>Kestrel iOS 源</h1>
-      <span class="badge">{{.Version}} · #{{.RunNumber}}</span>
+      <h1>Kestrel Duo iOS 源</h1>
+      <span class="badge">v{{.Version}}</span>
     </div>
-    <div class="meta">Commit: {{.ShortSHA}} — {{.CommitTitle}}</div>
+    <div class="meta">{{.CommitTitle}}</div>
     <div class="urlbox" id="srcUrl">{{.SourceURL}}</div>
     <button class="btn btn-primary" onclick="copySrc()">一键复制全能签软件源地址</button>
     <div class="toast" id="toast">已复制到剪贴板，去全能签粘贴添加即可！</div>
@@ -1003,23 +1053,11 @@ h1{font-size:20px;font-weight:700;letter-spacing:.3px}
   </div>
 
   <div class="card">
-    <div class="app">
-      <img src="/icon-air.png" alt="Kestrel Air">
-      <div>
-        <h2>Kestrel Air</h2>
-        <p>免扩展权限单进程静音保活版（适合普通个人证书）</p>
-        <div class="size">{{.CompSizeStr}}</div>
-      </div>
-    </div>
-    <a class="btn btn-green" href="/Kestrel-Air-Unsigned.ipa">直接下载 Kestrel-Air-Unsigned.ipa</a>
-  </div>
-
-  <div class="card">
     <strong style="font-size:14px;display:block;margin-bottom:6px">全能签 / ESign 订阅方法</strong>
     <ol class="tips">
       <li>点击上方「一键复制全能签软件源地址」。</li>
       <li>打开 iPhone 全能签 -> 软件源 -> 右上角「+」粘贴订阅。</li>
-      <li>之后每次云端新包同步完成，直接在全能签下拉刷新即可一键重签更新。</li>
+      <li>之后每次云端新包发布，直接在全能签下拉刷新即可一键重签更新。</li>
     </ol>
   </div>
 </div>
@@ -1061,20 +1099,14 @@ func newRepoHandler(distDir, defaultHost, port string) http.Handler {
 		base := resolveBaseURL(r)
 		data := struct {
 			Version     string
-			RunNumber   int64
-			ShortSHA    string
 			CommitTitle string
 			SourceURL   string
 			VPNSizeStr  string
-			CompSizeStr string
 		}{
 			Version:     meta.Version,
-			RunNumber:   meta.RunNumber,
-			ShortSHA:    shortSHA(meta.SHA),
 			CommitTitle: meta.CommitTitle,
 			SourceURL:   base + "/source.json",
 			VPNSizeStr:  fmtBytesHuman(meta.VPNSize),
-			CompSizeStr: fmtBytesHuman(meta.CompanionSize),
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1106,9 +1138,7 @@ func newRepoHandler(distDir, defaultHost, port string) http.Handler {
 	}
 
 	mux.HandleFunc("/"+vpnIPAFileName, serveStatic(filepath.Join(distDir, vpnIPAFileName), "application/octet-stream"))
-	mux.HandleFunc("/"+compIPAFileName, serveStatic(filepath.Join(distDir, compIPAFileName), "application/octet-stream"))
 	mux.HandleFunc("/"+vpnIconFileName, serveStatic(filepath.Join(distDir, vpnIconFileName), "image/png"))
-	mux.HandleFunc("/"+compIconFileName, serveStatic(filepath.Join(distDir, compIconFileName), "image/png"))
 
 	return mux
 }
@@ -1131,7 +1161,7 @@ func serveRepo(distDir, listenAddr, lanHost, port string) error {
 	}
 
 	baseURL := fmt.Sprintf("http://%s:%s", lanHost, port)
-	fmt.Printf("\n[SERVE] GhostFrame iOS OmniSign / ESign Source listening on %s\n", listenAddr)
+	fmt.Printf("\n[SERVE] Kestrel Duo OmniSign / ESign Source listening on %s\n", listenAddr)
 	fmt.Printf("        软件源订阅 URL : %s/source.json\n", baseURL)
 	fmt.Printf("        手机浏览器访问 : %s/\n", baseURL)
 
@@ -1160,7 +1190,7 @@ func detectRepoFromGitOrigin() string {
 			return slug
 		}
 	}
-	return defaultRepo
+	return defaultSourceRepo
 }
 
 func parseGitHubRepoFromRemoteURL(raw string) string {

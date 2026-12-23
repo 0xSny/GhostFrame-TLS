@@ -23,6 +23,12 @@ private struct MobileRuleStatsEnvelope: Decodable {
     let data: GhostRuleStats?
 }
 
+private struct MobileDataEnvelope<T: Decodable>: Decodable {
+    let ok: Bool
+    let error: String?
+    let data: T?
+}
+
 struct GhostBridgeError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -43,6 +49,66 @@ enum GhostMobileBridge {
             return .success(())
         }
         return .failure(GhostBridgeError(message: env.error ?? "Engine failed to start"))
+    }
+
+    static func reloadEngine(configJSON: String) -> Result<Void, Error> {
+        let raw = MobileReloadEngineJSON(configJSON)
+        guard let data = raw.data(using: .utf8),
+              let env = try? JSONDecoder().decode(MobileActionEnvelope.self, from: data) else {
+            return .failure(GhostBridgeError(message: "Unable to decode Go engine reload response"))
+        }
+        if env.ok {
+            return .success(())
+        }
+        return .failure(GhostBridgeError(message: env.error ?? "Engine failed to reload"))
+    }
+
+    static func invokeAction(_ action: String, payloadJSON: String = "{}") -> String {
+        MobileInvokeAction(action, payloadJSON)
+    }
+
+    static func decodeEnvelope<T: Decodable>(_ type: T.Type, from raw: String) -> Result<T, Error> {
+        guard let data = raw.data(using: .utf8),
+              let env = try? JSONDecoder().decode(MobileDataEnvelope<T>.self, from: data) else {
+            return .failure(GhostBridgeError(message: "Unable to decode Go action response"))
+        }
+        if env.ok, let value = env.data {
+            return .success(value)
+        }
+        return .failure(GhostBridgeError(message: env.error ?? "Action failed"))
+    }
+
+    static func updateLinkURI(
+        uri: String,
+        sni: String? = nil,
+        remark: String? = nil,
+        transport: String? = nil,
+        hopRange: String? = nil,
+        upMbps: Int? = nil,
+        downMbps: Int? = nil
+    ) -> Result<GhostNode, Error> {
+        var obj: [String: Any] = ["uri": uri]
+        if let sni = sni { obj["sni"] = sni }
+        if let remark = remark { obj["remark"] = remark }
+        if let transport = transport { obj["transport"] = transport }
+        if let hopRange = hopRange { obj["hop_range"] = hopRange }
+        if let upMbps = upMbps { obj["up_mbps"] = upMbps }
+        if let downMbps = downMbps { obj["down_mbps"] = downMbps }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let json = String(data: data, encoding: .utf8) else {
+            return .failure(GhostBridgeError(message: "Failed to encode update_link payload"))
+        }
+        let raw = invokeAction("update_link", payloadJSON: json)
+        return decodeEnvelope(GhostNode.self, from: raw)
+    }
+
+    static func parseChainURI(_ rawURI: String) -> Result<GhostChainProxyConfig, Error> {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["uri": rawURI]),
+              let json = String(data: data, encoding: .utf8) else {
+            return .failure(GhostBridgeError(message: "Failed to encode parse_chain_uri payload"))
+        }
+        let raw = invokeAction("parse_chain_uri", payloadJSON: json)
+        return decodeEnvelope(GhostChainProxyConfig.self, from: raw)
     }
 
     static func stopEngine() -> Result<Void, Error> {

@@ -1,6 +1,6 @@
 # Kestrel iOS 全能签本地软件源自动同步工具 (`tools/ios-repo-sync`)
 
-零外部依赖的纯 Go 标准库工具：自动从 GitHub Actions `Build Kestrel iOS Dual IPAs` 拉取最新成功的 `Kestrel-Duo-Unsigned.ipa` 与 `Kestrel-Air-Unsigned.ipa`，生成兼容全能签（OmniSign / ESign）与 AltStore 的 `source.json`，并在局域网开放 HTTP 服务供 iPhone 直接下拉刷新重签安装。
+零外部依赖的纯 Go 标准库工具：默认从 `0xSny/Ghost` Releases 拉取最新正式发布的 `Kestrel-Duo-Unsigned.ipa`（也支持 `-from-actions` 从 GitHub Actions `ios-dual-ipa.yml` 下载 artifact），生成兼容全能签（OmniSign / ESign）与 AltStore 的 `source.json`，并在局域网开放 HTTP 服务供 iPhone 直接下拉刷新重签安装。
 
 ## 常用命令
 

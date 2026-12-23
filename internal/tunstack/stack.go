@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"strconv"
@@ -32,9 +33,9 @@ import (
 )
 
 const (
-	tunNICID       tcpip.NICID = 1
-	afINET                     = 2 // POSIX AF_INET (matches iOS NEPacketTunnelFlow protocol family)
-	maxOutBatch                = 32
+	tunNICID    tcpip.NICID = 1
+	afINET                  = 2 // POSIX AF_INET (matches iOS NEPacketTunnelFlow protocol family)
+	maxOutBatch             = 32
 )
 
 func afINET6() int {
@@ -215,6 +216,7 @@ func NewWithOptions(eng *client.Engine, writer PacketWriter, mtu int, lowMem boo
 	ctx, cancel := context.WithCancel(context.Background())
 	fp := NewFakeIPPoolWithPersistence(fakeCap, fakeCachePath)
 	fp.SetIPv6Enabled(eng.IPv6Enabled())
+	fp.SetBlockStunBypass(eng.BlockStunBypass())
 	eng.SetFakeIPLookupFunc(fp.Lookup)
 	s := &Stack{
 		engine:       eng,
@@ -245,6 +247,9 @@ func NewWithOptions(eng *client.Engine, writer PacketWriter, mtu int, lowMem boo
 // PushPacket injects a raw IPv4 or IPv6 packet read from the OS TUN interface into gVisor netstack.
 func (s *Stack) PushPacket(pkt []byte) {
 	if s.closed.Load() || len(pkt) < header.IPv4MinimumSize {
+		return
+	}
+	if s.tryHandleICMPEcho(pkt) {
 		return
 	}
 	ver := pkt[0] >> 4
@@ -393,13 +398,52 @@ func (s *Stack) resolveDestination(dstAddr tcpip.Address, dstPort uint16) (dialT
 	return hp, hp, false, hitFakeRange
 }
 
+func (s *Stack) tryHandleICMPEcho(pkt []byte) bool {
+	if len(pkt) < 28 {
+		return false
+	}
+	switch pkt[0] >> 4 {
+	case 4:
+		reply, ok := buildICMPv4EchoReply(pkt)
+		if !ok {
+			return false
+		}
+		s.packetsIn.Add(1)
+		s.packetsOut.Add(1)
+		s.writer.WritePacket(reply, packetFamily(reply[0]))
+		return true
+	case 6:
+		if !s.engine.IPv6Enabled() {
+			return false
+		}
+		reply, ok := buildICMPv6EchoReply(pkt)
+		if !ok {
+			return false
+		}
+		s.packetsIn.Add(1)
+		s.packetsOut.Add(1)
+		s.writer.WritePacket(reply, packetFamily(reply[0]))
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Stack) respondDNS(query []byte) ([]byte, bool) {
+	s.fakeIP.SetIPv6Enabled(s.engine.IPv6Enabled())
+	s.fakeIP.SetBlockStunBypass(s.engine.BlockStunBypass())
+	return s.fakeIP.HandleDNSQuery(query)
+}
+
 func (s *Stack) handleTCP(r *tcp.ForwarderRequest) {
 	if s.closed.Load() {
 		r.Complete(true)
 		return
 	}
 	id := r.ID()
-	if !s.engine.IPv6Enabled() && id.LocalAddress.Len() == 16 {
+	// Always allow TCP DNS on port 53 (even over IPv6 when IPv6 proxy is disabled)
+	// so dual-stack AAAA queries receive immediate NODATA instead of timing out.
+	if id.LocalPort != 53 && !s.engine.IPv6Enabled() && id.LocalAddress.Len() == 16 {
 		// Fast-reject IPv6 TCP immediately (0ms TCP RST) so Happy Eyeballs falls back to IPv4 without stalling.
 		r.Complete(true)
 		return
@@ -421,9 +465,47 @@ func (s *Stack) handleTCP(r *tcp.ForwarderRequest) {
 
 	ep.SocketOptions().SetKeepAlive(true)
 	conn := gonet.NewTCPConn(&wq, ep)
+	if id.LocalPort == 53 {
+		go s.handleTCPDNS(conn)
+		return
+	}
 	s.tcpConns.Add(1)
 
 	go s.relayTCP(conn, id.LocalAddress, id.LocalPort)
+}
+
+func (s *Stack) handleTCPDNS(conn *gonet.TCPConn) {
+	defer s.activeTCP.Add(-1)
+	defer conn.Close()
+
+	for i := 0; i < 16; i++ {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var lenBuf [2]byte
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return
+		}
+		qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if qLen < 12 || qLen > 4096 {
+			return
+		}
+		query := make([]byte, qLen)
+		if _, err := io.ReadFull(conn, query); err != nil {
+			return
+		}
+		s.dnsQueries.Add(1)
+		resp, ok := s.respondDNS(query)
+		if !ok || len(resp) == 0 {
+			return
+		}
+		var outLen [2]byte
+		binary.BigEndian.PutUint16(outLen[:], uint16(len(resp)))
+		if _, err := conn.Write(outLen[:]); err != nil {
+			return
+		}
+		if _, err := conn.Write(resp); err != nil {
+			return
+		}
+	}
 }
 
 func (s *Stack) relayTCP(conn *gonet.TCPConn, dstAddr tcpip.Address, dstPort uint16) {
@@ -483,6 +565,10 @@ func (s *Stack) handleUDP(r *udp.ForwarderRequest) bool {
 		return false
 	}
 
+	if isWindowsNoisePortOrMulticast(net.IP(id.LocalAddress.AsSlice()), id.LocalPort) {
+		return false
+	}
+
 	if cur := s.activeUDP.Add(1); cur > s.maxActiveUDP {
 		s.activeUDP.Add(-1)
 		return false
@@ -511,8 +597,7 @@ func (s *Stack) handleDNSConn(conn *gonet.UDPConn) {
 	if err != nil || n < 12 {
 		return
 	}
-	s.fakeIP.SetIPv6Enabled(s.engine.IPv6Enabled())
-	if resp, ok := s.fakeIP.HandleDNSQuery(buf[:n]); ok {
+	if resp, ok := s.respondDNS(buf[:n]); ok {
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = conn.Write(resp)
 	}

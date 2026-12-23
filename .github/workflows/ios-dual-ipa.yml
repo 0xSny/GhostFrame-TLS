@@ -1,4 +1,4 @@
-name: Build iOS Dual Unsigned IPAs
+name: Build Kestrel Duo Unsigned IPA
 
 on:
   workflow_dispatch:

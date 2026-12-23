@@ -549,3 +549,211 @@ func TestStackIPv6DisabledTCPFastRSTAndLargeUDPRelay(t *testing.T) {
 		t.Fatalf("echoed >4KB UDP payload mismatch: got %d bytes want %d bytes", len(gotPayload), len(bigPayload))
 	}
 }
+
+func buildIPv4ICMPv4EchoRequest(srcIP, dstIP [4]byte, id, seq uint16, payload []byte) []byte {
+	totalLen := header.IPv4MinimumSize + 8 + len(payload)
+	pkt := make([]byte, totalLen)
+	ipHdr := header.IPv4(pkt[:header.IPv4MinimumSize])
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    1, // ICMPv4
+		SrcAddr:     tcpip.AddrFrom4(srcIP),
+		DstAddr:     tcpip.AddrFrom4(dstIP),
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	pkt[header.IPv4MinimumSize] = 8 // Echo Request
+	pkt[header.IPv4MinimumSize+1] = 0
+	binary.BigEndian.PutUint16(pkt[header.IPv4MinimumSize+4:header.IPv4MinimumSize+6], id)
+	binary.BigEndian.PutUint16(pkt[header.IPv4MinimumSize+6:header.IPv4MinimumSize+8], seq)
+	copy(pkt[header.IPv4MinimumSize+8:], payload)
+	binary.BigEndian.PutUint16(pkt[header.IPv4MinimumSize+2:header.IPv4MinimumSize+4], internetChecksum(pkt[header.IPv4MinimumSize:]))
+	return pkt
+}
+
+func TestStackTCPDNSNoiseFilterAndICMPEcho(t *testing.T) {
+	client.SetNoSysProxy(true)
+	eng, err := client.NewEngine("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.SetEnableIPv6(false); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &captureWriter{ch: make(chan []byte, 32)}
+	st, err := NewWithOptions(eng, w, 1400, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. ICMPv4 Echo Request to 198.18.0.1 gets an immediate Echo Reply.
+	echoReq := buildIPv4ICMPv4EchoRequest([4]byte{198, 18, 0, 2}, [4]byte{198, 18, 0, 1}, 0x1234, 1, []byte("ping"))
+	st.PushPacket(echoReq)
+	select {
+	case out := <-w.ch:
+		if len(out) < header.IPv4MinimumSize+8 || out[9] != 1 || out[header.IPv4MinimumSize] != 0 {
+			t.Fatalf("expected ICMPv4 Echo Reply (type=0), got proto=%d type=%d len=%d", out[9], out[header.IPv4MinimumSize], len(out))
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for ICMPv4 Echo Reply")
+	}
+
+	// 2. Multicast / mDNS noise packet (224.0.0.251:5353) must be dropped without incrementing UDPConns.
+	mdnsPkt := buildIPv4UDPPacket([4]byte{198, 18, 0, 2}, [4]byte{224, 0, 0, 251}, 5353, 5353, []byte("mdns-noise"))
+	st.PushPacket(mdnsPkt)
+	time.Sleep(50 * time.Millisecond)
+	if got := st.Stats().UDPConns; got != 0 {
+		t.Fatalf("expected multicast mDNS packet to be filtered, got UDPConns=%d", got)
+	}
+
+	// 3. TCP DNS over IPv4 (198.18.0.1:53) returns a Fake-IP A record.
+	var src4, dst4 [4]byte = [4]byte{198, 18, 0, 2}, [4]byte{198, 18, 0, 1}
+	runTCPDNSTest := func(isV6 bool, qDomain string, qType uint16, txID uint16) []byte {
+		const clientPort uint16 = 52345
+		seq := uint32(1000)
+		buildTCP := func(flags header.TCPFlags, ack uint32, payload []byte) []byte {
+			if !isV6 {
+				tot := header.IPv4MinimumSize + header.TCPMinimumSize + len(payload)
+				pkt := make([]byte, tot)
+				ip := header.IPv4(pkt[:header.IPv4MinimumSize])
+				ip.Encode(&header.IPv4Fields{
+					TotalLength: uint16(tot),
+					TTL:         64,
+					Protocol:    uint8(header.TCPProtocolNumber),
+					SrcAddr:     tcpip.AddrFrom4(src4),
+					DstAddr:     tcpip.AddrFrom4(dst4),
+				})
+				ip.SetChecksum(^ip.CalculateChecksum())
+				th := header.TCP(pkt[header.IPv4MinimumSize:])
+				th.Encode(&header.TCPFields{
+					SrcPort: clientPort, DstPort: 53, SeqNum: seq, AckNum: ack,
+					DataOffset: header.TCPMinimumSize, Flags: flags, WindowSize: 65535,
+				})
+				copy(pkt[header.IPv4MinimumSize+header.TCPMinimumSize:], payload)
+				xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, tcpip.AddrFrom4(src4), tcpip.AddrFrom4(dst4), uint16(header.TCPMinimumSize+len(payload)))
+				xsum = checksum.Checksum(payload, xsum)
+				th.SetChecksum(^th.CalculateChecksum(xsum))
+				return pkt
+			}
+			var s6, d6 [16]byte
+			copy(s6[:], net.ParseIP("fd18:c612::2").To16())
+			copy(d6[:], net.ParseIP("fd18:c612::1").To16())
+			tcpLen := header.TCPMinimumSize + len(payload)
+			pkt := make([]byte, header.IPv6MinimumSize+tcpLen)
+			ip := header.IPv6(pkt[:header.IPv6MinimumSize])
+			ip.Encode(&header.IPv6Fields{
+				PayloadLength: uint16(tcpLen), TransportProtocol: header.TCPProtocolNumber,
+				HopLimit: 64, SrcAddr: tcpip.AddrFrom16(s6), DstAddr: tcpip.AddrFrom16(d6),
+			})
+			th := header.TCP(pkt[header.IPv6MinimumSize:])
+			th.Encode(&header.TCPFields{
+				SrcPort: clientPort + 1, DstPort: 53, SeqNum: seq, AckNum: ack,
+				DataOffset: header.TCPMinimumSize, Flags: flags, WindowSize: 65535,
+			})
+			copy(pkt[header.IPv6MinimumSize+header.TCPMinimumSize:], payload)
+			xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, tcpip.AddrFrom16(s6), tcpip.AddrFrom16(d6), uint16(tcpLen))
+			xsum = checksum.Checksum(payload, xsum)
+			th.SetChecksum(^th.CalculateChecksum(xsum))
+			return pkt
+		}
+
+		// Drain stale outbound packets.
+		for {
+			select {
+			case <-w.ch:
+			default:
+				goto sendSYN
+			}
+		}
+	sendSYN:
+		st.PushPacket(buildTCP(header.TCPFlagSyn, 0, nil))
+		seq++
+
+		var srvSeq uint32
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case out := <-w.ch:
+				off := header.IPv4MinimumSize
+				if out[0]>>4 == 6 {
+					off = header.IPv6MinimumSize
+				}
+				th := header.TCP(out[off:])
+				if th.Flags().Contains(header.TCPFlagSyn | header.TCPFlagAck) {
+					srvSeq = th.SequenceNumber()
+					goto sendReq
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for TCP DNS SYN-ACK (v6=%v)", isV6)
+			}
+		}
+	sendReq:
+		q := buildDNSQuery(txID, qDomain, qType)
+		framed := make([]byte, 2+len(q))
+		binary.BigEndian.PutUint16(framed[:2], uint16(len(q)))
+		copy(framed[2:], q)
+		st.PushPacket(buildTCP(header.TCPFlagAck, srvSeq+1, nil))
+		st.PushPacket(buildTCP(header.TCPFlagAck|header.TCPFlagPsh, srvSeq+1, framed))
+
+		for {
+			select {
+			case out := <-w.ch:
+				off := header.IPv4MinimumSize
+				if out[0]>>4 == 6 {
+					off = header.IPv6MinimumSize
+				}
+				th := header.TCP(out[off:])
+				payload := out[off+int(th.DataOffset()):]
+				if len(payload) >= 2 {
+					n := int(binary.BigEndian.Uint16(payload[:2]))
+					if n >= 12 && len(payload) >= 2+n {
+						return payload[2 : 2+n]
+					}
+					if n >= 12 && len(payload) == 2 {
+						// gVisor split the 2-byte length prefix and DNS body across two TCP segments.
+						var body []byte
+						for len(body) < n {
+							select {
+							case more := <-w.ch:
+								mo := header.IPv4MinimumSize
+								if more[0]>>4 == 6 {
+									mo = header.IPv6MinimumSize
+								}
+								mth := header.TCP(more[mo:])
+								mp := more[mo+int(mth.DataOffset()):]
+								if len(mp) > 0 {
+									body = append(body, mp...)
+								}
+							case <-deadline:
+								t.Fatalf("timed out waiting for TCP DNS body (v6=%v)", isV6)
+							}
+						}
+						return body[:n]
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for TCP DNS reply (v6=%v)", isV6)
+			}
+		}
+	}
+
+	resp4 := runTCPDNSTest(false, "tcpdns.example.org", 1, 0x3344)
+	if binary.BigEndian.Uint16(resp4[0:2]) != 0x3344 || binary.BigEndian.Uint16(resp4[6:8]) != 1 {
+		t.Fatalf("unexpected TCP DNSv4 response: txid=0x%x an=%d", binary.BigEndian.Uint16(resp4[0:2]), binary.BigEndian.Uint16(resp4[6:8]))
+	}
+	if ip := net.IPv4(resp4[len(resp4)-4], resp4[len(resp4)-3], resp4[len(resp4)-2], resp4[len(resp4)-1]); !IsFakeIP(ip) {
+		t.Fatalf("expected Fake-IP from TCP DNSv4, got %s", ip)
+	}
+
+	// 4. TCP DNS AAAA over IPv6 while IPv6 disabled must return immediate NODATA (RCODE=0, ANCOUNT=0).
+	resp6 := runTCPDNSTest(true, "tcpdns6.example.org", 28, 0x5566)
+	if binary.BigEndian.Uint16(resp6[0:2]) != 0x5566 || binary.BigEndian.Uint16(resp6[6:8]) != 0 {
+		t.Fatalf("expected TCP DNSv6 NODATA when IPv6 disabled, txid=0x%x an=%d", binary.BigEndian.Uint16(resp6[0:2]), binary.BigEndian.Uint16(resp6[6:8]))
+	}
+	if rcode := binary.BigEndian.Uint16(resp6[2:4]) & 0x0F; rcode != 0 {
+		t.Fatalf("expected RCODE=0, got %d", rcode)
+	}
+}

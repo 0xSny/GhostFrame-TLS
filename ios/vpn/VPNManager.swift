@@ -37,8 +37,8 @@ final class VPNManager: GhostBackend {
     private let directSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 2.0
-        cfg.timeoutIntervalForResource = 3.0
+        cfg.timeoutIntervalForRequest = 5.0
+        cfg.timeoutIntervalForResource = 35.0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg)
     }()
@@ -214,6 +214,78 @@ final class VPNManager: GhostBackend {
                     }
                 }
             }
+        }
+    }
+
+    func invokeAction(
+        _ action: String,
+        payloadJSON: String,
+        timeout: TimeInterval,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        let offlineCapable: Set<String> = [
+            "update_link", "parse_chain_uri", "check_update",
+            "ping_node", "ping_all_nodes",
+            "traffic_stats", "traffic_reset"
+        ]
+        if isConnected || isTransitioning {
+            sendIPC(action: "invoke", subAction: action, configJSON: payloadJSON) { [weak self] resp in
+                if let resp = resp {
+                    if let payload = resp.payload, !payload.isEmpty {
+                        completion(.success(payload))
+                        return
+                    }
+                    if resp.ok {
+                        completion(.success("{\"ok\":true}"))
+                    } else {
+                        completion(.failure(GhostBridgeError(message: resp.error ?? "Action failed")))
+                    }
+                    return
+                }
+                Task { @MainActor in
+                    guard let self = self else {
+                        completion(.failure(GhostBridgeError(message: "VPN manager unavailable")))
+                        return
+                    }
+                    let reqObj: [String: Any] = ["action": action, "payload": payloadJSON]
+                    let body = try? JSONSerialization.data(withJSONObject: reqObj)
+                    self.fetchLoopbackHTTP(method: "POST", path: "/_ksl/action", body: body, timeout: timeout) { data, err in
+                        if let data = data, let text = String(data: data, encoding: .utf8) {
+                            completion(.success(text))
+                        } else {
+                            completion(.failure(err ?? GhostBridgeError(message: "Action request failed")))
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if offlineCapable.contains(action.lowercased()) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let raw = GhostMobileBridge.invokeAction(action, payloadJSON: payloadJSON)
+                completion(.success(raw))
+            }
+            return
+        }
+        completion(.failure(GhostBridgeError(message: "请先连接安全隧道")))
+    }
+
+    func syncProviderConfiguration(config: GhostEngineConfig, node: GhostNode) {
+        if currentMgmtToken.isEmpty {
+            currentMgmtToken = Self.generateRandomTokenHex()
+        }
+        var effectiveConfig = config
+        effectiveConfig.mgmtToken = currentMgmtToken
+        appliedServerHost = node.host
+        appliedRouteMode = effectiveConfig.routeMode.lowercased()
+        appliedEnableIPv6 = effectiveConfig.enableIPv6
+        appliedHTTPPort = effectiveConfig.httpPort
+        currentHTTPPort = effectiveConfig.httpPort
+
+        loadOrCreateManager { [weak self] result in
+            guard let self = self, case .success(let mgr) = result else { return }
+            self.writeProviderConfiguration(on: mgr, config: effectiveConfig, node: node)
+            mgr.saveToPreferences { _ in }
         }
     }
 
@@ -494,7 +566,7 @@ final class VPNManager: GhostBackend {
                             let fallbackErr = NSError(
                                 domain: "com.kestrel.duo",
                                 code: -2,
-                                userInfo: [NSLocalizedDescriptionKey: "系统未拉起或立即终止了 PacketTunnel 扩展（无附加系统错误码）。若个人证书或重签工具未真正授予扩展 Network Extensions 权限，请切换同批次产出的 Kestrel Air 版本。"]
+                                userInfo: [NSLocalizedDescriptionKey: "系统未拉起或立即终止了 PacketTunnel 扩展（无附加系统错误码）。请检查全能签 / ESign / SideStore 或开发者证书是否已勾选并保留 Network Extensions（packet-tunnel-provider）权限。"]
                             )
                             self.handleError(fallbackErr, stage: "PacketTunnel 扩展未能保持运行")
                         }
@@ -590,14 +662,14 @@ final class VPNManager: GhostBackend {
         }
     }
 
-    private func fetchLoopbackHTTP(method: String, path: String, body: Data?, completion: @escaping (Data?, Error?) -> Void) {
+    private func fetchLoopbackHTTP(method: String, path: String, body: Data?, timeout: TimeInterval = 3.0, completion: @escaping (Data?, Error?) -> Void) {
         guard let url = URL(string: "http://127.0.0.1:\(currentHTTPPort)\(path)") else {
             completion(nil, nil)
             return
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 2.0
+        req.timeoutInterval = timeout
         if !currentMgmtToken.isEmpty {
             req.setValue(currentMgmtToken, forHTTPHeaderField: "X-Kestrel-Token")
         }
@@ -623,12 +695,12 @@ final class VPNManager: GhostBackend {
         }.resume()
     }
 
-    private func sendIPC(action: String, configJSON: String?, completion: @escaping (TunnelIPCResponse?) -> Void) {
+    private func sendIPC(action: String, subAction: String? = nil, configJSON: String?, completion: @escaping (TunnelIPCResponse?) -> Void) {
         guard let session = manager?.connection as? NETunnelProviderSession else {
             completion(nil)
             return
         }
-        let req = TunnelIPCRequest(action: action, configJSON: configJSON, iface: nil)
+        let req = TunnelIPCRequest(action: action, subAction: subAction, configJSON: configJSON, iface: nil)
         guard let reqData = try? JSONEncoder().encode(req) else {
             completion(nil)
             return
@@ -678,9 +750,9 @@ final class VPNManager: GhostBackend {
         lastDisconnectErrorText = "[\(nsErr.domain):\(nsErr.code)] \(nsErr.localizedDescription)"
         let hint: String
         if nsErr.domain == NEVPNErrorDomain && (nsErr.code == NEVPNError.configurationInvalid.rawValue || nsErr.code == NEVPNError.configurationReadWriteFailed.rawValue) {
-            hint = "系统返回 NEVPNError (Code \(nsErr.code))。如果个人证书实际无 Network Extensions 高权或全能签未保留 packet-tunnel-provider 权限，请改用同包产出的 Kestrel Air 伴侣版。"
+            hint = "系统返回 NEVPNError (Code \(nsErr.code))。请确认签名证书与描述文件已开启 Network Extensions 权限，且重签工具保留了 packet-tunnel-provider 权限（主 App 与 KestrelTunnel 扩展 Bundle ID 需前缀一致）。"
         } else {
-            hint = "请检查全能签重签配置是否保留了 packet-tunnel-provider 权限，或查看下方扩展 Bundle ID 是否一致。"
+            hint = "请检查全能签 / ESign 重签配置是否保留了 packet-tunnel-provider 权限，或查看下方扩展 Bundle ID 是否一致。"
         }
 
         let report = GhostTunnelErrorReport(
