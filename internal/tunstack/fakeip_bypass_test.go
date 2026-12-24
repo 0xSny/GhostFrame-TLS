@@ -47,6 +47,7 @@ func TestReservedBypassRejectsSiteControlledNames(t *testing.T) {
 		"0.pool.ntp.org",
 		"xbox.ipv6.microsoft.com",
 		"www.msftconnecttest.com",
+		"captive.apple.com",
 		"a.b.local",
 		"printer.lan",
 	}

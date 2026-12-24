@@ -71,6 +71,7 @@ func ResetNAT64Cache() {
 	nat64Prefix = [12]byte{}
 	nat64ExpiresAt = time.Time{}
 	nat64Mu.Unlock()
+	ifaceCacheResetFn()
 	ClearDirectDNSCache()
 }
 

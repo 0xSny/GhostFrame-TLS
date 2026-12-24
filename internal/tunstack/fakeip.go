@@ -53,10 +53,10 @@ type FakeIPPool struct {
 	customBypassSuffixes []string
 	bypassSuffixes       []string
 	realIPToHost         map[string]realIPEntry
-	cachePath      string
-	dirty          bool
-	stopCh         chan struct{}
-	closeOnce      sync.Once
+	cachePath            string
+	dirty                bool
+	stopCh               chan struct{}
+	closeOnce            sync.Once
 }
 
 type realIPEntry struct {
@@ -70,12 +70,13 @@ const (
 )
 
 var defaultDesktopBypassPatterns = []string{
-	// Windows NCSI (Network Connectivity Status Indicator)
+	// Windows NCSI & Apple Captive Portal Connectivity Checks
 	"msftconnecttest.com",
 	"*.msftconnecttest.com",
 	"msftncsi.com",
 	"*.msftncsi.com",
 	"dns.msftncsi.com",
+	"captive.apple.com",
 
 	// NTP / Time Sync
 	// Every pattern here is anchored to a domain owned by the time provider (or a restricted registry
@@ -951,8 +952,8 @@ func (p *FakeIPPool) HandleDNSQuery(query []byte) ([]byte, bool) {
 		var ans [16]byte
 		ans[0] = 0xC0
 		ans[1] = 0x0C
-		binary.BigEndian.PutUint16(ans[2:4], 1)            // TYPE A
-		binary.BigEndian.PutUint16(ans[4:6], 1)            // CLASS IN
+		binary.BigEndian.PutUint16(ans[2:4], 1)             // TYPE A
+		binary.BigEndian.PutUint16(ans[4:6], 1)             // CLASS IN
 		binary.BigEndian.PutUint32(ans[6:10], fakeIPDNSTTL) // TTL 2s
 		binary.BigEndian.PutUint16(ans[10:12], 4)
 		copy(ans[12:16], fakeIP[:])
@@ -962,8 +963,8 @@ func (p *FakeIPPool) HandleDNSQuery(query []byte) ([]byte, bool) {
 		var ans [28]byte
 		ans[0] = 0xC0
 		ans[1] = 0x0C
-		binary.BigEndian.PutUint16(ans[2:4], 28)           // TYPE AAAA
-		binary.BigEndian.PutUint16(ans[4:6], 1)            // CLASS IN
+		binary.BigEndian.PutUint16(ans[2:4], 28)            // TYPE AAAA
+		binary.BigEndian.PutUint16(ans[4:6], 1)             // CLASS IN
 		binary.BigEndian.PutUint32(ans[6:10], fakeIPDNSTTL) // TTL 2s
 		binary.BigEndian.PutUint16(ans[10:12], 16)
 		copy(ans[12:28], fakeIP6[:])

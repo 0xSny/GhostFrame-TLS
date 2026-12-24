@@ -329,3 +329,56 @@ func TestDirectLookupHostIPsSingleflightAndIPv4Family(t *testing.T) {
 		t.Fatalf("expected 0 AAAA queries for ip4 family, got %d", q6)
 	}
 }
+
+func TestDirectLookupHostIPsParallelRaceAndFallback(t *testing.T) {
+	ClearDirectDNSCache()
+	t.Cleanup(func() {
+		directDNSCacheMu.Lock()
+		directDNSServersOverride = nil
+		directDNSCacheMu.Unlock()
+		SetPhysicalDNSFallback(nil)
+		ClearDirectDNSCache()
+	})
+
+	// Primary DNS stalls for 1.5s (simulating packet loss/throttling); secondary answers in 10ms.
+	slowSrv := startMockUDPDNSServer(t, func(qname string, qtype uint16) [][]byte {
+		time.Sleep(1500 * time.Millisecond)
+		if qtype == 1 {
+			return [][]byte{{114, 114, 114, 114}}
+		}
+		return nil
+	})
+	fastSrv := startMockUDPDNSServer(t, func(qname string, qtype uint16) [][]byte {
+		if qtype == 1 {
+			return [][]byte{{119, 29, 29, 29}}
+		}
+		return nil
+	})
+
+	directDNSCacheMu.Lock()
+	directDNSServersOverride = []string{slowSrv, fastSrv}
+	directDNSCacheMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	t0 := time.Now()
+	ips, err := DirectLookupHostIPsFamily(ctx, "race.example.cn", "ip4")
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("parallel race failed: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(net.IPv4(119, 29, 29, 29)) {
+		t.Fatalf("expected fast server answer 119.29.29.29, got %v", ips)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("parallel race took too long (%v); slow primary stalled lookup", elapsed)
+	}
+
+	// SetPhysicalDNSFallback must strip Fake-IP and loopback addresses.
+	SetPhysicalDNSFallback([]string{"198.18.0.1", "127.0.0.1", "192.168.1.1", "192.168.1.1:53"})
+	fb := PhysicalDNSFallback()
+	if len(fb) != 1 || fb[0] != "192.168.1.1:53" {
+		t.Fatalf("unexpected sanitized physical DNS fallback: %v", fb)
+	}
+}

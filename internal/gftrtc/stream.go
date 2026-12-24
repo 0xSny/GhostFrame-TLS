@@ -12,21 +12,27 @@ import (
 
 // Inner frame type identifiers carried inside decrypted SRTP plaintext after the 6-byte FEC header.
 const (
-	FramePadding     byte = 0x00
-	FrameStreamOpen  byte = 0x01
-	FrameStreamData  byte = 0x02
-	FrameStreamFIN   byte = 0x03
-	FrameStreamRST   byte = 0x04
-	FrameStreamWin   byte = 0x05
-	FrameSACK        byte = 0x06
-	FrameUDPDatagram byte = 0x07
-	FrameUDPClose    byte = 0x08
-	FramePing        byte = 0x09
-	FramePong        byte = 0x0A
+	FramePadding        byte = 0x00
+	FrameStreamOpen     byte = 0x01
+	FrameStreamData     byte = 0x02
+	FrameStreamFIN      byte = 0x03
+	FrameStreamRST      byte = 0x04
+	FrameStreamWin      byte = 0x05
+	FrameSACK           byte = 0x06
+	FrameUDPDatagram    byte = 0x07
+	FrameUDPClose       byte = 0x08
+	FramePing           byte = 0x09
+	FramePong           byte = 0x0A
 	FrameRekey          byte = 0x0B
 	FrameSessionWin     byte = 0x0C
 	FrameStreamRSTFinal byte = 0x0D
 	FrameDataBlocked    byte = 0x0E
+	FrameSACKOWD        byte = 0x0F
+	FrameHARQReq        byte = 0x10
+	FrameSizeProbeReq   byte = 0x11
+	FrameSizeProbeResp  byte = 0x12
+	FrameSizeWindow     byte = 0x13
+	FramePQKeyExchange  byte = 0x14
 )
 
 const (
@@ -140,6 +146,25 @@ func encodeFrameSACK(largest uint64, delayUs uint32, blocks []SACKBlock) []byte 
 	binary.BigEndian.PutUint32(b[9:13], delayUs)
 	b[13] = byte(len(blocks))
 	off := 14
+	for _, blk := range blocks {
+		binary.BigEndian.PutUint16(b[off:off+2], blk.Gap)
+		binary.BigEndian.PutUint16(b[off+2:off+4], blk.Len)
+		off += 4
+	}
+	return b
+}
+
+func encodeFrameSACKOWD(largest uint64, delayUs uint32, recvTsUs int64, blocks []SACKBlock) []byte {
+	if len(blocks) > MaxSACKBlocks {
+		blocks = blocks[:MaxSACKBlocks]
+	}
+	b := make([]byte, 22+len(blocks)*4)
+	b[0] = FrameSACKOWD
+	binary.BigEndian.PutUint64(b[1:9], largest)
+	binary.BigEndian.PutUint32(b[9:13], delayUs)
+	binary.BigEndian.PutUint64(b[13:21], uint64(recvTsUs))
+	b[21] = byte(len(blocks))
+	off := 22
 	for _, blk := range blocks {
 		binary.BigEndian.PutUint16(b[off:off+2], blk.Gap)
 		binary.BigEndian.PutUint16(b[off+2:off+4], blk.Len)

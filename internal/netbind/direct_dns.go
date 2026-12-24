@@ -1,17 +1,20 @@
 package netbind
 
 import (
+	"bufio"
 	"context"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	directDNSDialTimeout = 2500 * time.Millisecond
-	directDNSCacheTTL    = 60 * time.Second
-	directDNSCacheMax    = 512
+	directDNSDialTimeout     = 2500 * time.Millisecond
+	directDNSRaceWaveTimeout = 1200 * time.Millisecond
+	directDNSCacheTTL        = 120 * time.Second
+	directDNSCacheMax        = 2048
 )
 
 var (
@@ -30,22 +33,76 @@ var (
 )
 
 // SetPhysicalDNSFallback registers DHCP/physical interface DNS servers as fallback
-// after public direct DNS servers (used on Windows corporate networks where 223.5.5.5 may be blocked).
+// after public direct DNS servers (used on corporate/campus/hotel networks where 223.5.5.5 may be blocked).
 func SetPhysicalDNSFallback(servers []string) {
 	clean := make([]string, 0, len(servers))
+	seen := make(map[string]struct{}, len(servers))
 	for _, s := range servers {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
-		if _, _, err := net.SplitHostPort(s); err != nil {
+		host := s
+		if h, _, err := net.SplitHostPort(s); err == nil {
+			host = h
+		} else {
 			s = net.JoinHostPort(strings.Trim(s, "[]"), "53")
 		}
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || IsFakeIP(ip) {
+				continue
+			}
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
 		clean = append(clean, s)
 	}
 	directDNSCacheMu.Lock()
 	physicalDNSFallback = clean
 	directDNSCacheMu.Unlock()
+}
+
+// PhysicalDNSFallback returns a copy of currently registered physical DHCP DNS fallback servers.
+func PhysicalDNSFallback() []string {
+	directDNSCacheMu.Lock()
+	out := append([]string(nil), physicalDNSFallback...)
+	directDNSCacheMu.Unlock()
+	return out
+}
+
+// RefreshPhysicalDNSFallbackFromResolvConf reads non-loopback, non-Fake-IP nameservers from
+// /etc/resolv.conf (e.g. inside iOS NEPacketTunnelProvider before TUN DNS overrides resolv.conf)
+// and updates physicalDNSFallback only when at least one valid physical DNS server is discovered.
+func RefreshPhysicalDNSFallbackFromResolvConf() {
+	f, err := os.Open("/etc/resolv.conf")
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	var found []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		ln := strings.TrimSpace(sc.Text())
+		if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, ";") {
+			continue
+		}
+		fields := strings.Fields(ln)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "nameserver") {
+			ipStr := strings.Trim(fields[1], "[]")
+			if z := strings.IndexByte(ipStr, '%'); z >= 0 {
+				ipStr = ipStr[:z]
+			}
+			if ip := net.ParseIP(ipStr); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsMulticast() && !IsFakeIP(ip) {
+				found = append(found, net.JoinHostPort(ip.String(), "53"))
+			}
+		}
+	}
+	if len(found) > 0 {
+		SetPhysicalDNSFallback(found)
+	}
 }
 
 type directDNSCacheEntry struct {
@@ -284,39 +341,15 @@ func DirectLookupHostIPsFamily(ctx context.Context, host, network string) ([]net
 	}
 
 	servers := directDNSServersForPhysical()
-	var lastErr error
-	sawFake := false
-
-	for _, srv := range servers {
-		perTryCtx := ctx
-		var cancelTry context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			perTryCtx, cancelTry = context.WithTimeout(ctx, directDNSDialTimeout)
-		}
-		ips, err := newDirectResolver(srv).LookupIP(perTryCtx, fam, h)
-		if cancelTry != nil {
-			cancelTry()
-		}
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		clean, hadFake := filterNonFakeIPs(ips)
-		if hadFake {
-			sawFake = true
-		}
-		if len(clean) > 0 {
-			putCachedDirectDNS(cacheKey, clean)
-			call.ips = clean
-			directDNSInflightMu.Lock()
-			delete(directDNSInflight, cacheKey)
-			directDNSInflightMu.Unlock()
-			close(call.done)
-			return cloneIPSlice(clean), nil
-		}
+	clean, sawFake, lastErr := lookupDirectWaveRace(ctx, servers, fam, h)
+	if len(clean) > 0 {
+		putCachedDirectDNS(cacheKey, clean)
+		call.ips = clean
+		directDNSInflightMu.Lock()
+		delete(directDNSInflight, cacheKey)
+		directDNSInflightMu.Unlock()
+		close(call.done)
+		return cloneIPSlice(clean), nil
 	}
 
 	var resErr error
@@ -333,4 +366,102 @@ func DirectLookupHostIPsFamily(ctx context.Context, host, network string) ([]net
 	directDNSInflightMu.Unlock()
 	close(call.done)
 	return nil, resErr
+}
+
+// lookupDirectWaveRace races up to 2 DNS servers in parallel per wave so a single packet loss
+// or throttled public DNS (e.g. 223.5.5.5 on cellular) never stalls direct connections for 2.5s.
+func lookupDirectWaveRace(ctx context.Context, servers []string, fam, host string) (clean []net.IP, sawFake bool, lastErr error) {
+	if len(servers) == 0 {
+		return nil, false, nil
+	}
+	type raceRes struct {
+		ips     []net.IP
+		hadFake bool
+		err     error
+	}
+
+	for off := 0; off < len(servers); {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		end := off + 2
+		if end > len(servers) {
+			end = len(servers)
+		}
+		wave := servers[off:end]
+		off = end
+		hasMore := off < len(servers)
+
+		if len(wave) == 1 {
+			waveCtx := ctx
+			var cancelWave context.CancelFunc
+			if hasMore {
+				waveCtx, cancelWave = context.WithTimeout(ctx, directDNSRaceWaveTimeout)
+			} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				waveCtx, cancelWave = context.WithTimeout(ctx, directDNSDialTimeout)
+			}
+			ips, err := newDirectResolver(wave[0]).LookupIP(waveCtx, fam, host)
+			if cancelWave != nil {
+				cancelWave()
+			}
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			c, hadFake := filterNonFakeIPs(ips)
+			if hadFake {
+				sawFake = true
+			}
+			if len(c) > 0 {
+				return c, sawFake, nil
+			}
+			continue
+		}
+
+		waveTimeout := directDNSDialTimeout
+		if hasMore {
+			waveTimeout = directDNSRaceWaveTimeout
+		}
+		waveCtx, cancelWave := context.WithTimeout(ctx, waveTimeout)
+		ch := make(chan raceRes, len(wave))
+		for _, srv := range wave {
+			go func(targetSrv string) {
+				ips, err := newDirectResolver(targetSrv).LookupIP(waveCtx, fam, host)
+				if err != nil {
+					ch <- raceRes{err: err}
+					return
+				}
+				c, hadFake := filterNonFakeIPs(ips)
+				ch <- raceRes{ips: c, hadFake: hadFake}
+			}(srv)
+		}
+
+		for range wave {
+			select {
+			case <-ctx.Done():
+				cancelWave()
+				if lastErr == nil {
+					lastErr = ctx.Err()
+				}
+				return nil, sawFake, lastErr
+			case r := <-ch:
+				if r.hadFake {
+					sawFake = true
+				}
+				if r.err != nil {
+					lastErr = r.err
+					continue
+				}
+				if len(r.ips) > 0 {
+					cancelWave()
+					return r.ips, sawFake, nil
+				}
+			}
+		}
+		cancelWave()
+	}
+	return nil, sawFake, lastErr
 }

@@ -1167,10 +1167,12 @@ final class GhostAppViewModel: ObservableObject {
             ruleLine = "DOMAIN-SUFFIX,\(cleanHost),\(act)"
         }
 
-        let targetType = ruleLine.split(separator: ",").first.map(String.init) ?? ""
+        let ruleParts = ruleLine.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let targetType = ruleParts.first ?? ""
+        let targetValue = ruleParts.count >= 2 ? ruleParts[1] : cleanHost
         var lines = parsedCustomRules.filter { existing in
             let parts = existing.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            return !(parts.count >= 2 && parts[0] == targetType.lowercased() && parts[1] == cleanHost)
+            return !(parts.count >= 2 && parts[0] == targetType && parts[1] == targetValue)
         }
         lines.insert(ruleLine, at: 0)
         customRulesText = lines.joined(separator: "\n")

@@ -656,6 +656,34 @@ func TestWebPanelRTCConfigUpdateAndSVGQR(t *testing.T) {
 	if !persistedV6.DisableIPv6 || persistedV6.IsIPv6Enabled() {
 		t.Fatalf("expected persisted DisableIPv6=true, got %+v", persistedV6)
 	}
+
+	// Update host-wide max_rate_mbps via PUT /api/rtc and verify persistence + live RTCListener hot-reload
+	mrReq, _ := http.NewRequest(http.MethodPut, base+"/api/rtc", strings.NewReader(`{"hop_range":"20000-40000","up_mbps":30,"down_mbps":100,"max_rate_mbps":120,"remark":"Tokyo-VIP","ipv6_enabled":false}`))
+	mrReq.Header.Set("Content-Type", "application/json")
+	mrReq.Header.Set("X-CSRF-Token", sessData.CSRF)
+	mrResp, err := pcli.Do(mrReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mrData struct {
+		OK          bool `json:"ok"`
+		MaxRateMbps int  `json:"max_rate_mbps"`
+	}
+	_ = json.NewDecoder(mrResp.Body).Decode(&mrData)
+	mrResp.Body.Close()
+	if mrResp.StatusCode != 200 || !mrData.OK || mrData.MaxRateMbps != 120 {
+		t.Fatalf("expected max_rate_mbps=120 after PUT /api/rtc, got status=%d body=%+v", mrResp.StatusCode, mrData)
+	}
+	persistedMR, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(%s) failed: %v", cfgPath, err)
+	}
+	if persistedMR.MaxRateMbps != 120 {
+		t.Fatalf("expected persisted MaxRateMbps=120, got %+v", persistedMR)
+	}
+	if ln := srv.rtcLn.Load(); ln != nil && ln.GlobalMaxRateMbps() != 120 {
+		t.Fatalf("expected live RTCListener GlobalMaxRateMbps=120, got %d", ln.GlobalMaxRateMbps())
+	}
 }
 
 func TestFastOutboundIPv6Toggle(t *testing.T) {

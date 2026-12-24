@@ -687,3 +687,83 @@ func TestRouterBlockStunBypassInRuleMode(t *testing.T) {
 		t.Fatal("expected BlockStunBypass restored to false")
 	}
 }
+
+func TestAppleCNDirectAndPrivateRelayProxy(t *testing.T) {
+	r := NewRouter()
+
+	appleDirect := []string{
+		"courier.push.apple.com:443",
+		"init.push.apple.com:443",
+		"push-apple.com.akadns.net:443",
+		"gateway.icloud.com:443",
+		"setup.icloud.com:443",
+		"p55-ckdatabasews.icloud.com:443",
+		"icloud-content.com:443",
+		"api.apple-cloudkit.com:443",
+		"gs-loc-cn.ls-apple.com.akadns.net:443",
+		"gspe1-ssl.ls.apple.com:443",
+		"time.apple.com:123",
+		"time-ios.apple.com:123",
+		"captive.apple.com:80",
+		"gateway.fe2.apple-dns.net:443",
+		"bag.itunes.apple.com:443",
+		"amp-api.apps.apple.com:443",
+	}
+	for _, hp := range appleDirect {
+		if act, reason := r.DecideWithReason(RouteRule, hp); act != ActionDirect {
+			t.Fatalf("expected ActionDirect for %s, got (%v, %q)", hp, act, reason)
+		}
+	}
+
+	mustStayProxy := []string{
+		"mask.icloud.com:443",
+		"mask-h2.icloud.com:443",
+		"apple-relay.apple.com:443",
+		"apple-relay.cloudflare.com:443",
+		"apple-relay.fastly-edge.com:443",
+		"guzzoni.apple.com:443",
+	}
+	for _, hp := range mustStayProxy {
+		if act, reason := r.DecideWithReason(RouteRule, hp); act != ActionProxy {
+			t.Fatalf("expected ActionProxy for %s, got (%v, %q)", hp, act, reason)
+		}
+	}
+}
+
+func TestSmartRouteCNIPWithUnknownSNIFastDirect(t *testing.T) {
+	SetNoSysProxy(true)
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	var tunnelCalls atomic.Int32
+	var cnCalls atomic.Int32
+	eng.SetTunnelDNSResolverForTest(func(ctx context.Context, host string) ([]net.IP, error) {
+		tunnelCalls.Add(1)
+		return []net.IP{net.ParseIP("8.8.4.4")}, nil
+	})
+	eng.SetDirectCNResolverForTest(func(ctx context.Context, host string) ([]net.IP, []byte, error) {
+		cnCalls.Add(1)
+		return nil, nil, context.DeadlineExceeded
+	})
+
+	// App HTTPDNS already resolved a Mainland China IP, and sniffed SNI is an unknown domain:
+	// must fast-path directly without stalling on overseas tunnel DNS or misrouting to proxy.
+	act, dial, reason := eng.DecideSmartRoute("81.68.10.20:443", "edge.unknown-cn-app.example:443")
+	if act != ActionDirect || dial != "81.68.10.20:443" || reason != "direct:cn-ip-sni" {
+		t.Fatalf("expected (ActionDirect, 81.68.10.20:443, direct:cn-ip-sni), got (%v, %q, %q)", act, dial, reason)
+	}
+	if tunnelCalls.Load() != 0 || cnCalls.Load() != 0 {
+		t.Fatalf("expected 0 DNS probes on CN IP + unknown SNI fast path, got tunnel=%d cn=%d", tunnelCalls.Load(), cnCalls.Load())
+	}
+
+	// Known proxy / leak-check SNI MUST still be routed via proxy even if dialTarget was a CN IP.
+	for _, sni := range []string{"www.google.com:443", "ping0.cc:443", "dns.alidns.com:443"} {
+		actP, _, reasonP := eng.DecideSmartRoute("81.68.10.20:443", sni)
+		if actP != ActionProxy {
+			t.Fatalf("expected ActionProxy for known proxy SNI %s over CN IP, got (%v, %q)", sni, actP, reasonP)
+		}
+	}
+}

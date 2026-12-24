@@ -26,7 +26,7 @@ import (
 )
 
 // Version is the mobile runtime identifier (overridable via -ldflags -X).
-var Version = "v4.2.34"
+var Version = "v4.2.35"
 
 const (
 	defaultSocksPort = 10808
@@ -177,6 +177,7 @@ func initCoreLocked(dataDir string, isTunnelExt bool) {
 		debug.SetGCPercent(20)
 		gft.SetLowMemMode(true)
 		netbind.SetDirectBindEnabled(true)
+		netbind.RefreshPhysicalDNSFallbackFromResolvConf()
 		startMemScrubberLocked()
 	} else {
 		stopMemScrubberLocked()
@@ -184,6 +185,7 @@ func initCoreLocked(dataDir string, isTunnelExt bool) {
 		debug.SetGCPercent(50)
 		gft.SetLowMemMode(false)
 		netbind.SetDirectBindEnabled(true)
+		netbind.RefreshPhysicalDNSFallbackFromResolvConf()
 	}
 }
 
@@ -599,6 +601,7 @@ func StopEngineJSON() string {
 func OnNetworkChanged(ifaceName string) {
 	netbind.SetPreferredInterface(strings.TrimSpace(ifaceName))
 	netbind.ResetNAT64Cache()
+	netbind.RefreshPhysicalDNSFallbackFromResolvConf()
 	mu.Lock()
 	eng := engineInst
 	wakeCh := reconnectWakeCh

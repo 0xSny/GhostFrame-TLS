@@ -86,40 +86,44 @@ func (d *DialLimiter) Wait(ctx context.Context) error {
 
 // ApexStats reports live status across both Kestrel-RTC striped sessions and TCP uTLS pool.
 type ApexStats struct {
-	Mode          string  `json:"mode"` // "RTC-Smart", "TCP-uTLS", "TCP-Fallback", "Starting"
-	RTCConnected  bool    `json:"rtc_connected"`
-	RTCPort       int     `json:"rtc_port"`
-	RTCPorts      [2]int  `json:"rtc_ports"`
-	RTCRTTMs      int64   `json:"rtc_rtt_ms"`
-	SRTTMs        int64   `json:"srtt_ms"`
-	MinRTTMs      int64   `json:"min_rtt_ms"`
-	TCPRTTMs      int64   `json:"tcp_rtt_ms"`
-	RTTMs         int64   `json:"rtt_ms"`
-	FECRecovered  uint64  `json:"fec_recovered"`
-	HopCount      uint64  `json:"hop_count"`
-	HopState      string  `json:"hop_state"`
-	RekeyCount    uint64  `json:"rekey_count"`
-	LossRate      float64 `json:"loss_rate"`
-	PacingMbps    float64 `json:"pacing_mbps"`
+	Mode             string  `json:"mode"` // "RTC-Smart", "TCP-uTLS", "TCP-Fallback", "Starting"
+	RTCConnected     bool    `json:"rtc_connected"`
+	RTCPort          int     `json:"rtc_port"`
+	RTCPorts         [2]int  `json:"rtc_ports"`
+	RTCRTTMs         int64   `json:"rtc_rtt_ms"`
+	SRTTMs           int64   `json:"srtt_ms"`
+	MinRTTMs         int64   `json:"min_rtt_ms"`
+	TCPRTTMs         int64   `json:"tcp_rtt_ms"`
+	RTTMs            int64   `json:"rtt_ms"`
+	FECRecovered     uint64  `json:"fec_recovered"`
+	HopCount         uint64  `json:"hop_count"`
+	HopState         string  `json:"hop_state"`
+	RekeyCount       uint64  `json:"rekey_count"`
+	LossRate         float64 `json:"loss_rate"`
+	PacingMbps       float64 `json:"pacing_mbps"`
 	ActiveConns      int     `json:"active_conns"`
 	ActiveStreams    int     `json:"active_streams"`
 	QoSDegraded      bool    `json:"qos_degraded,omitempty"`
 	QoSFallbackCount uint64  `json:"qos_fallback_count,omitempty"`
+	LineScore        int     `json:"line_score,omitempty"`
+	DeadPortCount    int     `json:"dead_port_count,omitempty"`
+	ECMPAdoptions    uint64  `json:"ecmp_adoptions,omitempty"`
 	TotalUp          uint64  `json:"total_up"`
-	TotalDown     uint64  `json:"total_down"`
-	LastErr       string  `json:"last_err"`
+	TotalDown        uint64  `json:"total_down"`
+	LastErr          string  `json:"last_err"`
 }
 
 type rtcSlot struct {
-	channelIdx   int
-	sess         *gftrtc.RTCSession
-	createdAt    time.Time
-	lastHopAt    time.Time
-	lastHopBytes uint64
-	maxAge       time.Duration
-	degradedAt   time.Time
-	pingFails    int
-	streamFails  atomic.Int32
+	channelIdx    int
+	sess          *gftrtc.RTCSession
+	createdAt     time.Time
+	lastHopAt     time.Time
+	lastHopBytes  uint64
+	maxAge        time.Duration
+	degradedAt    time.Time
+	drainingSince time.Time
+	pingFails     int
+	streamFails   atomic.Int32
 }
 
 // ApexScheduler races and coordinates a Striped Kestrel-RTC Dual-Session pool (with 0ms WebRTC
@@ -156,14 +160,27 @@ type ApexScheduler struct {
 	upMbps   atomic.Int64
 	downMbps atomic.Int64
 
-	mu           sync.Mutex
-	rtcSlots     []*rtcSlot
-	retiredRUp   uint64
-	retiredRDown uint64
-	retiredFEC   uint64
-	retiredHops  uint64
-	retiredRekey uint64
-	lastErr      string
+	mu            sync.Mutex
+	rtcSlots      []*rtcSlot
+	drainingSlots []*rtcSlot
+	retiredRUp    uint64
+	retiredRDown  uint64
+	retiredFEC    uint64
+	retiredHops   uint64
+	retiredRekey  uint64
+	lastErr       string
+
+	ecmp              *ecmpPortTracker
+	ecmpEnabled       bool
+	ecmpTrialBaseWait time.Duration
+	ecmpTrialProbes   int
+	ecmpProbeInterval time.Duration
+	ecmpProbeTimeout  time.Duration
+	ecmpTrialDraws    int
+	ecmpNextTrialAt   time.Time
+	ecmpLastTrialAt   time.Time
+	ecmpTrialRunning  atomic.Bool
+	ecmpAdoptions     atomic.Uint64
 
 	rtcQoSDegradedUntil  time.Time
 	rtcQoSHighLossTicks  int
@@ -221,35 +238,41 @@ func NewApexScheduler(l *Link, ps *ParamStore, tcpPoolSize int, logf func(string
 		schedLink = &cp
 	}
 	a := &ApexScheduler{
-		link:             schedLink,
-		ps:               ps,
-		clientID:         cid,
-		limiter:          tcpLim,
-		tcpLimiter:       tcpLim,
-		rtcLimiter:       rtcLim,
-		onLog:            logf,
-		hopMinAge:        rtcHopMinAge,
-		hopMaxAge:        rtcHopMaxAge,
-		hopStagger:       rtcHopStagger,
-		hopBytesQuota:    rtcHopBytesQuota,
-		idleRateThresh:   rtcIdleRateThreshold,
-		idlePauseEnabled: true,
-		drainUDPIdle:     rtcDrainUDPIdle,
-		maintainTick:     2 * time.Second,
-		tcpRetryBase:     4 * time.Second,
-		tcpCoolMin:       5 * time.Minute,
-		tcpCoolMax:       15 * time.Minute,
-		rtcElastic:       true,
-		rtcMinSlots:      1,
-		rtcIdleShrinkDur: defaultIdleShrinkDur,
-		rtcQoSCooldown:   90 * time.Second,
-		rtcQoSLossThreshold: 0.15,
+		link:                 schedLink,
+		ps:                   ps,
+		clientID:             cid,
+		limiter:              tcpLim,
+		tcpLimiter:           tcpLim,
+		rtcLimiter:           rtcLim,
+		onLog:                logf,
+		hopMinAge:            rtcHopMinAge,
+		hopMaxAge:            rtcHopMaxAge,
+		hopStagger:           rtcHopStagger,
+		hopBytesQuota:        rtcHopBytesQuota,
+		idleRateThresh:       rtcIdleRateThreshold,
+		idlePauseEnabled:     true,
+		drainUDPIdle:         rtcDrainUDPIdle,
+		maintainTick:         2 * time.Second,
+		tcpRetryBase:         4 * time.Second,
+		tcpCoolMin:           5 * time.Minute,
+		tcpCoolMax:           15 * time.Minute,
+		rtcElastic:           true,
+		rtcMinSlots:          1,
+		rtcIdleShrinkDur:     defaultIdleShrinkDur,
+		rtcQoSCooldown:       90 * time.Second,
+		rtcQoSLossThreshold:  0.15,
 		rtcQoSConsecutiveReq: 3,
-		udpAssocs:        make(map[uint16]*SchedulerUDPAssoc),
-		tcpWakeCh:        make(chan struct{}, 1),
-		wakeHopCh:        make(chan struct{}, 1),
-		ctx:              ctx,
-		cancel:           cancel,
+		ecmp:                 newECMPPortTracker(),
+		ecmpEnabled:          true,
+		ecmpTrialBaseWait:    ecmpDefaultTrialBaseWait,
+		ecmpTrialProbes:      ecmpDefaultTrialProbes,
+		ecmpProbeInterval:    ecmpDefaultProbeInterval,
+		ecmpProbeTimeout:     ecmpDefaultProbeTimeout,
+		udpAssocs:            make(map[uint16]*SchedulerUDPAssoc),
+		tcpWakeCh:            make(chan struct{}, 1),
+		wakeHopCh:            make(chan struct{}, 1),
+		ctx:                  ctx,
+		cancel:               cancel,
 	}
 	if schedLink != nil {
 		a.upMbps.Store(int64(schedLink.UpMbps))
@@ -272,7 +295,24 @@ func NewApexScheduler(l *Link, ps *ParamStore, tcpPoolSize int, logf func(string
 		return DialRTCSessionWithID(dialCtx, dl, dps, port, timeout, a.clientID)
 	}
 	a.rtcHopFn = func(sess *gftrtc.RTCSession, _ int) error {
-		_, err := sess.HopValidated(func() int { return PickHopPort(a.link) }, 4, 600*time.Millisecond)
+		curPort := sess.RemotePort()
+		_, err := sess.HopValidatedWithFeedback(
+			func() int { return a.pickCandidatePort(curPort) },
+			4,
+			600*time.Millisecond,
+			func(p int, ok bool) {
+				now := time.Now()
+				if !ok {
+					a.ecmp.MarkDead(p, now)
+				} else {
+					rttMs := sess.RTT().Milliseconds()
+					if rttMs <= 0 {
+						rttMs = 1
+					}
+					a.ecmp.RecordQuality(p, rttMs, 0, now)
+				}
+			},
+		)
 		return err
 	}
 	return a
@@ -297,6 +337,7 @@ func (a *ApexScheduler) SetHopTimingsForTest(minAge, maxAge, drainUDPIdle, tick 
 		a.hopStagger = 0
 		a.idlePauseEnabled = false
 		a.rtcElastic = false
+		a.ecmpEnabled = false
 	}
 	a.drainUDPIdle = drainUDPIdle
 	a.maintainTick = tick
@@ -606,7 +647,7 @@ func (a *ApexScheduler) dialOneRTCSlotWithIndex(timeout time.Duration, channelId
 	if err := a.rtcLimiter.Wait(a.ctx); err != nil {
 		return nil, err
 	}
-	port := PickHopPort(a.link)
+	port := a.pickCandidatePort()
 	poolN := a.rtcPoolTarget()
 	a.mu.Lock()
 	if a.rtcElastic {
@@ -630,6 +671,9 @@ func (a *ApexScheduler) dialOneRTCSlotWithIndex(timeout time.Duration, channelId
 	defer cancel()
 	sess, hs, err := a.rtcDialFn(dialCtx, &scaledLink, a.ps, port, timeout)
 	if err != nil {
+		if a.ctx.Err() == nil {
+			a.ecmp.MarkDead(port, time.Now())
+		}
 		a.mu.Lock()
 		a.lastErr = err.Error()
 		a.mu.Unlock()
@@ -651,6 +695,7 @@ func (a *ApexScheduler) dialOneRTCSlotWithIndex(timeout time.Duration, channelId
 		ms = 1
 	}
 	a.rtcRTTMs.Store(ms)
+	a.ecmp.RecordQuality(port, ms, 0, time.Now())
 
 	now := time.Now()
 	maxAge := a.randomHopAge()
@@ -731,9 +776,12 @@ func (a *ApexScheduler) OnSystemWake() {
 	a.rtcQoSDegradedUntil = time.Time{}
 	a.rtcQoSHighLossTicks = 0
 	a.rtcQoSWasDegraded = false
+	a.ecmpTrialDraws = 0
+	a.ecmpNextTrialAt = time.Time{}
 	slots := make([]*rtcSlot, len(a.rtcSlots))
 	copy(slots, a.rtcSlots)
 	a.mu.Unlock()
+	a.ecmp.ResetOnWake()
 
 	for _, sl := range slots {
 		if sl != nil && sl.sess != nil {
@@ -850,11 +898,19 @@ func (a *ApexScheduler) reapAndTopUpSlots(backoff *time.Duration) {
 			a.retiredFEC += st.FECRecovered
 			a.retiredHops += st.HopCount
 			a.retiredRekey += st.RekeyCount
+			a.ecmpTrialDraws = 0
 		default:
 			st := sl.sess.Stats()
 			recentBps := sl.sess.Recent30sBytesPerSec()
 			activeStreams += sl.sess.NumStreams()
 			totalRecentBps += recentBps
+			if st.RemotePort > 0 && (st.SRTTMs > 0 || st.RTTMs > 0) {
+				rtt := st.SRTTMs
+				if rtt <= 0 {
+					rtt = st.RTTMs
+				}
+				a.ecmp.RecordQuality(st.RemotePort, rtt, st.LossRate, now)
+			}
 			if hasHop {
 				totalTraffic := st.UpBytes + st.DownBytes
 				var bytesDelta uint64
@@ -875,6 +931,38 @@ func (a *ApexScheduler) reapAndTopUpSlots(backoff *time.Duration) {
 			keepSlots = append(keepSlots, sl)
 		}
 	}
+
+	// Reap ECMP-replaced draining slots once their existing streams/UDP finish or max drain age expires.
+	var keepDraining []*rtcSlot
+	var closeDraining []*rtcSlot
+	for _, dl := range a.drainingSlots {
+		if dl == nil || dl.sess == nil {
+			continue
+		}
+		select {
+		case <-dl.sess.Done():
+			st := dl.sess.Stats()
+			a.retiredRUp += st.UpBytes
+			a.retiredRDown += st.DownBytes
+			a.retiredFEC += st.FECRecovered
+			a.retiredHops += st.HopCount
+			a.retiredRekey += st.RekeyCount
+		default:
+			if (dl.sess.NumStreams() == 0 && dl.sess.ActiveUDPCount() == 0) ||
+				(!dl.drainingSince.IsZero() && now.Sub(dl.drainingSince) >= ecmpDrainMaxAge) {
+				st := dl.sess.Stats()
+				a.retiredRUp += st.UpBytes
+				a.retiredRDown += st.DownBytes
+				a.retiredFEC += st.FECRecovered
+				a.retiredHops += st.HopCount
+				a.retiredRekey += st.RekeyCount
+				closeDraining = append(closeDraining, dl)
+			} else {
+				keepDraining = append(keepDraining, dl)
+			}
+		}
+	}
+	a.drainingSlots = keepDraining
 
 	target := maxTarget
 	var shrunkSlot *rtcSlot
@@ -944,6 +1032,9 @@ func (a *ApexScheduler) reapAndTopUpSlots(backoff *time.Duration) {
 			a.UpdateBandwidth(up, int(a.downMbps.Load()))
 		}
 	}
+	for _, dl := range closeDraining {
+		dl.sess.Close()
+	}
 
 	if allRTCDown {
 		a.wakeTCPTrack()
@@ -952,7 +1043,7 @@ func (a *ApexScheduler) reapAndTopUpSlots(backoff *time.Duration) {
 
 	// Execute Make-Before-Break 0ms socket port-hop migration quietly (updates header badge, no log spam).
 	for _, sl := range dueHop {
-		nextPort := PickHopPort(a.link)
+		nextPort := a.pickCandidatePort(sl.sess.RemotePort())
 		if err := hopFn(sl.sess, nextPort); err == nil {
 			st := sl.sess.Stats()
 			a.mu.Lock()
@@ -961,10 +1052,16 @@ func (a *ApexScheduler) reapAndTopUpSlots(backoff *time.Duration) {
 			sl.maxAge = a.randomHopAge()
 			a.mu.Unlock()
 		} else {
+			a.ecmp.MarkDead(nextPort, time.Now())
 			a.mu.Lock()
 			sl.lastHopAt = time.Now().Add(-sl.maxAge + 15*time.Second)
 			a.mu.Unlock()
 		}
+	}
+
+	// Non-disruptive ECMP trial exploration when slots are active.
+	if len(dueHop) == 0 && missing == 0 {
+		a.maybeLaunchECMPTrial(now)
 	}
 
 	// Top up any closed/missing RTC slots while preserving stable channel labels #1 / #2.
@@ -1111,10 +1208,13 @@ func (a *ApexScheduler) handleEmergencyProbeAndHop(probeTimeout time.Duration, f
 				a.mu.Unlock()
 			}
 			oldPort := slot.sess.RemotePort()
+			if oldPort > 0 && hasHop {
+				a.ecmp.MarkDead(oldPort, time.Now())
+			}
 			if hopFn != nil {
 				targetPort := a.link.Port
 				if hasHop {
-					targetPort = PickHopPort(a.link)
+					targetPort = a.pickCandidatePort(oldPort)
 				} else if targetPort <= 0 {
 					targetPort = oldPort
 				}
@@ -1237,7 +1337,7 @@ func (a *ApexScheduler) activeSlotForSend(exclude *gftrtc.RTCSession) *rtcSlot {
 		return nil
 	}
 	var best *rtcSlot
-	bestStreams := int(^uint(0) >> 1)
+	bestCost := int(^uint(0) >> 1)
 	n := len(a.rtcSlots)
 	start := 0
 	if n > 1 {
@@ -1256,10 +1356,19 @@ func (a *ApexScheduler) activeSlotForSend(exclude *gftrtc.RTCSession) *rtcSlot {
 		if !sl.degradedAt.IsZero() && now.Sub(sl.degradedAt) < 15*time.Second {
 			continue
 		}
-		sc := sl.sess.NumStreams()
-		if best == nil || sc < bestStreams {
+		st := sl.sess.Stats()
+		sc := st.ActiveStream
+		score := slotQualityScore(st)
+		// Quality-aware composite cost:
+		// - Comparable paths (within ~8 pts) distribute by least-loaded round-robin striping.
+		// - Clearly superior ECMP paths attract new streams away from lossy/high-RTT slots.
+		cost := sc*2 + (100-score)/4
+		if st.LossRate >= 0.08 {
+			cost += 8
+		}
+		if best == nil || cost < bestCost {
 			best = sl
-			bestStreams = sc
+			bestCost = cost
 		}
 	}
 	a.mu.Unlock()
@@ -1702,6 +1811,7 @@ func (a *ApexScheduler) Stats() ApexStats {
 	var srttMs, minRTTMs int64
 	var anyActiveRate bool
 	var sumPacing, maxLoss float64
+	bestLineScore := 0
 	idlePause := a.idlePauseEnabled
 	idleThresh := a.idleRateThresh
 
@@ -1719,6 +1829,9 @@ func (a *ApexScheduler) Stats() ApexStats {
 		case <-sl.sess.Done():
 		default:
 			rAliveCount++
+			if sc := slotQualityScore(st); sc > bestLineScore {
+				bestLineScore = sc
+			}
 			if rPort == 0 {
 				rPort = st.RemotePort
 			}
@@ -1747,9 +1860,22 @@ func (a *ApexScheduler) Stats() ApexStats {
 			}
 		}
 	}
+	for _, dl := range a.drainingSlots {
+		if dl == nil || dl.sess == nil {
+			continue
+		}
+		st := dl.sess.Stats()
+		rUp += st.UpBytes
+		rDown += st.DownBytes
+		rFEC += st.FECRecovered
+		rHops += st.HopCount
+		rRekey += st.RekeyCount
+		rStreams += st.ActiveStream
+	}
 	lErr := a.lastErr
 	qosDegraded := !a.rtcQoSDegradedUntil.IsZero() && time.Now().Before(a.rtcQoSDegradedUntil)
 	a.mu.Unlock()
+	deadPorts := a.ecmp.DeadCount(time.Now())
 
 	_, _, hasHop := a.link.ParseHopRange()
 	hopState := "Offline"
@@ -1816,9 +1942,12 @@ func (a *ApexScheduler) Stats() ApexStats {
 		ActiveStreams:    ps.ActiveStreams + rStreams,
 		QoSDegraded:      qosDegraded,
 		QoSFallbackCount: a.rtcQoSFallbackCount.Load(),
+		LineScore:        bestLineScore,
+		DeadPortCount:    deadPorts,
+		ECMPAdoptions:    a.ecmpAdoptions.Load(),
 		TotalUp:          ps.TotalUp + rUp,
-		TotalDown:     ps.TotalDown + rDown,
-		LastErr:       lErr,
+		TotalDown:        ps.TotalDown + rDown,
+		LastErr:          lErr,
 	}
 }
 
@@ -1852,6 +1981,18 @@ func (a *ApexScheduler) Close() {
 		}
 	}
 	a.rtcSlots = nil
+	for _, dl := range a.drainingSlots {
+		if dl != nil && dl.sess != nil {
+			dl.sess.Close()
+			st := dl.sess.Stats()
+			a.retiredRUp += st.UpBytes
+			a.retiredRDown += st.DownBytes
+			a.retiredFEC += st.FECRecovered
+			a.retiredHops += st.HopCount
+			a.retiredRekey += st.RekeyCount
+		}
+	}
+	a.drainingSlots = nil
 	a.mu.Unlock()
 	a.pool.Close()
 	a.wg.Wait()

@@ -21,7 +21,7 @@ import (
 )
 
 // CurrentVersion is the canonical release identifier compiled into server & TUI binaries (overridable via -ldflags -X).
-var CurrentVersion = "v4.2.32"
+var CurrentVersion = "v4.2.35"
 
 const (
 	defaultGitHubAPIBase   = "https://api.github.com"
@@ -746,7 +746,7 @@ func refreshSystemdUnitDescription(unitPath string) {
 	changed := false
 	for i, ln := range lines {
 		if strings.HasPrefix(ln, "Description=") {
-			lines[i] = "Description=Kestrel-RTC (KRTC) v4.2.32 Dual-Stack Server"
+			lines[i] = "Description=Kestrel-RTC (KRTC) v4.2.35 Dual-Stack Server"
 			changed = true
 		}
 	}

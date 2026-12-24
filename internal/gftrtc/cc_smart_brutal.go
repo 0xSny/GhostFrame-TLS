@@ -47,6 +47,17 @@ type SmartBrutalCC struct {
 	roundStart   time.Time
 	peakDelivery float64
 
+	// Unbuffered policer detection state (Auto-Probe mode)
+	policerActive      bool
+	policerCeilingBps  float64
+	policerBackoffExp  int
+	policerStrikeCount int
+	prevRoundRate      float64
+	prevRoundGoodput   float64
+	prevRoundLoss      float64
+	probeBaseGoodput   float64
+	probeBaseLoss      float64
+
 	// 60fps micro-burst pacer state
 	sliceDur      time.Duration
 	sliceNextAt   time.Time
@@ -127,6 +138,26 @@ func (c *SmartBrutalCC) SetTargetMbps(mbps int) {
 	c.baseRate = c.targetBps
 	c.bEst = c.targetBps
 	c.state = ccCruise
+	c.resetPolicerStateLocked()
+}
+
+func (c *SmartBrutalCC) resetPolicerStateLocked() {
+	c.policerActive = false
+	c.policerCeilingBps = 0
+	c.policerBackoffExp = 0
+	c.policerStrikeCount = 0
+	c.prevRoundRate = 0
+	c.prevRoundGoodput = 0
+	c.prevRoundLoss = 0
+	c.probeBaseGoodput = 0
+	c.probeBaseLoss = 0
+}
+
+// PolicerActive reports whether Auto-Probe currently holds a detected unbuffered policer ceiling.
+func (c *SmartBrutalCC) PolicerActive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.policerActive
 }
 
 // TargetMbps returns the configured target Mbps (0 if Auto-Probe).
@@ -141,6 +172,12 @@ func (c *SmartBrutalCC) TargetMbps() int {
 
 // OnFeedback updates latency gradient rho = SRTT / minRTT, delivery rate, and Zone A/B decisions.
 func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRTT time.Duration, ptoCount int, now time.Time) {
+	c.OnFeedbackOWD(ackedBytes, lossRate, srtt, minRTT, 0, false, ptoCount, now)
+}
+
+// OnFeedbackOWD updates delay gradient using forward one-way queueing delay when hasOWD is true
+// (decoupling reverse-path RTT inflation), and distinguishes unbuffered policers from random loss.
+func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, minRTT, owdQueue time.Duration, hasOWD bool, ptoCount int, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -151,7 +188,18 @@ func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRT
 	if minRTT <= 0 {
 		minRTT = 20 * time.Millisecond
 	}
-	rho := float64(srtt) / float64(minRTT)
+	var queueDelta time.Duration
+	var rho float64
+	if hasOWD {
+		if owdQueue < 0 {
+			owdQueue = 0
+		}
+		queueDelta = owdQueue
+		rho = float64(minRTT+owdQueue) / float64(minRTT)
+	} else {
+		queueDelta = srtt - minRTT
+		rho = float64(srtt) / float64(minRTT)
+	}
 	if rho < 1.0 {
 		rho = 1.0
 	}
@@ -167,7 +215,6 @@ func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRT
 	}
 
 	// Zone B: Real physical queue congestion (rho > 1.65 with >=25ms queuing delta, or >=3 consecutive PTOs) -> smooth 0.80 backoff
-	queueDelta := srtt - minRTT
 	if (rho > 1.65 && queueDelta >= 25*time.Millisecond) || ptoCount >= 3 {
 		if now.Sub(c.lastBackoffAt) >= roundDur {
 			c.state = ccDrain
@@ -211,19 +258,22 @@ func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRT
 	if now.Sub(c.lastRoundAt) < roundDur {
 		return
 	}
+	sentRate := c.effectiveRateLocked()
 	elapsedSec := now.Sub(c.roundStart).Seconds()
+	var rawGoodput float64
 	var deliveryBps float64
 	if elapsedSec > 0 && c.roundBytes > 0 {
-		if c.isClient && lossRate > ccPolicingLossWall {
-			// Above 10% loss in client Auto-Probe, measure actual goodput only without 1/(1-loss) amplification.
-			deliveryBps = float64(c.roundBytes) / elapsedSec
+		rawGoodput = float64(c.roundBytes) / elapsedSec
+		if (c.isClient && lossRate > ccPolicingLossWall) || (c.policerActive && c.state != ccProbeUp) {
+			// Above 10% loss in client Auto-Probe or under an active policer ceiling, measure actual goodput only without 1/(1-loss) amplification.
+			deliveryBps = rawGoodput
 		} else {
 			// Reconstruct pre-loss send capacity smoothly up to 45% loss (server tolerates cross-border random QoS drops).
 			lossCap := lossRate
 			if lossCap > 0.45 {
 				lossCap = 0.45
 			}
-			deliveryBps = (float64(c.roundBytes) / elapsedSec) / (1.0 - lossCap)
+			deliveryBps = rawGoodput / (1.0 - lossCap)
 		}
 		if deliveryBps > c.peakDelivery {
 			c.peakDelivery = deliveryBps
@@ -232,6 +282,11 @@ func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRT
 	c.lastRoundAt = now
 	c.roundStart = now
 	c.roundBytes = 0
+	defer func() {
+		c.prevRoundRate = sentRate
+		c.prevRoundGoodput = rawGoodput
+		c.prevRoundLoss = lossRate
+	}()
 
 	maxAuto := c.maxAutoBpsLocked()
 
@@ -263,6 +318,42 @@ func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRT
 			}
 		}
 		return
+	}
+
+	// Sustained unbuffered policer detection in SlowStart/Cruise: requires 2 consecutive rounds
+	// with flat goodput and elevated/rising loss so single-round random loss bursts keep compensating.
+	if c.state == ccSlowStart || c.state == ccCruise {
+		policerHit := rawGoodput > 0 && c.prevRoundGoodput > 0 &&
+			c.baseRate >= rawGoodput*1.20 &&
+			lossRate >= 0.12 &&
+			rawGoodput <= c.prevRoundGoodput*1.05 &&
+			((lossRate >= c.prevRoundLoss+0.06 && sentRate >= c.prevRoundRate*1.10) ||
+				(lossRate >= 0.15 && c.prevRoundLoss >= 0.12))
+		if policerHit {
+			c.policerStrikeCount++
+			if c.policerStrikeCount >= 2 {
+				ceil := rawGoodput
+				if c.prevRoundGoodput > ceil {
+					ceil = c.prevRoundGoodput
+				}
+				if ceil < ccMinRateBps {
+					ceil = ccMinRateBps
+				}
+				c.policerActive = true
+				c.policerCeilingBps = ceil
+				c.bEst = ceil
+				c.baseRate = 0.95 * ceil
+				if c.policerBackoffExp < 3 {
+					c.policerBackoffExp++
+				}
+				c.policerStrikeCount = 0
+				c.state = ccCruise
+				c.rttRounds = 0
+				return
+			}
+		} else if rawGoodput > c.prevRoundGoodput*1.08 || lossRate < 0.08 {
+			c.policerStrikeCount = 0
+		}
 	}
 
 	switch c.state {
@@ -328,9 +419,21 @@ func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRT
 			probeInterval = 4
 			probeGain = 1.20
 		}
+		if c.policerActive {
+			probeInterval <<= c.policerBackoffExp
+			if probeInterval > 64 {
+				probeInterval = 64
+			}
+		}
 		if c.rttRounds >= probeInterval {
 			c.rttRounds = 0
 			c.state = ccProbeUp
+			if rawGoodput > 0 {
+				c.probeBaseGoodput = rawGoodput
+			} else {
+				c.probeBaseGoodput = c.bEst
+			}
+			c.probeBaseLoss = lossRate
 			c.baseRate = probeGain * c.bEst
 			if c.baseRate > maxAuto {
 				c.baseRate = maxAuto
@@ -338,6 +441,44 @@ func (c *SmartBrutalCC) OnFeedback(ackedBytes int, lossRate float64, srtt, minRT
 		}
 
 	case ccProbeUp:
+		probePolicerHit := lossRate >= 0.10 &&
+			(lossRate-c.probeBaseLoss) >= 0.06 &&
+			rawGoodput > 0 &&
+			rawGoodput <= c.probeBaseGoodput*1.06
+		if probePolicerHit {
+			ceil := rawGoodput
+			if c.probeBaseGoodput > ceil {
+				ceil = c.probeBaseGoodput
+			}
+			if ceil < ccMinRateBps {
+				ceil = ccMinRateBps
+			}
+			c.policerActive = true
+			c.policerCeilingBps = ceil
+			c.bEst = ceil
+			c.baseRate = 0.95 * ceil
+			if c.policerBackoffExp < 3 {
+				c.policerBackoffExp++
+			}
+			c.policerStrikeCount = 0
+			c.state = ccCruise
+			return
+		}
+		if rawGoodput > c.probeBaseGoodput*1.08 && (rho <= 1.35 || queueDelta < 15*time.Millisecond) {
+			c.policerActive = false
+			c.policerCeilingBps = 0
+			c.policerBackoffExp = 0
+			c.policerStrikeCount = 0
+			if deliveryBps > c.bEst {
+				if deliveryBps > maxAuto {
+					deliveryBps = maxAuto
+				}
+				c.bEst = deliveryBps
+			}
+			c.baseRate = 0.95 * c.bEst
+			c.state = ccCruise
+			return
+		}
 		if (rho <= 1.35 || queueDelta < 15*time.Millisecond) && deliveryBps > c.bEst {
 			if deliveryBps > maxAuto {
 				deliveryBps = maxAuto
@@ -354,6 +495,9 @@ func (c *SmartBrutalCC) effectiveRateLocked() float64 {
 	if rate < ccMinRateBps {
 		rate = ccMinRateBps
 	}
+	if c.policerActive && c.targetBps == 0 && c.state == ccProbeUp {
+		return rate
+	}
 	// Never apply 1/(1-loss) upward acceleration when client Auto-Probe exceeds the 10% physical uplink policing threshold.
 	if c.lastRho <= 1.35 && !(c.isClient && c.targetBps == 0 && c.lastLossRate > ccPolicingLossWall) {
 		lossCap := c.lastLossRate
@@ -366,6 +510,12 @@ func (c *SmartBrutalCC) effectiveRateLocked() float64 {
 			if rate > maxComp {
 				rate = maxComp
 			}
+		}
+	}
+	if c.policerActive && c.targetBps == 0 && c.policerCeilingBps > 0 && rate > c.policerCeilingBps {
+		rate = c.policerCeilingBps
+		if rate < ccMinRateBps {
+			rate = ccMinRateBps
 		}
 	}
 	return rate
@@ -459,6 +609,7 @@ func (c *SmartBrutalCC) ResetOnWake(now time.Time) {
 	c.lastRoundAt = now
 	c.lastBackoffAt = time.Time{}
 	c.peakDelivery = 0
+	c.resetPolicerStateLocked()
 	if c.targetBps > 0 {
 		c.state = ccCruise
 		c.baseRate = c.targetBps

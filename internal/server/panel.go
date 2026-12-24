@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"ghostframe/internal/gft"
+	"ghostframe/internal/gftrtc"
 	"ghostframe/internal/qr"
 )
 
@@ -388,13 +389,13 @@ func (p *Panel) handleStats(w http.ResponseWriter, r *http.Request) {
 		"rtc_enabled":  rtcEnabled,
 		"ipv6_enabled": p.srv.cfg.IsIPv6Enabled(),
 		"hop_range":    hopRange,
-		"up_mbps":     upMbps,
-		"down_mbps":   downMbps,
-		"public_host": pubHost,
-		"listen":      listen,
-		"sni":         sni,
-		"remark":      remark,
-		"traffic":     snap,
+		"up_mbps":      upMbps,
+		"down_mbps":    downMbps,
+		"public_host":  pubHost,
+		"listen":       listen,
+		"sni":          sni,
+		"remark":       remark,
+		"traffic":      snap,
 		"system": map[string]any{
 			"alloc_mb":   m.Alloc / 1024 / 1024,
 			"sys_mb":     m.Sys / 1024 / 1024,
@@ -549,14 +550,16 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		p.srv.cfgMu.RLock()
 		res := map[string]any{
-			"rtc_enabled":  !p.srv.cfg.DisableRTC && !p.srv.cfg.DisableQUIC && p.srv.UDPAddr() != nil,
-			"rtc_active":   p.srv.rtcActive.Load(),
-			"ipv6_enabled": p.srv.cfg.IsIPv6Enabled(),
-			"hop_range":    p.srv.cfg.HopRange,
-			"up_mbps":      p.srv.cfg.UpMbps,
-			"down_mbps":    p.srv.cfg.DownMbps,
-			"tx_mbps":      p.srv.cfg.TxMbps,
-			"remark":       strings.TrimSpace(p.srv.cfg.Remark),
+			"rtc_enabled":   !p.srv.cfg.DisableRTC && !p.srv.cfg.DisableQUIC && p.srv.UDPAddr() != nil,
+			"rtc_active":    p.srv.rtcActive.Load(),
+			"ipv6_enabled":  p.srv.cfg.IsIPv6Enabled(),
+			"hop_range":     p.srv.cfg.HopRange,
+			"up_mbps":       p.srv.cfg.UpMbps,
+			"down_mbps":     p.srv.cfg.DownMbps,
+			"tx_mbps":       p.srv.cfg.TxMbps,
+			"max_rate_mbps": p.srv.cfg.MaxRateMbps,
+			"fec_kernel":    gftrtc.FECKernelName(),
+			"remark":        strings.TrimSpace(p.srv.cfg.Remark),
 		}
 		p.srv.cfgMu.RUnlock()
 		_ = json.NewEncoder(w).Encode(res)
@@ -567,6 +570,7 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 		HopRange    string  `json:"hop_range"`
 		UpMbps      int     `json:"up_mbps"`
 		DownMbps    int     `json:"down_mbps"`
+		MaxRateMbps *int    `json:"max_rate_mbps,omitempty"`
 		Remark      *string `json:"remark,omitempty"`
 		IPv6Enabled *bool   `json:"ipv6_enabled,omitempty"`
 	}
@@ -586,17 +590,26 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "up_mbps and down_mbps must be 0..65535"})
 		return
 	}
+	if req.MaxRateMbps != nil && (*req.MaxRateMbps < 0 || *req.MaxRateMbps > 65535) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "max_rate_mbps must be 0..65535"})
+		return
+	}
 
 	curParams := p.srv.params.Get()
 	p.srv.cfgMu.Lock()
 	oldHop := p.srv.cfg.HopRange
 	oldUp := p.srv.cfg.UpMbps
 	oldDown := p.srv.cfg.DownMbps
+	oldMaxRate := p.srv.cfg.MaxRateMbps
 	oldRemark := p.srv.cfg.Remark
 	oldDisV6 := p.srv.cfg.DisableIPv6
 	p.srv.cfg.HopRange = normHop
 	p.srv.cfg.UpMbps = req.UpMbps
 	p.srv.cfg.DownMbps = req.DownMbps
+	if req.MaxRateMbps != nil {
+		p.srv.cfg.MaxRateMbps = *req.MaxRateMbps
+	}
 	if req.IPv6Enabled != nil {
 		p.srv.cfg.DisableIPv6 = !*req.IPv6Enabled
 	}
@@ -612,6 +625,7 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 			p.srv.cfg.HopRange = oldHop
 			p.srv.cfg.UpMbps = oldUp
 			p.srv.cfg.DownMbps = oldDown
+			p.srv.cfg.MaxRateMbps = oldMaxRate
 			p.srv.cfg.Remark = oldRemark
 			p.srv.cfg.DisableIPv6 = oldDisV6
 			p.srv.cfgMu.Unlock()
@@ -621,11 +635,15 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	newDisV6 := p.srv.cfg.DisableIPv6
+	newMaxRate := p.srv.cfg.MaxRateMbps
 	newRemark := p.srv.cfg.Remark
 	linkObj := p.srv.cfg.Link(curParams)
 	p.srv.cfgMu.Unlock()
 
 	p.srv.outbound.SetDisableIPv6(newDisV6)
+	if ln := p.srv.rtcLn.Load(); ln != nil {
+		ln.SetGlobalMaxRateMbps(newMaxRate)
+	}
 
 	hopChanged := normHop != oldHop
 	fwSynced := true
@@ -647,6 +665,7 @@ func (p *Panel) handleRTC(w http.ResponseWriter, r *http.Request) {
 		"hop_range":        normHop,
 		"up_mbps":          req.UpMbps,
 		"down_mbps":        req.DownMbps,
+		"max_rate_mbps":    newMaxRate,
 		"remark":           newRemark,
 		"ipv6_enabled":     !newDisV6,
 		"hop_changed":      hopChanged,

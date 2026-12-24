@@ -149,12 +149,12 @@ func NewWithOptions(eng *client.Engine, writer PacketWriter, mtu int, lowMem boo
 	maxUDP := int32(512)
 	udpIdle := 45 * time.Second
 	if lowMem {
-		queueSize = 256
+		queueSize = 384
 		fakeCap = 4096
 		tcpWnd = 64 * 1024
-		tcpMaxInFlight = 256
-		maxTCP = 256
-		maxUDP = 128
+		tcpMaxInFlight = 384
+		maxTCP = 384
+		maxUDP = 160
 		udpIdle = 20 * time.Second
 	}
 
@@ -394,6 +394,12 @@ func (s *Stack) resolveDestination(dstAddr tcpip.Address, dstPort uint16) (dialT
 		hp := net.JoinHostPort(host, portStr)
 		return hp, hp, true, true
 	}
+	if !hitFakeRange {
+		if host, ok := s.fakeIP.LookupRealIP(ip); ok && host != "" {
+			// Keep concrete resolved IP for dialing while routing by original bypass domain.
+			return net.JoinHostPort(ip.String(), portStr), net.JoinHostPort(host, portStr), false, false
+		}
+	}
 	hp := net.JoinHostPort(ip.String(), portStr)
 	return hp, hp, false, hitFakeRange
 }
@@ -429,10 +435,79 @@ func (s *Stack) tryHandleICMPEcho(pkt []byte) bool {
 	}
 }
 
+func (s *Stack) forwardPhysicalDNS(query []byte) ([]byte, error) {
+	servers := make([]string, 0, 6)
+	seen := make(map[string]struct{}, 6)
+	addSrv := func(srv string) {
+		srv = strings.TrimSpace(srv)
+		if srv == "" {
+			return
+		}
+		if _, _, err := net.SplitHostPort(srv); err != nil {
+			srv = net.JoinHostPort(strings.Trim(srv, "[]"), "53")
+		}
+		if _, dup := seen[srv]; dup {
+			return
+		}
+		seen[srv] = struct{}{}
+		servers = append(servers, srv)
+	}
+	// Prefer local DHCP physical DNS first so LAN/router/captive hostnames resolve accurately.
+	for _, fb := range netbind.PhysicalDNSFallback() {
+		addSrv(fb)
+	}
+	if netbind.IsPureIPv6Physical() {
+		addSrv("[2400:3200::1]:53")
+		addSrv("[2402:4e00::]:53")
+	} else {
+		addSrv("223.5.5.5:53")
+		addSrv("119.29.29.29:53")
+	}
+
+	for _, srv := range servers {
+		host, _, _ := net.SplitHostPort(srv)
+		dialNet := "udp4"
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && ip.To4() == nil {
+			dialNet = "udp6"
+		}
+		d := net.Dialer{Timeout: 1000 * time.Millisecond, Control: netbind.Control}
+		c, err := d.DialContext(s.ctx, dialNet, srv)
+		if err != nil {
+			continue
+		}
+		_ = c.SetDeadline(time.Now().Add(1000 * time.Millisecond))
+		if _, werr := c.Write(query); werr != nil {
+			_ = c.Close()
+			continue
+		}
+		buf := make([]byte, 2048)
+		n, rerr := c.Read(buf)
+		_ = c.Close()
+		if rerr != nil || n < 12 {
+			continue
+		}
+		resp := buf[:n]
+		// Reject any upstream DNS answer poisoned with internal Fake-IPs.
+		ips := parseDNSAnswerIPs(resp)
+		hasFake := false
+		for _, ip := range ips {
+			if IsFakeIP(ip) {
+				hasFake = true
+				break
+			}
+		}
+		if hasFake {
+			continue
+		}
+		return resp, nil
+	}
+	return nil, errors.New("tunstack: physical DNS forward failed")
+}
+
 func (s *Stack) respondDNS(query []byte) ([]byte, bool) {
 	s.fakeIP.SetIPv6Enabled(s.engine.IPv6Enabled())
 	s.fakeIP.SetBlockStunBypass(s.engine.BlockStunBypass())
-	return s.fakeIP.HandleDNSQuery(query)
+	return s.fakeIP.HandleDNSQueryWithBypass(query, s.forwardPhysicalDNS)
 }
 
 func (s *Stack) handleTCP(r *tcp.ForwarderRequest) {

@@ -49,8 +49,9 @@ type Config struct {
 	Remark           string      `json:"remark,omitempty"`            // custom exported link remark (e.g. "Tokyo-Main")
 	DisableRTC       bool        `json:"disable_rtc,omitempty"`
 	DisableQUIC      bool        `json:"disable_quic,omitempty"`  // legacy alias for DisableRTC
-	DisableIPv6      bool        `json:"disable_ipv6,omitempty"` // disable outbound IPv6 TCP/UDP resolution & dialing
+	DisableIPv6      bool        `json:"disable_ipv6,omitempty"`  // disable outbound IPv6 TCP/UDP resolution & dialing
 	TxMbps           int         `json:"tx_mbps,omitempty"`       // optional server Smart-Brutal max TX Mbps (0 = Auto)
+	MaxRateMbps      int         `json:"max_rate_mbps,omitempty"` // optional host-wide shared wire-rate ceiling in Mbps across all RTC sessions (0 = Unlimited)
 	UpMbps           int         `json:"up_mbps,omitempty"`       // default exported client Smart-Brutal uplink Mbps (0 = Auto)
 	DownMbps         int         `json:"down_mbps,omitempty"`     // default exported client Smart-Brutal downlink Mbps (0 = Auto)
 	MaxMemoryMB      int         `json:"max_memory_mb,omitempty"` // process memory soft cap in MiB (default 512)
@@ -148,6 +149,7 @@ type InitOptions struct {
 	FallbackTarget   string
 	CamouflageTarget string
 	HopRange         string
+	MaxRateMbps      int
 }
 
 // Init idempotently initializes server config, certificates, PSK, and stealth panel credentials.
@@ -262,6 +264,7 @@ func InitWithOptions(opts InitOptions) (*Secrets, error) {
 		FallbackTarget:   opts.FallbackTarget,
 		CamouflageTarget: opts.CamouflageTarget,
 		HopRange:         opts.HopRange,
+		MaxRateMbps:      opts.MaxRateMbps,
 		PanelPath:        "/ksl-panel-" + randString(32, "abcdefghijklmnopqrstuvwxyz0123456789"),
 		PanelHash:        string(hash),
 		Pin:              pinHex,

@@ -16,14 +16,14 @@ import (
 )
 
 const (
-	smartRouteCacheCap        = 4096
-	smartRouteProxyCacheTTL   = 15 * time.Minute
-	smartRouteGeoIPProxyTTL   = 3 * time.Minute
-	smartRouteDirectCacheTTL  = 30 * time.Minute
-	smartRouteTimeoutBackoff  = 5 * time.Second
-	smartTunnelDNSTimeout     = 800 * time.Millisecond
-	smartDNSProbeTimeout      = 250 * time.Millisecond
-	defaultRecentRouteCap     = 80
+	smartRouteCacheCap       = 4096
+	smartRouteProxyCacheTTL  = 15 * time.Minute
+	smartRouteGeoIPProxyTTL  = 3 * time.Minute
+	smartRouteDirectCacheTTL = 30 * time.Minute
+	smartRouteTimeoutBackoff = 5 * time.Second
+	smartTunnelDNSTimeout    = 800 * time.Millisecond
+	smartDNSProbeTimeout     = 250 * time.Millisecond
+	defaultRecentRouteCap    = 80
 )
 
 // RecentRouteEntry records a recent routing decision for the Connection Inspector UI.
@@ -251,17 +251,17 @@ var poisonedIPv4CIDRs = func() []*net.IPNet {
 }()
 
 var poisonedIPv4Singles = map[[4]byte]struct{}{
-	{8, 7, 198, 45}:     {},
-	{37, 61, 54, 158}:   {},
-	{46, 82, 174, 68}:   {},
-	{59, 24, 3, 173}:    {},
-	{78, 16, 49, 15}:    {},
-	{93, 46, 8, 89}:     {},
+	{8, 7, 198, 45}:      {},
+	{37, 61, 54, 158}:    {},
+	{46, 82, 174, 68}:    {},
+	{59, 24, 3, 173}:     {},
+	{78, 16, 49, 15}:     {},
+	{93, 46, 8, 89}:      {},
 	{128, 121, 146, 100}: {},
-	{159, 24, 3, 173}:   {},
-	{159, 106, 121, 75}: {},
-	{203, 98, 7, 65}:    {},
-	{243, 185, 187, 39}: {},
+	{159, 24, 3, 173}:    {},
+	{159, 106, 121, 75}:  {},
+	{203, 98, 7, 65}:     {},
+	{243, 185, 187, 39}:  {},
 }
 
 func isValidPublicNonPoisonedIPv4(ip net.IP) (net.IP, bool) {
@@ -329,16 +329,31 @@ func defaultDirectCNProbe(ctx context.Context, host string) ([]net.IP, []byte, e
 	}
 
 	baseHosts := []string{"223.5.5.5", "119.29.29.29"}
-	servers := make([]string, 0, 4)
+	servers := make([]string, 0, 6)
+	seenSrv := make(map[string]struct{}, 6)
+	addSrv := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, dup := seenSrv[s]; dup {
+			return
+		}
+		seenSrv[s] = struct{}{}
+		servers = append(servers, s)
+	}
 	for _, h := range baseHosts {
 		if ua, rerr := netbind.ResolveUDPAddr(ctx, h, 53); rerr == nil && ua != nil {
-			servers = append(servers, ua.String())
+			addSrv(ua.String())
 		} else {
-			servers = append(servers, net.JoinHostPort(h, "53"))
+			addSrv(net.JoinHostPort(h, "53"))
 		}
 	}
 	if netbind.IsPureIPv6Physical() {
-		servers = append(servers, "[2400:3200::1]:53", "[2402:4e00::]:53")
+		addSrv("[2400:3200::1]:53")
+		addSrv("[2402:4e00::]:53")
+	}
+	for _, fb := range netbind.PhysicalDNSFallback() {
+		addSrv(fb)
 	}
 	type probeRes struct {
 		ips  []net.IP
@@ -478,14 +493,25 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 	if err == nil && len(ips) > 0 {
 		foundPublic := false
 		for _, ip := range ips {
-			ip4, valid := isValidPublicNonPoisonedIPv4(ip)
-			if !valid {
+			if ip == nil {
 				continue
 			}
-			foundPublic = true
-			if e.router.IsDirectIPv4(ip4) {
-				confirmedCNIP = ip4
-				break
+			if ip.To4() != nil {
+				ip4, valid := isValidPublicNonPoisonedIPv4(ip)
+				if !valid {
+					continue
+				}
+				foundPublic = true
+				if e.router.IsDirectIPv4(ip4) {
+					confirmedCNIP = ip4
+					break
+				}
+			} else if !isLANIP(ip) && !isFakeOrVirtualIP(ip) {
+				foundPublic = true
+				if e.router.isDirectIPv6(ip) {
+					confirmedCNIP = ip
+					break
+				}
 			}
 		}
 		if confirmedCNIP == nil {
@@ -563,15 +589,16 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 }
 
 var cnCDNGuardSuffixes = []string{
-	"alicdn.com", "aliyuncs.com", "kunluncan.com", "kunlunar.com",
-	"myqcloud.com", "qcloudcdn.com", "cdngslb.com", "tencent-cloud.net",
-	"bdstatic.com", "baidubce.com", "bdydns.com", "jomodns.com", "bytecdn.cn", "bytedns1.com",
-	"volceapplog.com", "snssdk.com", "douyincdn.com", "pstatp.com",
+	"alicdn.com", "aliyuncs.com", "kunluncan.com", "kunlunar.com", "kunlunsa.com", "kunlunsl.com", "kunlunta.com", "kunlunso.com", "tbcache.com",
+	"myqcloud.com", "qcloudcdn.com", "cdngslb.com", "tencent-cloud.net", "cdntips.net", "dnsv1.com", "tdnsv6.com", "tdnsv8.com", "tcdnlive.com",
+	"bdstatic.com", "baidubce.com", "bdydns.com", "bdydns.net", "jomodns.com", "bytecdn.cn", "bytedns1.com", "bytefcdn.com", "zjcdn.com",
+	"volceapplog.com", "volcvideo.com", "snssdk.com", "douyincdn.com", "pstatp.com",
 	"bilivideo.com", "bilivideo.cn", "bilivideo.net", "hdslb.com", "biliimg.com",
 	"acgvideo.com", "acg.tv", "b23.tv", "szbdyd.com", "xycdn.com", "onethingpcs.com", "kuiniuca.com",
-	"ksyuncdn.com", "ks-cdn.com", "wsdvs.com", "wscdns.com", "wswebcdn.com", "ourwebpic.com",
-	"huaweicloud.com", "cdnhwc1.com", "cdnhwc2.com", "qingcdn.com", "qiniudns.com", "upyun.com",
-	"mgtv.com", "iqiyi.com", "xhscdn.com", "jdcloud-oss.com",
+	"ksyuncdn.com", "ks-cdn.com", "wsdvs.com", "wscdns.com", "wswebcdn.com", "wscloudcdn.com", "ourdvs.com", "lxdns.com", "ourwebpic.com",
+	"huaweicloud.com", "cdnhwc1.com", "cdnhwc2.com", "cdnhwc3.com", "cdnhwc4.com", "cdnhwc5.com", "hwcdn.net",
+	"qingcdn.com", "qiniudns.com", "qiniucs.com", "qiniup.com", "upyun.com", "baishancdnx.com", "trpcdn.net",
+	"mgtv.com", "iqiyi.com", "xhscdn.com", "jdcloud-oss.com", "jcloudcdn.com",
 }
 
 func isLikelyCNCDNDomain(hostLower string) bool {
@@ -611,16 +638,24 @@ func (e *Engine) DecideSmartRoute(dialTarget, routeTarget string) (act RouteActi
 	hostLower := strings.ToLower(strings.TrimSuffix(hostRaw, "."))
 
 	if unknownDomain && hostLower != "" {
-		ent := e.probeUnknownDomainSmart(hostLower)
-		act = ent.act
-		reason = ent.reason
-		if act == ActionDirect && ent.directIP != "" {
-			dialHost, dialPort := splitHostPortSafe(dialTarget)
-			if dialPort != "" && net.ParseIP(dialHost) == nil {
-				resolvedDialTarget = net.JoinHostPort(ent.directIP, dialPort)
-			} else if dialPort != "" {
-				if ip := net.ParseIP(dialHost); ip != nil && isFakeOrVirtualIP(ip) {
+		// If the caller already resolved a genuine Mainland China destination IP (e.g. mobile app HTTPDNS)
+		// and the sniffed SNI did not match any proxy/leak-check/custom rule, fast-path directly to CN
+		// instead of stalling on overseas tunnel DNS or misrouting via overseas GeoDNS.
+		if isDialTargetConfirmedCNIP(e.router, dialTarget) {
+			act = ActionDirect
+			reason = "direct:cn-ip-sni"
+		} else {
+			ent := e.probeUnknownDomainSmart(hostLower)
+			act = ent.act
+			reason = ent.reason
+			if act == ActionDirect && ent.directIP != "" {
+				dialHost, dialPort := splitHostPortSafe(dialTarget)
+				if dialPort != "" && net.ParseIP(dialHost) == nil {
 					resolvedDialTarget = net.JoinHostPort(ent.directIP, dialPort)
+				} else if dialPort != "" {
+					if ip := net.ParseIP(dialHost); ip != nil && isFakeOrVirtualIP(ip) {
+						resolvedDialTarget = net.JoinHostPort(ent.directIP, dialPort)
+					}
 				}
 			}
 		}
@@ -658,6 +693,22 @@ func (e *Engine) ResolveSmartDNS(mode RouteMode, qname string, txID []byte) (act
 		e.recentRoutes.Push(hostLower+":53", hostLower, act, reason)
 	}
 	return act, wireResp, reason
+}
+
+func isDialTargetConfirmedCNIP(r *Router, dialTarget string) bool {
+	if r == nil {
+		return false
+	}
+	dialHost, _ := splitHostPortSafe(dialTarget)
+	ip := net.ParseIP(dialHost)
+	if ip == nil || isFakeOrVirtualIP(ip) || isLANIP(ip) {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		clean4, valid := isValidPublicNonPoisonedIPv4(ip4)
+		return valid && r.IsDirectIPv4(clean4)
+	}
+	return r.IPv6Enabled() && r.isDirectIPv6(ip)
 }
 
 func isFakeOrVirtualIP(ip net.IP) bool {

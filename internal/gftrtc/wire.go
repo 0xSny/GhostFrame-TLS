@@ -55,11 +55,11 @@ const (
 	FastMACLen          = 16
 	fastMACLabel        = "gftrtc-pre"
 
-	stunHeaderLen        = 20
-	stunMagicCookie      = uint32(0x2112A442)
-	stunTypeBindingReq   = uint16(0x0001)
-	stunTypeBindingResp  = uint16(0x0101)
-	stunTypeBindingInd   = uint16(0x0011)
+	stunHeaderLen          = 20
+	stunMagicCookie        = uint32(0x2112A442)
+	stunTypeBindingReq     = uint16(0x0001)
+	stunTypeBindingResp    = uint16(0x0101)
+	stunTypeBindingInd     = uint16(0x0011)
 	stunFingerprintXOR     = uint32(0x5354554E)
 	attrUsername           = uint16(0x0006)
 	attrMsgIntegrity       = uint16(0x0008)
@@ -72,21 +72,26 @@ const (
 	attrKSLTicket          = uint16(0xC057) // Legacy v3.4-v4.2.1 fallback only
 	MsgIntegrityLen        = 20
 	stunTicketMagic        = "GRTC"
-	stunSkewSec          = int64(90)
-	stunReplayWindowSec  = int64(180)
-	DefaultInitWin       = 4 * 1024 * 1024
-	DefaultMaxWin        = 16 * 1024 * 1024
-	LowMemInitWin        = 1024 * 1024
-	LowMemMaxWin         = 4 * 1024 * 1024
-	DefaultSocketBufSize = 8 * 1024 * 1024
-	WindowsSocketBufSize = 2 * 1024 * 1024
-	LowMemSocketBufSize  = 512 * 1024
+	stunSkewSec            = int64(90)
+	stunReplayWindowSec    = int64(180)
+	DefaultInitWin         = 4 * 1024 * 1024
+	DefaultMaxWin          = 16 * 1024 * 1024
+	LowMemInitWin          = 1024 * 1024
+	LowMemMaxWin           = 4 * 1024 * 1024
+	DefaultSocketBufSize   = 8 * 1024 * 1024
+	WindowsSocketBufSize   = 2 * 1024 * 1024
+	LowMemSocketBufSize    = 512 * 1024
 
 	FlagPreferChaCha20 uint16 = 0x0001
 	FlagLowMemSession  uint16 = 0x0002
 	FlagFlowAcctV2     uint16 = 0x0004
 	FlagCleanKeyPhase  uint16 = 0x0008
 	FlagDTLSMimic      uint16 = 0x0010
+	FlagSACKOWD        uint16 = 0x0020 // Peer supports FrameSACKOWD (0x0F) carrying receiver monotonic arrival timestamp
+	FlagRLCFEC         uint16 = 0x0040 // Peer supports GF(256) multi-repair Cauchy-MDS FEC packets
+	FlagHARQ           uint16 = 0x0080 // Peer supports FrameHARQReq (0x10) on-demand Cauchy-MDS repair top-up
+	FlagSizeProbe      uint16 = 0x0100 // Peer supports FrameSizeProbeReq/Resp/Window (0x11..0x13) drop-window discovery
+	FlagMLKEM768       uint16 = 0x0200 // Peer supports FramePQKeyExchange (0x14) in-band ML-KEM-768 hybrid ratchet
 
 	pktBufCap = 1600
 )
@@ -659,6 +664,19 @@ func deriveSessionKeys(sharedSecret, psk []byte, txID [12]byte, useChaCha bool) 
 
 // RatchetKeys advances forward-secret session keys using the chain key and an optional fresh ECDH secret.
 func (k *SessionKeys) RatchetKeys(ephemeralShared []byte) (*SessionKeys, error) {
+	return k.ratchetWithSalt(ephemeralShared, "gftrtc-ratchet")
+}
+
+// RatchetPQKeys mixes a FIPS 203 ML-KEM-768 shared secret into the existing X25519+PSK chain key,
+// upgrading the session to hybrid post-quantum forward secrecy without interrupting active traffic.
+func (k *SessionKeys) RatchetPQKeys(mlkemShared []byte) (*SessionKeys, error) {
+	if len(mlkemShared) == 0 {
+		return nil, errors.New("gftrtc: empty ml-kem shared secret")
+	}
+	return k.ratchetWithSalt(mlkemShared, "gftrtc-mlkem768")
+}
+
+func (k *SessionKeys) ratchetWithSalt(ephemeralShared []byte, salt string) (*SessionKeys, error) {
 	if k == nil {
 		return nil, errors.New("gftrtc: nil session keys")
 	}
@@ -667,7 +685,7 @@ func (k *SessionKeys) RatchetKeys(ephemeralShared []byte) (*SessionKeys, error) 
 	if len(ephemeralShared) > 0 {
 		copy(ikm[len(k.ChainKey):], ephemeralShared)
 	}
-	prk := hkdf.Extract(sha256.New, ikm, []byte("gftrtc-ratchet"))
+	prk := hkdf.Extract(sha256.New, ikm, []byte(salt))
 	next, _, err := deriveKeysFromPRK(prk, k.UseChaCha, k.Epoch+1)
 	if err != nil {
 		return nil, err
@@ -802,7 +820,7 @@ func buildClientBindingReqStealthV2(psk []byte, clientID [8]byte, maxRxMbps, fla
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -875,7 +893,7 @@ func buildClientBindingReqStealth(psk []byte, clientID [8]byte, maxRxMbps, flags
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -948,7 +966,7 @@ func buildClientBindingReqInternal(psk []byte, clientID [8]byte, maxRxMbps, flag
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -1171,6 +1189,21 @@ func BuildServerBindingResp(psk []byte, req *ParsedClientReq, clientAddr net.Add
 	}
 	if req.ClientFlags&FlagDTLSMimic != 0 {
 		outFlags |= FlagDTLSMimic
+	}
+	if req.ClientFlags&FlagSACKOWD != 0 {
+		outFlags |= FlagSACKOWD
+	}
+	if req.ClientFlags&FlagRLCFEC != 0 {
+		outFlags |= FlagRLCFEC
+	}
+	if req.ClientFlags&FlagHARQ != 0 {
+		outFlags |= FlagHARQ
+	}
+	if req.ClientFlags&FlagSizeProbe != 0 {
+		outFlags |= FlagSizeProbe
+	}
+	if req.ClientFlags&FlagMLKEM768 != 0 {
+		outFlags |= FlagMLKEM768
 	}
 	if IsLowMemMode() || (serverFlags&FlagLowMemSession != 0) {
 		outFlags |= FlagLowMemSession

@@ -200,6 +200,7 @@ func runInit(args []string) {
 	fallbackTarget := fs.String("fallback-target", "", "reverse proxy target URL (e.g. http://127.0.0.1:8080)")
 	camouflageTarget := fs.String("camouflage", "", "Pre-TLS transparent camouflage mirror target (host:port)")
 	hopRange := fs.String("hop-range", "", "optional UDP port hopping range advertised in gft3:// link (e.g. 20000-30000)")
+	maxRateMbps := fs.Int("max-rate", 0, "optional host-wide shared RTC wire-rate ceiling in Mbps across all clients (0 = unlimited)")
 	_ = fs.Parse(args)
 
 	pubHost := strings.TrimSpace(*host)
@@ -248,6 +249,7 @@ func runInit(args []string) {
 		FallbackTarget:   *fallbackTarget,
 		CamouflageTarget: *camouflageTarget,
 		HopRange:         *hopRange,
+		MaxRateMbps:      *maxRateMbps,
 	})
 	if err != nil {
 		log.Fatal(err)

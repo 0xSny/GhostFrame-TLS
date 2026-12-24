@@ -43,6 +43,7 @@ var (
 	windowsBindActive  atomic.Bool
 	outboundMark       atomic.Int32
 	physicalFamiliesFn = defaultPhysicalInterfaceFamilies
+	ifaceCacheResetFn  = func() {}
 
 	protectorMu     sync.RWMutex
 	socketProtector SocketProtector

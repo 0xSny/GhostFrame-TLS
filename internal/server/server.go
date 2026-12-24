@@ -34,7 +34,7 @@ import (
 )
 
 // Version is the canonical server build identifier (overridable via -ldflags -X).
-var Version = "v4.2.32"
+var Version = "v4.2.35"
 
 const (
 	MaxUDPAssocPerClient = 256
@@ -63,21 +63,21 @@ type Server struct {
 	panelListener *chanListener
 	started       time.Time
 
-	testUDPPC     net.PacketConn // optional injection for tests
-	cfgMu         sync.RWMutex
-	cfgPath       string
-	rtcActive     atomic.Int64
-	tcpAddrMu     sync.RWMutex
-	tcpAddr       net.Addr
-	udpAddr       net.Addr
-	certReloader    *certReloader
-	shadowProfile   atomic.Pointer[sni.CamouflageProfile]
-	rtcLn           atomic.Pointer[gftrtc.RTCListener]
-	rotateMu        sync.Mutex
-	lastRotateAt    atomic.Int64
-	rotateCooldown  time.Duration
-	autoSelectSNIFn func(ctx context.Context, selfPublicIP, exclude string) (sni.ProbeResult, []sni.ProbeResult, error)
-	probeCamoFn     func(ctx context.Context, network, target, sniHost string) (*sni.CamouflageProfile, error)
+	testUDPPC         net.PacketConn // optional injection for tests
+	cfgMu             sync.RWMutex
+	cfgPath           string
+	rtcActive         atomic.Int64
+	tcpAddrMu         sync.RWMutex
+	tcpAddr           net.Addr
+	udpAddr           net.Addr
+	certReloader      *certReloader
+	shadowProfile     atomic.Pointer[sni.CamouflageProfile]
+	rtcLn             atomic.Pointer[gftrtc.RTCListener]
+	rotateMu          sync.Mutex
+	lastRotateAt      atomic.Int64
+	rotateCooldown    time.Duration
+	autoSelectSNIFn   func(ctx context.Context, selfPublicIP, exclude string) (sni.ProbeResult, []sni.ProbeResult, error)
+	probeCamoFn       func(ctx context.Context, network, target, sniHost string) (*sni.CamouflageProfile, error)
 	syncHopFirewallFn func() error
 
 	mirrorSem   chan struct{}
@@ -119,19 +119,19 @@ func New(cfg *Config, logger *log.Logger) (*Server, error) {
 		return nil, errors.New("bad psk in config")
 	}
 	s := &Server{
-		cfg:      cfg,
-		psk:      psk,
-		stego:    gft.NewStegoVerifier(psk),
-		verifier: gft.NewKnockVerifier(psk),
+		cfg:         cfg,
+		psk:         psk,
+		stego:       gft.NewStegoVerifier(psk),
+		verifier:    gft.NewKnockVerifier(psk),
 		outbound:    NewFastOutbound(),
 		mirrorSem:   make(chan struct{}, mirrorMaxGlobalConns),
 		mirrorPerIP: make(map[string]int),
 		sessions:    map[uint64]*sessEntry{},
-		udpMgrs:   map[[8]byte]*udpManager{},
-		bondMgrs:  map[[8]byte]*gft.BondGroup{},
-		bondGrace: map[[8]byte]*time.Timer{},
-		started:   time.Now(),
-		logger:   logger,
+		udpMgrs:     map[[8]byte]*udpManager{},
+		bondMgrs:    map[[8]byte]*gft.BondGroup{},
+		bondGrace:   map[[8]byte]*time.Timer{},
+		started:     time.Now(),
+		logger:      logger,
 	}
 	s.params = gft.NewParamStore(s.loadParams())
 	s.outbound.SetDisableIPv6(cfg.DisableIPv6)
@@ -444,12 +444,15 @@ func (s *Server) Run(ctx context.Context) error {
 			_ = ln.Close()
 			return err
 		}
+		if s.cfg.MaxRateMbps > 0 {
+			rtcLn.SetGlobalMaxRateMbps(s.cfg.MaxRateMbps)
+		}
 		s.rtcLn.Store(rtcLn)
 		defer s.rtcLn.Store(nil)
 	}
 
-	s.logger.Printf("Kestrel %s Apex listening tcp=%s rtc=%v (cert=%s fallback=%s target=%s)",
-		Version, ln.Addr(), rtcLn != nil, s.cfg.CertMode, s.cfg.FallbackMode, s.activeCamouflageTarget())
+	s.logger.Printf("Kestrel %s Apex listening tcp=%s rtc=%v fec=%s max_rate=%dMbps (cert=%s fallback=%s target=%s)",
+		Version, ln.Addr(), rtcLn != nil, gftrtc.FECKernelName(), s.cfg.MaxRateMbps, s.cfg.CertMode, s.cfg.FallbackMode, s.activeCamouflageTarget())
 
 	// Public HTTP/1.1 fallback server (reverse_proxy or builtin_blog)
 	hs := &http.Server{
@@ -1403,6 +1406,7 @@ func (s *Server) handleTunnelRotateSNI(w http.ResponseWriter, r *http.Request) {
 		"pin":        res.Pin,
 	})
 }
+
 type streamNetConn struct {
 	st    gft.DataStream
 	first []byte

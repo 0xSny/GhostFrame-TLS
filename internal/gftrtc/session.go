@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -79,22 +80,28 @@ type UDPCloseHandler func(sink UDPReplySink, id uint16)
 
 // SessionStats reports live protocol-level metrics for telemetry & diagnostics.
 type SessionStats struct {
-	SSRC         uint32
-	Cipher       string
-	RemotePort   int
-	RTTMs        int64
-	SRTTMs       int64
-	MinRTTMs     int64
-	LossRate     float64
-	FECRecovered uint64
-	PacingMbps   float64
-	UpBytes      uint64
-	DownBytes    uint64
-	ActiveStream int
-	HopCount     uint64
-	RekeyCount   uint64
-	KeyEpoch     uint32
-	Rate30sBps   uint64
+	SSRC          uint32
+	Cipher        string
+	RemotePort    int
+	RTTMs         int64
+	SRTTMs        int64
+	MinRTTMs      int64
+	LossRate      float64
+	FECRecovered  uint64
+	HARQSent      uint64
+	HARQRecovered uint64
+	PacingMbps    float64
+	UpBytes       uint64
+	DownBytes     uint64
+	ActiveStream  int
+	HopCount      uint64
+	RekeyCount    uint64
+	KeyEpoch      uint32
+	PQUpgraded    bool
+	DropWindowLo  uint16
+	DropWindowHi  uint16
+	EffectivePMTU uint16
+	Rate30sBps    uint64
 }
 
 type inboundPkt struct {
@@ -264,6 +271,8 @@ type RTCSession struct {
 	rekeyStartedAt    time.Time
 	rekeyPendingEpoch uint32
 	rekeyEphPriv      *ecdh.PrivateKey
+	pqDK              *mlkem.DecapsulationKey768
+	pqRxBuf           pqFragBuf
 	lastRekeyAt       time.Time
 	lastRekeyTotal    uint64
 	rekeyThreshBytes  int64
@@ -287,8 +296,8 @@ type RTCSession struct {
 	curRemoteStr    string
 	curRemotePktNum atomic.Uint64
 	remotePort      atomic.Int32
-	oldConns     []net.PacketConn
-	hopCount     atomic.Uint64
+	oldConns        []net.PacketConn
+	hopCount        atomic.Uint64
 
 	probeMu   sync.Mutex
 	probeConn net.PacketConn
@@ -302,12 +311,16 @@ type RTCSession struct {
 	pingWaiters map[int64]chan time.Duration
 	lastPingTs  int64
 
-	replay     *ReplayWindow
-	rtcpReplay rtcpReplayWindow
-	loss   *LossTracker
-	fecEnc *FECEncoder
-	fecDec *FECDecoder
-	cc     *SmartBrutalCC
+	replay              *ReplayWindow
+	rtcpReplay          rtcpReplayWindow
+	loss                *LossTracker
+	fecEnc              *FECEncoder
+	fecDec              *FECDecoder
+	cc                  *SmartBrutalCC
+	globalLimiter       atomic.Pointer[GlobalRateLimiter]
+	sizeShaper          sizeShaper
+	sizeCalib           *sizeCalibrator
+	lastSizeProbeRespNs atomic.Int64
 
 	qMu         sync.Mutex
 	retransmitQ []ReliableFrame
@@ -320,18 +333,24 @@ type RTCSession struct {
 	trafficMu      sync.Mutex
 	trafficBuckets [30]trafficBucket
 
-	winMu           sync.Mutex
-	winCond         *sync.Cond
-	flowAcctV2      atomic.Bool
-	cleanKeyPhase   atomic.Bool
-	dtlsMimic       atomic.Bool
-	peerSessMax     atomic.Int64
-	hasPeerSessWin  atomic.Bool
-	txQueuedBytes   atomic.Int64
-	txStreamBytes   atomic.Int64
-	rxBufferedBytes atomic.Int64
-	rxConsumedBytes atomic.Int64
-	lastSentSessWin atomic.Int64
+	winMu            sync.Mutex
+	winCond          *sync.Cond
+	flowAcctV2       atomic.Bool
+	cleanKeyPhase    atomic.Bool
+	dtlsMimic        atomic.Bool
+	sackOWD          atomic.Bool
+	rlcFEC           atomic.Bool
+	harqEnabled      atomic.Bool
+	sizeProbeEnabled atomic.Bool
+	pqEnabled        atomic.Bool
+	pqUpgraded       atomic.Bool
+	peerSessMax      atomic.Int64
+	hasPeerSessWin   atomic.Bool
+	txQueuedBytes    atomic.Int64
+	txStreamBytes    atomic.Int64
+	rxBufferedBytes  atomic.Int64
+	rxConsumedBytes  atomic.Int64
+	lastSentSessWin  atomic.Int64
 
 	mu             sync.Mutex
 	streams        map[uint32]*RTCStream
@@ -346,8 +365,8 @@ type RTCSession struct {
 	udpFallback    *RTCStream
 	udpFbMu        sync.Mutex
 
-	streamCount atomic.Int64
-	rttNs       atomic.Int64
+	streamCount       atomic.Int64
+	rttNs             atomic.Int64
 	lastRecvNs        atomic.Int64
 	lastSendNs        atomic.Int64
 	lastDataTxNs      atomic.Int64
@@ -358,8 +377,8 @@ type RTCSession struct {
 	// lastInteractiveUDPNs tracks only latency-sensitive UDP (games/VoIP), excluding DNS, NTP and
 	// QUIC/HTTP3 bulk, so a stray DNS lookup no longer switches the whole session to aggressive FEC.
 	lastInteractiveUDPNs atomic.Int64
-	UpBytes          atomic.Uint64
-	DownBytes        atomic.Uint64
+	UpBytes              atomic.Uint64
+	DownBytes            atomic.Uint64
 
 	onStream      StreamHandler
 	onUDP         UDPHandler
@@ -417,6 +436,7 @@ func newRTCSession(isClient bool, ssrc uint32, clientID [8]byte, host string, re
 		fecEnc:           NewFECEncoder(),
 		fecDec:           NewFECDecoder(),
 		cc:               NewSmartBrutalCCForRole(targetMbps, isClient),
+		sizeCalib:        newSizeCalibrator(),
 		inSendRR:         make(map[uint32]bool),
 		streams:          make(map[uint32]*RTCStream),
 		pendingStreams:   make(map[uint32]*RTCStream),
@@ -429,6 +449,10 @@ func newRTCSession(isClient bool, ssrc uint32, clientID [8]byte, host string, re
 		done:             make(chan struct{}),
 	}
 	s.rxSlots[rxState.phase] = rxState
+	if listener != nil && listener.globalLimiter != nil {
+		s.globalLimiter.Store(listener.globalLimiter)
+	}
+	s.loss.SetEpoch(now)
 	s.winCond = sync.NewCond(&s.winMu)
 	s.peerSessMax.Store(DefaultSessionMaxWindow)
 	effWin := EffectiveSessionMaxWindow()
@@ -449,6 +473,24 @@ func (s *RTCSession) applyPeerHandshakeFlags(peerFlags uint16) {
 	if peerFlags&FlagDTLSMimic != 0 {
 		s.dtlsMimic.Store(true)
 	}
+	if peerFlags&FlagSACKOWD != 0 {
+		s.sackOWD.Store(true)
+	}
+	if peerFlags&FlagRLCFEC != 0 {
+		s.rlcFEC.Store(true)
+		s.fecEnc.SetRLCEnabled(true)
+	}
+	if peerFlags&FlagHARQ != 0 {
+		s.harqEnabled.Store(true)
+		s.fecEnc.SetHARQEnabled(true)
+		s.fecDec.SetHARQEnabled(true)
+	}
+	if peerFlags&FlagSizeProbe != 0 {
+		s.sizeProbeEnabled.Store(true)
+	}
+	if peerFlags&FlagMLKEM768 != 0 {
+		s.pqEnabled.Store(true)
+	}
 	if peerFlags&FlagLowMemSession != 0 {
 		s.peerSessMax.Store(LowMemSessionMaxWindow)
 		s.hasPeerSessWin.Store(true)
@@ -461,6 +503,12 @@ func (s *RTCSession) startLoops() {
 	go s.timerLoop()
 	if IsLowMemMode() {
 		s.enqueueReliableFrame(encodeFrameSessionWin(uint64(EffectiveSessionMaxWindow())))
+	}
+	if s.isClient && s.pqEnabled.Load() {
+		s.startPQUpgrade()
+	}
+	if s.isClient && s.sizeProbeEnabled.Load() {
+		go s.sizeCalibrationLoop()
 	}
 }
 
@@ -715,6 +763,15 @@ func (s *RTCSession) UpdateBandwidth(targetMbps int) {
 	s.cc.SetTargetMbps(targetMbps)
 }
 
+// SetGlobalRateLimiter binds an optional shared wire-level rate limiter to this session.
+func (s *RTCSession) SetGlobalRateLimiter(lim *GlobalRateLimiter) {
+	s.globalLimiter.Store(lim)
+}
+
+func (s *RTCSession) currentGlobalLimiter() *GlobalRateLimiter {
+	return s.globalLimiter.Load()
+}
+
 // TimeSinceLastRecv returns elapsed duration since the last valid server packet arrived.
 func (s *RTCSession) TimeSinceLastRecv() time.Duration {
 	if s == nil {
@@ -729,24 +786,37 @@ func (s *RTCSession) TimeSinceLastRecv() time.Duration {
 
 // Stats returns a live protocol telemetry snapshot.
 func (s *RTCSession) Stats() SessionStats {
-	srtt, minRTT, _ := s.loss.RTTMetrics(time.Now())
+	srtt, minRTT, hasAck := s.loss.RTTMetrics(time.Now())
+	rttNs := s.rttNs.Load()
+	if !hasAck && rttNs > 0 {
+		measured := time.Duration(rttNs)
+		srtt = measured
+		minRTT = measured
+	}
+	dropLo, dropHi, pmtu := s.sizeShaper.Window()
 	return SessionStats{
-		SSRC:         s.ssrc,
-		Cipher:       s.keys.CipherName,
-		RemotePort:   int(s.remotePort.Load()),
-		RTTMs:        time.Duration(s.rttNs.Load()).Milliseconds(),
-		SRTTMs:       srtt.Milliseconds(),
-		MinRTTMs:     minRTT.Milliseconds(),
-		LossRate:     s.loss.LossRate(),
-		FECRecovered: s.fecDec.RecoveredCount(),
-		PacingMbps:   s.cc.PacingMbps(),
-		UpBytes:      s.UpBytes.Load(),
-		DownBytes:    s.DownBytes.Load(),
-		ActiveStream: int(s.streamCount.Load()),
-		HopCount:     s.hopCount.Load(),
-		RekeyCount:   s.rekeyCount.Load(),
-		KeyEpoch:     s.keyEpoch.Load(),
-		Rate30sBps:   s.Recent30sBytesPerSec(),
+		SSRC:          s.ssrc,
+		Cipher:        s.keys.CipherName,
+		RemotePort:    int(s.remotePort.Load()),
+		RTTMs:         time.Duration(rttNs).Milliseconds(),
+		SRTTMs:        srtt.Milliseconds(),
+		MinRTTMs:      minRTT.Milliseconds(),
+		LossRate:      s.loss.LossRate(),
+		FECRecovered:  s.fecDec.RecoveredCount(),
+		HARQSent:      s.fecEnc.HARQSentCount(),
+		HARQRecovered: s.fecDec.HARQRecoveredCount(),
+		PacingMbps:    s.cc.PacingMbps(),
+		UpBytes:       s.UpBytes.Load(),
+		DownBytes:     s.DownBytes.Load(),
+		ActiveStream:  int(s.streamCount.Load()),
+		HopCount:      s.hopCount.Load(),
+		RekeyCount:    s.rekeyCount.Load(),
+		KeyEpoch:      s.keyEpoch.Load(),
+		PQUpgraded:    s.pqUpgraded.Load(),
+		DropWindowLo:  dropLo,
+		DropWindowHi:  dropHi,
+		EffectivePMTU: pmtu,
+		Rate30sBps:    s.Recent30sBytesPerSec(),
 	}
 }
 
@@ -1012,14 +1082,81 @@ func (s *RTCSession) sealAndWriteTo(pc net.PacketConn, raddr net.Addr, plain []b
 	}
 	wireLen = len(sealed)
 	if _, err = pc.WriteTo(sealed, raddr); err == nil {
-		nowNs := time.Now().UnixNano()
+		now := time.Now()
+		nowNs := now.UnixNano()
 		s.lastSendNs.Store(nowNs)
-		if s.isClient && pt != PTAudioCtrl {
+		if pt != PTAudioCtrl {
+			if gl := s.currentGlobalLimiter(); gl != nil {
+				gl.Consume(wireLen, raddr, now)
+			}
+			if s.isClient {
+				s.lastDataTxNs.Store(nowNs)
+				s.unackedTxSinceNs.CompareAndSwap(0, nowNs)
+			}
+		}
+	}
+	return pktNum, wireLen, err
+}
+
+func (s *RTCSession) sealIntoBatchItem(item *txBatchItem, plain []byte, pt uint8, marker bool, reliable []ReliableFrame, hasUDP, allowGSO bool, now time.Time) error {
+	pktNum := s.nextPktNum()
+	seq := uint16(s.rtpSeq.Add(1))
+	ts := s.currentTS90k()
+	tx := s.currentTXState()
+	wirePhase := tx.phase
+	if s.cleanKeyPhase.Load() {
+		wirePhase = 0
+	}
+	sealed, err := SealRTPPhase(item.buf[:], tx.aead, tx.iv, tx.mask, wirePhase, s.ssrc, seq, ts, pt, marker, pktNum, plain)
+	if err != nil {
+		return err
+	}
+	item.n = len(sealed)
+	item.pktNum = pktNum
+	item.reliable = reliable
+	item.hasUDP = hasUDP
+	item.allowGSO = allowGSO
+	item.pt = pt
+	item.at = now
+	return nil
+}
+
+func (s *RTCSession) flushTxBatch(bw *udpBatchWriter, pc net.PacketConn, raddr net.Addr, items []txBatchItem) {
+	if len(items) == 0 || pc == nil || raddr == nil {
+		for i := range items {
+			items[i].reliable = nil
+		}
+		return
+	}
+	sent, _ := bw.writeBatch(pc, raddr, items)
+	if sent > 0 {
+		now := time.Now()
+		nowNs := now.UnixNano()
+		s.lastSendNs.Store(nowNs)
+		gl := s.currentGlobalLimiter()
+		hasClientData := false
+		for i := 0; i < sent; i++ {
+			it := &items[i]
+			if len(it.reliable) > 0 || it.hasUDP {
+				s.loss.OnPacketSent(it.pktNum, it.n, it.reliable, it.at)
+			}
+			if it.pt != PTAudioCtrl {
+				if gl != nil {
+					gl.Consume(it.n, raddr, now)
+				}
+				if s.isClient {
+					hasClientData = true
+				}
+			}
+		}
+		if hasClientData {
 			s.lastDataTxNs.Store(nowNs)
 			s.unackedTxSinceNs.CompareAndSwap(0, nowNs)
 		}
 	}
-	return pktNum, wireLen, err
+	for i := range items {
+		items[i].reliable = nil
+	}
 }
 
 func (s *RTCSession) sendRTCPMimicPacket() {
@@ -1055,19 +1192,33 @@ func (s *RTCSession) sealAndWrite(plain []byte, pt uint8, marker bool) (pktNum u
 	return s.sealAndWriteTo(pc, raddr, plain, pt, marker)
 }
 
+func (s *RTCSession) buildSACKFrame(now time.Time) ([]byte, bool) {
+	if s.sackOWD.Load() {
+		largest, delayUs, recvTsUs, blocks, ok := s.replay.BuildSACKWithTS(now, s.startTime)
+		if !ok {
+			return nil, false
+		}
+		return encodeFrameSACKOWD(largest, delayUs, recvTsUs, blocks), true
+	}
+	largest, delayUs, blocks, ok := s.replay.BuildSACK(now)
+	if !ok {
+		return nil, false
+	}
+	return encodeFrameSACK(largest, delayUs, blocks), true
+}
+
 func (s *RTCSession) sendSACKNow() {
 	now := time.Now()
-	largest, delayUs, blocks, ok := s.replay.BuildSACK(now)
+	frame, ok := s.buildSACKFrame(now)
 	if !ok {
 		return
 	}
-	frame := encodeFrameSACK(largest, delayUs, blocks)
-	var plain [FECHeaderLen + 160]byte
+	var plain [FECHeaderLen + 176]byte
 	copy(plain[FECHeaderLen:], frame)
 	_, _, _ = s.sealAndWrite(plain[:FECHeaderLen+len(frame)], PTAudioCtrl, true)
 }
 
-func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frames [][]byte, reliable []ReliableFrame, pt uint8, hasStreamData bool, hasUDPData bool) {
+func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frames [][]byte, reliable []ReliableFrame, pt uint8, hasStreamData bool, hasUDPData bool, hasRetransmit bool) {
 	s.qMu.Lock()
 	defer s.qMu.Unlock()
 
@@ -1091,6 +1242,7 @@ func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frame
 			reliable = append(reliable, rf)
 			used += len(rf.Bytes)
 			hasStreamData = true
+			hasRetransmit = true
 			pt = PTVideoData
 		}
 	}
@@ -1196,7 +1348,7 @@ func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frame
 		}
 	}
 
-	return frames, reliable, pt, hasStreamData, hasUDPData
+	return frames, reliable, pt, hasStreamData, hasUDPData, hasRetransmit
 }
 
 func (s *RTCSession) hasPendingData() bool {
@@ -1218,6 +1370,9 @@ func (s *RTCSession) sendLoop() {
 	plainPtr := GetPktBuf()
 	defer PutPktBuf(frameAreaPtr)
 	defer PutPktBuf(plainPtr)
+
+	var batchWriter udpBatchWriter
+	var batchBuf [udpBatchMaxPkts]txBatchItem
 
 	var paceTimer *time.Timer
 	defer func() {
@@ -1255,6 +1410,14 @@ func (s *RTCSession) sendLoop() {
 		srtt, _, _ := s.loss.RTTMetrics(now)
 		inFlight := s.loss.InFlightBytes()
 		allowed, waitDur := s.cc.CanSend(inFlight, srtt, now)
+		if allowed {
+			if gl := s.currentGlobalLimiter(); gl != nil {
+				if gAllowed, gWait := gl.CanSend(now); !gAllowed {
+					allowed = false
+					waitDur = gWait
+				}
+			}
+		}
 		fastUDP := !allowed && s.hasSmallPendingUDP(450) && inFlight < s.cc.MaxInFlightBytes(srtt)
 		if !allowed && !fastUDP {
 			if paceTimer == nil {
@@ -1279,16 +1442,175 @@ func (s *RTCSession) sendLoop() {
 			continue
 		}
 
-		lossRate := s.loss.LossRate()
-		udpActive := s.interactiveUDPActive(now)
-		fecEnabled := SelectFECCountForTraffic(lossRate, udpActive) > 0
-		budget := s.cc.FrameBudget(fecEnabled)
+		s.connMu.RLock()
+		pc := s.curConn
+		raddr := s.curRemote
+		s.connMu.RUnlock()
 
-		frames, reliable, pt, hasStreamData, hasUDPData := s.popRetransmitOrPending(budget, !allowed)
-		if hasStreamData {
-			s.winCond.Broadcast()
+		batchLen := 0
+		batchPendingBytes := 0
+		flushNow := func() {
+			if batchLen > 0 {
+				s.flushTxBatch(&batchWriter, pc, raddr, batchBuf[:batchLen])
+				batchLen = 0
+				batchPendingBytes = 0
+			}
 		}
-		if len(frames) == 0 {
+		appendToBatch := func(plain []byte, pktPT uint8, marker bool, rel []ReliableFrame, hasUDP, allowGSO bool, at time.Time) {
+			if batchLen >= udpBatchMaxPkts {
+				flushNow()
+			}
+			if err := s.sealIntoBatchItem(&batchBuf[batchLen], plain, pktPT, marker, rel, hasUDP, allowGSO, at); err == nil {
+				if len(rel) > 0 || hasUDP {
+					batchPendingBytes += batchBuf[batchLen].n
+				}
+				batchLen++
+			}
+		}
+
+		udpFastOnly := !allowed
+		parked := false
+
+		for pktsThisTurn := 0; pktsThisTurn < udpBatchMaxPkts && batchLen < udpBatchMaxPkts; pktsThisTurn++ {
+			lossRate := s.loss.LossRate()
+			udpActive := s.interactiveUDPActive(now)
+			fecEnabled := SelectFECCountForTraffic(lossRate, udpActive) > 0
+			budget := s.sizeShaper.AdjustFrameBudget(s.cc.FrameBudget(fecEnabled), fecEnabled)
+
+			frames, reliable, pt, hasStreamData, hasUDPData, hasRetransmit := s.popRetransmitOrPending(budget, udpFastOnly)
+			if hasStreamData {
+				s.winCond.Broadcast()
+			}
+			if len(frames) == 0 {
+				if batchLen == 0 {
+					parked = true
+				}
+				break
+			}
+
+			used := 0
+			maxBuf := budget
+			for _, fr := range frames {
+				if used+len(fr) > maxBuf {
+					maxBuf = used + len(fr)
+				}
+				used += len(fr)
+			}
+			used = 0
+			area := (*frameAreaPtr)[:maxBuf]
+			for _, fr := range frames {
+				copy(area[used:], fr)
+				used += len(fr)
+			}
+
+			// Opportunistically piggyback pending SACK when room permits
+			if s.replay.NeedsDelayedACK(now) || s.ackPendingCheck() {
+				if sf, ok := s.buildSACKFrame(now); ok {
+					if used+len(sf) <= len(area) {
+						copy(area[used:], sf)
+						used += len(sf)
+					} else {
+						var sackPlain [FECHeaderLen + 176]byte
+						copy(sackPlain[FECHeaderLen:], sf)
+						appendToBatch(sackPlain[:FECHeaderLen+len(sf)], PTAudioCtrl, true, nil, false, false, now)
+					}
+				}
+			}
+
+			// Append 8..64B random tail padding on data packets to flatten packet-length histograms.
+			if hasStreamData && len(area)-used >= 11 {
+				maxPad := len(area) - used - 3
+				if maxPad > 64 {
+					maxPad = 64
+				}
+				if maxPad >= 8 {
+					padLen := 8
+					if maxPad > 8 {
+						padLen += mrand.IntN(maxPad - 7)
+					}
+					pf := encodeFramePadding(padLen)
+					copy(area[used:], pf)
+					used += len(pf)
+				}
+			}
+
+			// Drop-window pad-up: if the resulting wire packet would land inside a discovered
+			// middlebox drop range [dropLo, dropHi], lift it past dropHi inside AEAD plaintext.
+			if padNeed := s.sizeShaper.PadUpNeeded(used, fecEnabled); padNeed > 0 {
+				needCap := used + 3 + padNeed
+				limitCap := MaxFrameArea
+				if fecEnabled {
+					limitCap = MaxFECFrameArea
+				}
+				if needCap <= limitCap {
+					if needCap > len(area) {
+						area = (*frameAreaPtr)[:needCap]
+					}
+					pf := encodeFramePadding(padNeed)
+					copy(area[used:], pf)
+					used += len(pf)
+				}
+			}
+
+			srcPlain, preParities, postParities := s.fecEnc.WrapPlaintextMulti((*plainPtr)[:], area[:used], lossRate, udpActive, now)
+			for _, p := range preParities {
+				mPre := s.cc.ConsumeBytes(len(p) + RTPOverhead)
+				appendToBatch(p, PTVideoData, mPre, nil, false, false, now)
+			}
+
+			marker := s.cc.ConsumeBytes(len(srcPlain) + RTPOverhead)
+			if len(postParities) > 0 {
+				marker = false // parity finishes the micro-burst
+			}
+			allowGSO := hasStreamData && !hasUDPData && !hasRetransmit && len(preParities) == 0 && len(postParities) == 0
+			appendToBatch(srcPlain, pt, marker, reliable, hasUDPData, allowGSO, now)
+
+			endBurst := marker
+			for i, p := range postParities {
+				m2 := s.cc.ConsumeBytes(len(p) + RTPOverhead)
+				isLast := i == len(postParities)-1
+				if isLast && m2 {
+					endBurst = true
+				}
+				appendToBatch(p, PTVideoData, isLast && m2, nil, false, false, now)
+			}
+
+			// Flush immediately if micro-burst finished, fastUDP mode, batch full, queue empty,
+			// urgent SACK pending, socket migrated, or pacer budget exhausted.
+			if endBurst || udpFastOnly || batchLen >= udpBatchMaxPkts || !s.hasPendingData() {
+				break
+			}
+			select {
+			case <-s.done:
+				flushNow()
+				return
+			case <-s.ackKick:
+				flushNow()
+				s.sendSACKNow()
+				goto nextOuter
+			default:
+			}
+			s.connMu.RLock()
+			sameConn := s.curConn == pc && s.curRemote == raddr
+			s.connMu.RUnlock()
+			if !sameConn {
+				break
+			}
+			now = time.Now()
+			nextAllowed, _ := s.cc.CanSend(s.loss.InFlightBytes()+batchPendingBytes, srtt, now)
+			if !nextAllowed {
+				break
+			}
+			if gl := s.currentGlobalLimiter(); gl != nil {
+				if gOk, _ := gl.CanSend(now); !gOk {
+					break
+				}
+			}
+		}
+
+		flushNow()
+
+		if parked {
 			// Session flow-control backpressure or empty queues: park until SACK/Window/Kick arrives.
 			select {
 			case <-s.done:
@@ -1298,73 +1620,9 @@ func (s *RTCSession) sendLoop() {
 			case <-s.udpKick:
 			case <-s.sendKick:
 			}
-			continue
 		}
 
-		used := 0
-		maxBuf := budget
-		for _, fr := range frames {
-			if used+len(fr) > maxBuf {
-				maxBuf = used + len(fr)
-			}
-			used += len(fr)
-		}
-		used = 0
-		area := (*frameAreaPtr)[:maxBuf]
-		for _, fr := range frames {
-			copy(area[used:], fr)
-			used += len(fr)
-		}
-
-		// Opportunistically piggyback pending SACK when room permits
-		if s.replay.NeedsDelayedACK(now) || s.ackPendingCheck() {
-			largest, delayUs, blocks, ok := s.replay.BuildSACK(now)
-			if ok {
-				sf := encodeFrameSACK(largest, delayUs, blocks)
-				if used+len(sf) <= len(area) {
-					copy(area[used:], sf)
-					used += len(sf)
-				} else {
-					s.sendSACKNow()
-				}
-			}
-		}
-
-		// Append 8..64B random tail padding on data packets to flatten packet-length histograms.
-		if hasStreamData && len(area)-used >= 11 {
-			maxPad := len(area) - used - 3
-			if maxPad > 64 {
-				maxPad = 64
-			}
-			if maxPad >= 8 {
-				padLen := 8
-				if maxPad > 8 {
-					padLen += mrand.IntN(maxPad - 7)
-				}
-				pf := encodeFramePadding(padLen)
-				copy(area[used:], pf)
-				used += len(pf)
-			}
-		}
-
-		srcPlain, preParity, postParity := s.fecEnc.WrapPlaintextAdaptive((*plainPtr)[:], area[:used], lossRate, udpActive, now)
-		if preParity != nil {
-			marker := s.cc.ConsumeBytes(len(preParity) + RTPOverhead)
-			_, _, _ = s.sealAndWrite(preParity, PTVideoData, marker)
-		}
-
-		marker := s.cc.ConsumeBytes(len(srcPlain) + RTPOverhead)
-		if postParity != nil {
-			marker = false // parity finishes the micro-burst
-		}
-		pn, wlen, err := s.sealAndWrite(srcPlain, pt, marker)
-		if err == nil && (len(reliable) > 0 || hasUDPData) {
-			s.loss.OnPacketSent(pn, wlen, reliable, now)
-		}
-		if postParity != nil {
-			m2 := s.cc.ConsumeBytes(len(postParity) + RTPOverhead)
-			_, _, _ = s.sealAndWrite(postParity, PTVideoData, m2)
-		}
+	nextOuter:
 	}
 }
 
@@ -1401,15 +1659,24 @@ func (s *RTCSession) timerLoop() {
 				flushDelay = fecGameFlushDelay
 				minGroup = 1
 			}
-			if parity, ok := s.fecEnc.FlushIfDueWithPolicy(now, flushDelay, minGroup); ok {
-				_, _, _ = s.sealAndWrite(parity, PTVideoData, true)
+			if parities, ok := s.fecEnc.FlushIfDueMulti(now, flushDelay, minGroup); ok {
+				for i, p := range parities {
+					_, _, _ = s.sealAndWrite(p, PTVideoData, i == len(parities)-1)
+				}
 			}
 
 			lostFrames, ptoCount, lossRate, srtt, minRTT := s.loss.PollTimeouts(now)
 			if len(lostFrames) > 0 {
 				s.appendLostFrames(lostFrames)
-				s.cc.OnFeedback(0, lossRate, srtt, minRTT, ptoCount, now)
+				owdQ, hasOWD := s.loss.OWDQueue()
+				s.cc.OnFeedbackOWD(0, lossRate, srtt, minRTT, owdQ, hasOWD, ptoCount, now)
 				s.kickSend()
+			}
+
+			if s.harqEnabled.Load() {
+				if needs := s.fecDec.PollHARQNeeds(now, srtt); len(needs) > 0 {
+					s.enqueueCtrlFrame(encodeFrameHARQReq(needs))
+				}
 			}
 			if ptoCount >= 6 && now.Sub(time.Unix(0, s.lastRecvNs.Load())) >= 10*time.Second {
 				s.fail(errors.New("gftrtc: peer unresponsive"))
@@ -1539,6 +1806,7 @@ func (s *RTCSession) maintainKeys(now time.Time) {
 		s.rekeyInFlight = false
 		s.rekeyAwaitPeer = false
 		s.rekeyEphPriv = nil
+		s.pqDK = nil
 		s.pendingTXState = nil
 		s.pendingKeys = nil
 	}
@@ -1703,17 +1971,18 @@ func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 	body := pt[FECHeaderLen:]
 
 	ackEliciting := false
-	if fecCount > 0 && fecIdx == fecCount {
-		// Parity packet
+	isParity := fecCount > 0 && (fecIdx == fecCount || (fecIdx&fecRLCParityFlag) != 0)
+	if isParity {
+		// Parity / RLC repair packet
 		ackEliciting = true
-		if recovered, ok := s.fecDec.Process(fecGID, fecIdx, fecCount, body); ok {
+		for _, recovered := range s.fecDec.ProcessMulti(fecGID, fecIdx, fecCount, body) {
 			_ = s.dispatchFramesFrom(recovered, pkt.at, pkt.addr)
 		}
 	} else {
 		// Source packet: deliver immediately at 0ms
 		ackEliciting = s.dispatchFramesFrom(body, pkt.at, pkt.addr)
 		if fecCount > 0 {
-			if recovered, ok := s.fecDec.Process(fecGID, fecIdx, fecCount, body); ok {
+			for _, recovered := range s.fecDec.ProcessMulti(fecGID, fecIdx, fecCount, body) {
 				_ = s.dispatchFramesFrom(recovered, pkt.at, pkt.addr)
 			}
 		}
@@ -2015,7 +2284,45 @@ func (s *RTCSession) dispatchFramesFrom(b []byte, now time.Time, fromAddr net.Ad
 			if sr.HasRTT {
 				s.rttNs.Store(int64(sr.RTTSample))
 			}
-			s.cc.OnFeedback(sr.AckedBytes, sr.LossRate, sr.SRTT, sr.MinRTT, 0, now)
+			s.cc.OnFeedbackOWD(sr.AckedBytes, sr.LossRate, sr.SRTT, sr.MinRTT, sr.OWDQueue, sr.HasOWD, 0, now)
+			if len(sr.LostFrames) > 0 {
+				s.appendLostFrames(sr.LostFrames)
+				s.kickSend()
+			}
+
+		case FrameSACKOWD:
+			if off+21 > len(b) {
+				return ackEliciting
+			}
+			largest := binary.BigEndian.Uint64(b[off : off+8])
+			delayUs := binary.BigEndian.Uint32(b[off+8 : off+12])
+			recvTsUs := int64(binary.BigEndian.Uint64(b[off+12 : off+20]))
+			cnt := int(b[off+20])
+			off += 21
+			if off+cnt*4 > len(b) {
+				return ackEliciting
+			}
+			var blockBuf [MaxSACKBlocks]SACKBlock
+			var blocks []SACKBlock
+			if cnt > 0 {
+				if cnt <= MaxSACKBlocks {
+					blocks = blockBuf[:cnt]
+				} else {
+					blocks = make([]SACKBlock, cnt)
+				}
+				for i := 0; i < cnt; i++ {
+					blocks[i] = SACKBlock{
+						Gap: binary.BigEndian.Uint16(b[off : off+2]),
+						Len: binary.BigEndian.Uint16(b[off+2 : off+4]),
+					}
+					off += 4
+				}
+			}
+			sr := s.loss.OnSACKWithOWD(largest, delayUs, recvTsUs, true, blocks, now)
+			if sr.HasRTT {
+				s.rttNs.Store(int64(sr.RTTSample))
+			}
+			s.cc.OnFeedbackOWD(sr.AckedBytes, sr.LossRate, sr.SRTT, sr.MinRTT, sr.OWDQueue, sr.HasOWD, 0, now)
 			if len(sr.LostFrames) > 0 {
 				s.appendLostFrames(sr.LostFrames)
 				s.kickSend()
@@ -2150,6 +2457,77 @@ func (s *RTCSession) dispatchFramesFrom(b []byte, now time.Time, fromAddr net.Ad
 				}
 			}
 			s.enqueueCtrlFrame(encodeFrameSessionWin(uint64(newMax)))
+
+		case FrameHARQReq:
+			if off+1 > len(b) {
+				return ackEliciting
+			}
+			cnt := int(b[off])
+			off++
+			if cnt > harqMaxReqEntries || off+cnt*5 > len(b) {
+				return ackEliciting
+			}
+			for i := 0; i < cnt; i++ {
+				gid := binary.BigEndian.Uint32(b[off : off+4])
+				want := int(b[off+4])
+				off += 5
+				if s.harqEnabled.Load() && gid != 0 && want > 0 {
+					for _, rp := range s.fecEnc.GenerateHARQRepairs(gid, want, now) {
+						_, _, _ = s.sealAndWrite(rp, PTVideoData, false)
+					}
+				}
+			}
+
+		case FrameSizeProbeReq:
+			if off+6 > len(b) {
+				return ackEliciting
+			}
+			rnd := binary.BigEndian.Uint16(b[off : off+2])
+			targetWire := binary.BigEndian.Uint16(b[off+2 : off+4])
+			canaryWire := binary.BigEndian.Uint16(b[off+4 : off+6])
+			off += 6
+			s.handleInboundSizeProbeReq(rnd, targetWire, canaryWire, fromAddr)
+
+		case FrameSizeProbeResp:
+			if off+4 > len(b) {
+				return ackEliciting
+			}
+			rnd := binary.BigEndian.Uint16(b[off : off+2])
+			declaredWire := binary.BigEndian.Uint16(b[off+2 : off+4])
+			s.sizeCalib.onResp(rnd, declaredWire)
+			// Probe response padding occupies the remainder of this frame area.
+			return ackEliciting
+
+		case FrameSizeWindow:
+			if off+6 > len(b) {
+				return ackEliciting
+			}
+			ackEliciting = true
+			lo := binary.BigEndian.Uint16(b[off : off+2])
+			hi := binary.BigEndian.Uint16(b[off+2 : off+4])
+			mw := binary.BigEndian.Uint16(b[off+4 : off+6])
+			off += 6
+			if s.sizeProbeEnabled.Load() {
+				s.sizeShaper.SetWindow(lo, hi, mw)
+			}
+
+		case FramePQKeyExchange:
+			if off+9 > len(b) {
+				return ackEliciting
+			}
+			ackEliciting = true
+			role := b[off]
+			epoch := binary.BigEndian.Uint32(b[off+1 : off+5])
+			fragIdx := b[off+5]
+			fragTotal := b[off+6]
+			blen := int(binary.BigEndian.Uint16(b[off+7 : off+9]))
+			off += 9
+			if off+blen > len(b) {
+				return ackEliciting
+			}
+			body := b[off : off+blen]
+			off += blen
+			s.handleInboundPQKeyExchange(role, epoch, fragIdx, fragTotal, body, now)
 
 		default:
 			return ackEliciting
@@ -2644,6 +3022,12 @@ func (s *RTCSession) Hop(newRemotePort int) error {
 // active socket. If a candidate port fails to respond within probeTimeout, the original healthy
 // socket remains completely uninterrupted and up to maxAttempts candidates are tried.
 func (s *RTCSession) HopValidated(pickPort func() int, maxAttempts int, probeTimeout time.Duration) (int, error) {
+	return s.HopValidatedWithFeedback(pickPort, maxAttempts, probeTimeout, nil)
+}
+
+// HopValidatedWithFeedback is like HopValidated and reports every probed port's outcome via onResult,
+// enabling schedulers to quarantine blackholed ports and track live ECMP port health.
+func (s *RTCSession) HopValidatedWithFeedback(pickPort func() int, maxAttempts int, probeTimeout time.Duration, onResult func(port int, ok bool)) (int, error) {
 	if !s.isClient || s.host == "" || pickPort == nil {
 		return 0, errors.New("gftrtc: invalid hop parameters")
 	}
@@ -2693,7 +3077,13 @@ func (s *RTCSession) HopValidated(pickPort func() int, maxAttempts int, probeTim
 		}
 		if perr := s.HopWithProbePC(candPC, true, raddr, port, probeTimeout); perr != nil {
 			lastErr = perr
+			if onResult != nil && !errors.Is(perr, ErrSessionClosed) {
+				onResult(port, false)
+			}
 			continue
+		}
+		if onResult != nil {
+			onResult(port, true)
 		}
 		return port, nil
 	}
@@ -2866,9 +3256,10 @@ func (s *RTCSession) HopWithPacketConn(newPC net.PacketConn, ownPC bool, newRemo
 }
 
 func (s *RTCSession) clientReadLoop(pc net.PacketConn, ownPC bool) {
+	reader := newUDPPacketReader(pc)
 	for {
 		bp := GetPktBuf()
-		n, addr, err := pc.ReadFrom(*bp)
+		n, addr, err := reader.readPacket(*bp)
 		if err != nil {
 			PutPktBuf(bp)
 			// Only tear down session if this is STILL the active socket!
@@ -3171,22 +3562,40 @@ type dtlsPendingEntry struct {
 // RTCListener multiplexes thousands of concurrent WebRTC-mimic sessions over one UDP socket
 // with O(1) 256-shard SSRC lookup, silent invalid-packet dropping, and 0ms port migration.
 type RTCListener struct {
-	pc         net.PacketConn
-	ownPC      bool
-	psk        []byte
-	paramsJSON atomic.Pointer[[]byte]
-	txMbps     int
-	guard      *ReplayGuard
-	shards     [numSSRCShards]ssrcShard
-	acceptCh   chan *RTCSession
-	done       chan struct{}
-	closeOnce  sync.Once
-	dropped    atomic.Uint64
-	nextSSRC   atomic.Uint32
+	pc            net.PacketConn
+	ownPC         bool
+	psk           []byte
+	paramsJSON    atomic.Pointer[[]byte]
+	txMbps        int
+	globalLimiter *GlobalRateLimiter
+	guard         *ReplayGuard
+	shards        [numSSRCShards]ssrcShard
+	acceptCh      chan *RTCSession
+	done          chan struct{}
+	closeOnce     sync.Once
+	dropped       atomic.Uint64
+	nextSSRC      atomic.Uint32
 
 	dtlsMu      sync.Mutex
 	dtlsPending map[string][]dtlsPendingEntry
 	dtlsLastGC  time.Time
+}
+
+// SetGlobalMaxRateMbps sets or updates the host-wide wire-level egress ceiling (in Mbps, 0 = unlimited)
+// shared across all sessions accepted by this listener.
+func (l *RTCListener) SetGlobalMaxRateMbps(mbps int) {
+	if l == nil || l.globalLimiter == nil {
+		return
+	}
+	l.globalLimiter.SetMaxRateMbps(mbps)
+}
+
+// GlobalMaxRateMbps returns the currently configured shared wire-level ceiling in Mbps (0 = unlimited).
+func (l *RTCListener) GlobalMaxRateMbps() int {
+	if l == nil || l.globalLimiter == nil {
+		return 0
+	}
+	return l.globalLimiter.MaxRateMbps()
 }
 
 // SetParamsJSON atomically updates the params JSON sent in future STUN Binding Responses.
@@ -3217,13 +3626,14 @@ func NewListener(pc net.PacketConn, ownPC bool, psk []byte, serverTxMbps int, pa
 	pskCopy := make([]byte, len(psk))
 	copy(pskCopy, psk)
 	ln := &RTCListener{
-		pc:       pc,
-		ownPC:    ownPC,
-		psk:      pskCopy,
-		txMbps:   serverTxMbps,
-		guard:    NewReplayGuard(),
-		acceptCh: make(chan *RTCSession, 256),
-		done:     make(chan struct{}),
+		pc:            pc,
+		ownPC:         ownPC,
+		psk:           pskCopy,
+		txMbps:        serverTxMbps,
+		globalLimiter: NewGlobalRateLimiter(0),
+		guard:         NewReplayGuard(),
+		acceptCh:      make(chan *RTCSession, 256),
+		done:          make(chan struct{}),
 	}
 	ln.SetParamsJSON(paramsJSON)
 	var seed [4]byte
@@ -3438,9 +3848,10 @@ func (l *RTCListener) Accept(ctx context.Context) (*RTCSession, error) {
 }
 
 func (l *RTCListener) readLoop() {
+	reader := newUDPPacketReader(l.pc)
 	for {
 		bp := GetPktBuf()
-		n, addr, err := l.pc.ReadFrom(*bp)
+		n, addr, err := reader.readPacket(*bp)
 		if err != nil {
 			PutPktBuf(bp)
 			l.Close()

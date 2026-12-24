@@ -177,11 +177,18 @@ func (w *ReplayWindow) NeedsDelayedACK(now time.Time) bool {
 
 // BuildSACK builds up to 32 (Gap, Len) blocks describing received packets in the window.
 func (w *ReplayWindow) BuildSACK(now time.Time) (largest uint64, ackDelayUs uint32, blocks []SACKBlock, ok bool) {
+	largest, ackDelayUs, _, blocks, ok = w.BuildSACKWithTS(now, time.Time{})
+	return largest, ackDelayUs, blocks, ok
+}
+
+// BuildSACKWithTS builds up to 32 (Gap, Len) blocks and also reports the receiver's
+// monotonic arrival timestamp (microseconds since sessionStart) for largest.
+func (w *ReplayWindow) BuildSACKWithTS(now, sessionStart time.Time) (largest uint64, ackDelayUs uint32, recvTsUs int64, blocks []SACKBlock, ok bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if !w.init {
-		return 0, 0, nil, false
+		return 0, 0, 0, nil, false
 	}
 	w.ackPending = false
 	w.unackedCount = 0
@@ -191,6 +198,9 @@ func (w *ReplayWindow) BuildSACK(now time.Time) (largest uint64, ackDelayUs uint
 		if us > 0 && us < 0x7FFFFFFF {
 			ackDelayUs = uint32(us)
 		}
+	}
+	if !w.largestTime.IsZero() && !sessionStart.IsZero() {
+		recvTsUs = w.largestTime.Sub(sessionStart).Microseconds()
 	}
 
 	blocks = make([]SACKBlock, 0, 8)
@@ -251,7 +261,7 @@ func (w *ReplayWindow) BuildSACK(now time.Time) (largest uint64, ackDelayUs uint
 	if inBlock && len(blocks) < MaxSACKBlocks && gap <= 65535 {
 		blocks = append(blocks, SACKBlock{Gap: uint16(gap), Len: uint16(blockLen)})
 	}
-	return largest, ackDelayUs, blocks, true
+	return largest, ackDelayUs, recvTsUs, blocks, true
 }
 
 // ReliableFrame holds serialized reliable payload bytes tied to an in-flight packet for RACK retransmission.
@@ -281,6 +291,12 @@ type minRTTBucket struct {
 	minVal time.Duration
 }
 
+type minOWDBucket struct {
+	period int64
+	minUs  int64
+	has    bool
+}
+
 // LossTracker tracks sent packets, smoothed/min RTT, RACK + packet-threshold loss detection,
 // PTO timeouts, and 2s sliding packet loss statistics.
 type LossTracker struct {
@@ -294,9 +310,13 @@ type LossTracker struct {
 	largestAckSent time.Time
 	hasAck         bool
 
+	epochStart    time.Time
 	srtt          time.Duration
 	rttVar        time.Duration
 	minRTTBuckets [3]minRTTBucket
+	minOWDBuckets [3]minOWDBucket
+	hasOWD        bool
+	sowdQueue     time.Duration
 	ptoBackoff    int
 	lastPTOAt     time.Time
 
@@ -389,10 +409,61 @@ func (lt *LossTracker) updateRTTLocked(sample time.Duration, now time.Time) {
 	}
 }
 
+// SetEpoch configures the local monotonic origin used when computing forward one-way delay deltas.
+func (lt *LossTracker) SetEpoch(start time.Time) {
+	lt.mu.Lock()
+	lt.epochStart = start
+	lt.mu.Unlock()
+}
+
+// OWDQueue returns the smoothed forward one-way queueing delay and whether a sample has been observed.
+func (lt *LossTracker) OWDQueue() (time.Duration, bool) {
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	return lt.sowdQueue, lt.hasOWD
+}
+
+func (lt *LossTracker) updateOWDLocked(rawOWDUs int64, now time.Time) {
+	p := now.UnixNano() / int64(minRTTWindowDur)
+	slot := &lt.minOWDBuckets[p%3]
+	if slot.period != p || !slot.has || rawOWDUs < slot.minUs {
+		slot.period = p
+		slot.minUs = rawOWDUs
+		slot.has = true
+	}
+	var minOWDUs int64
+	haveMin := false
+	cutoff := p - 2
+	for i := range lt.minOWDBuckets {
+		if lt.minOWDBuckets[i].period >= cutoff && lt.minOWDBuckets[i].has {
+			if !haveMin || lt.minOWDBuckets[i].minUs < minOWDUs {
+				minOWDUs = lt.minOWDBuckets[i].minUs
+				haveMin = true
+			}
+		}
+	}
+	if !haveMin {
+		return
+	}
+	q := time.Duration(rawOWDUs-minOWDUs) * time.Microsecond
+	if q < 0 {
+		q = 0
+	}
+	if !lt.hasOWD {
+		lt.hasOWD = true
+		lt.sowdQueue = q
+		return
+	}
+	lt.sowdQueue = (3*lt.sowdQueue + q) / 4
+}
+
 // OnPacketSent registers an outgoing packet containing zero or more reliable frames.
 func (lt *LossTracker) OnPacketSent(pktNum uint64, wireBytes int, frames []ReliableFrame, now time.Time) {
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
+	if lt.epochStart.IsZero() {
+		lt.epochStart = now
+	}
 	if pktNum > lt.largestSent {
 		lt.largestSent = pktNum
 	}
@@ -476,6 +547,9 @@ func (lt *LossTracker) ResetRTT() {
 	lt.srtt = 333 * time.Millisecond
 	lt.rttVar = 166 * time.Millisecond
 	lt.minRTTBuckets = [3]minRTTBucket{}
+	lt.minOWDBuckets = [3]minOWDBucket{}
+	lt.hasOWD = false
+	lt.sowdQueue = 0
 	lt.ptoBackoff = 0
 	lt.lastPTOAt = time.Time{}
 	lt.cachedLossRate = 0
@@ -527,6 +601,8 @@ type SACKResult struct {
 	RTTSample  time.Duration
 	SRTT       time.Duration
 	MinRTT     time.Duration
+	HasOWD     bool
+	OWDQueue   time.Duration
 	LossRate   float64
 	LostFrames []ReliableFrame
 }
@@ -555,6 +631,12 @@ func pnInRanges(pn uint64, ranges [][2]uint64) bool {
 
 // OnSACK processes a received SACK frame, updating RTT, freeing acked packets, and detecting RACK/reordering losses.
 func (lt *LossTracker) OnSACK(largestAcked uint64, ackDelayUs uint32, blocks []SACKBlock, now time.Time) SACKResult {
+	return lt.OnSACKWithOWD(largestAcked, ackDelayUs, 0, false, blocks, now)
+}
+
+// OnSACKWithOWD processes a received SACK or SACKOWD frame. When hasRecvTS is true,
+// recvTsUs is the peer's monotonic arrival timestamp (microseconds) for largestAcked.
+func (lt *LossTracker) OnSACKWithOWD(largestAcked uint64, ackDelayUs uint32, recvTsUs int64, hasRecvTS bool, blocks []SACKBlock, now time.Time) SACKResult {
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
 
@@ -573,6 +655,10 @@ func (lt *LossTracker) OnSACK(largestAcked uint64, ackDelayUs uint32, blocks []S
 				raw = time.Millisecond
 			}
 			lt.updateRTTLocked(raw, now)
+			if hasRecvTS && !lt.epochStart.IsZero() {
+				sentTsUs := p.sentAt.Sub(lt.epochStart).Microseconds()
+				lt.updateOWDLocked(recvTsUs-sentTsUs, now)
+			}
 			lt.largestAckSent = p.sentAt
 			res.HasRTT = true
 			res.RTTSample = raw
@@ -747,6 +833,8 @@ func (lt *LossTracker) OnSACK(largestAcked uint64, ackDelayUs uint32, blocks []S
 	lt.recordOutcomeLocked(now, uint32(res.AckedPkts), lostCount)
 	res.SRTT = lt.srtt
 	res.MinRTT = minRTT
+	res.HasOWD = lt.hasOWD
+	res.OWDQueue = lt.sowdQueue
 	res.LossRate = lt.cachedLossRate
 	return res
 }

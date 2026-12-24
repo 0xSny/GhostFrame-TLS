@@ -31,6 +31,8 @@ final class VPNManager: GhostBackend {
     private var appliedRouteMode: String = "rule"
     private var appliedEnableIPv6: Bool = false
     private var appliedHTTPPort: Int = 10809
+    private var lastSyncedConfig: GhostEngineConfig?
+    private var lastSyncedNode: GhostNode?
     private var currentMgmtToken: String = ""
     private var telemetryChannel: String = "pending"
     private var loggedHTTPTelemetry: Bool = false
@@ -99,6 +101,8 @@ final class VPNManager: GhostBackend {
         appliedRouteMode = config.routeMode.lowercased()
         appliedEnableIPv6 = config.enableIPv6
         appliedHTTPPort = config.httpPort
+        lastSyncedConfig = config
+        lastSyncedNode = node
         currentMgmtToken = Self.generateRandomTokenHex()
         var effectiveConfig = config
         effectiveConfig.mgmtToken = currentMgmtToken
@@ -231,6 +235,11 @@ final class VPNManager: GhostBackend {
         if isConnected || isTransitioning {
             sendIPC(action: "invoke", subAction: action, configJSON: payloadJSON) { [weak self] resp in
                 if let resp = resp {
+                    if resp.ok {
+                        Task { @MainActor in
+                            self?.recordAppliedActionSettings(action: action, payloadJSON: payloadJSON)
+                        }
+                    }
                     if let payload = resp.payload, !payload.isEmpty {
                         completion(.success(payload))
                         return
@@ -247,10 +256,42 @@ final class VPNManager: GhostBackend {
                         completion(.failure(GhostBridgeError(message: "VPN manager unavailable")))
                         return
                     }
+                    let actLower = action.lowercased()
+                    let payloadData = payloadJSON.data(using: .utf8)
+                    let payloadObj = payloadData.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+                    let needsTunnelSettingsReconfig: Bool = {
+                        switch actLower {
+                        case "set_route_mode":
+                            let nextMode = (payloadObj?["mode"] as? String)?.lowercased() ?? ""
+                            return !nextMode.isEmpty && ((nextMode == "core") != (self.appliedRouteMode == "core"))
+                        case "set_ipv6":
+                            if let en = payloadObj?["enabled"] as? Bool {
+                                return en != self.appliedEnableIPv6
+                            }
+                            return false
+                        case "set_ports":
+                            if let hp = payloadObj?["http_port"] as? Int, hp > 0 {
+                                return hp != self.appliedHTTPPort
+                            }
+                            return false
+                        default:
+                            return false
+                        }
+                    }()
                     let reqObj: [String: Any] = ["action": action, "payload": payloadJSON]
                     let body = try? JSONSerialization.data(withJSONObject: reqObj)
                     self.fetchLoopbackHTTP(method: "POST", path: "/_ksl/action", body: body, timeout: timeout) { data, err in
                         if let data = data, let text = String(data: data, encoding: .utf8) {
+                            if needsTunnelSettingsReconfig {
+                                Task { @MainActor in
+                                    guard let cfg = self.lastSyncedConfig, let node = self.lastSyncedNode, let mgr = self.manager else { return }
+                                    self.onLogMessage?("Duo: HTTP fallback cannot update NEPacketTunnelNetworkSettings for \(actLower); triggering fast tunnel reconnect...")
+                                    mgr.connection.stopVPNTunnel()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                                        self?.connect(config: cfg, node: node)
+                                    }
+                                }
+                            }
                             completion(.success(text))
                         } else {
                             completion(.failure(err ?? GhostBridgeError(message: "Action request failed")))
@@ -270,16 +311,37 @@ final class VPNManager: GhostBackend {
         completion(.failure(GhostBridgeError(message: "请先连接安全隧道")))
     }
 
+    private func recordAppliedActionSettings(action: String, payloadJSON: String) {
+        let act = action.lowercased()
+        guard let data = payloadJSON.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        switch act {
+        case "set_route_mode":
+            if let mode = (obj["mode"] as? String)?.lowercased(), !mode.isEmpty {
+                appliedRouteMode = mode
+            }
+        case "set_ipv6":
+            if let en = obj["enabled"] as? Bool {
+                appliedEnableIPv6 = en
+            }
+        case "set_ports":
+            if let hp = obj["http_port"] as? Int, hp > 0 {
+                appliedHTTPPort = hp
+                currentHTTPPort = hp
+            }
+        default:
+            break
+        }
+    }
+
     func syncProviderConfiguration(config: GhostEngineConfig, node: GhostNode) {
         if currentMgmtToken.isEmpty {
             currentMgmtToken = Self.generateRandomTokenHex()
         }
         var effectiveConfig = config
         effectiveConfig.mgmtToken = currentMgmtToken
-        appliedServerHost = node.host
-        appliedRouteMode = effectiveConfig.routeMode.lowercased()
-        appliedEnableIPv6 = effectiveConfig.enableIPv6
-        appliedHTTPPort = effectiveConfig.httpPort
+        lastSyncedConfig = config
+        lastSyncedNode = node
         currentHTTPPort = effectiveConfig.httpPort
 
         loadOrCreateManager { [weak self] result in

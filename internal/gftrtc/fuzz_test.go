@@ -48,9 +48,11 @@ func FuzzRTPAndFrameDecode(f *testing.F) {
 	if rp, err := SealRTCPMimic(nil, keys.C2SAEAD, keys.C2SIV, keys.C2SMask, 0, 777, 1, nil); err == nil {
 		f.Add(rp)
 	}
+	f.Add(encodeFrameSACKOWD(12, 1500, -42000, []SACKBlock{{Gap: 0, Len: 2}}))
 	f.Add([]byte{0x80, PTVideoData, 0, 1})
 	f.Add([]byte{FrameStreamOpen, 0, 0, 0, 1, 5, 'a'})
 
+	dec := NewFECDecoder()
 	var dst [MaxUDPPayload]byte
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_ = IsRTCPMimic(data)
@@ -58,5 +60,9 @@ func FuzzRTPAndFrameDecode(f *testing.F) {
 		_, _, _, _, _, _ = OpenRTPPhase(dst[:0], data, keys.C2SAEAD, keys.C2SIV, keys.C2SMask)
 		_, _, _ = OpenRTCPMimic(dst[:0], data, keys.C2SAEAD, keys.C2SIV, keys.C2SMask)
 		_ = sess.dispatchFrames(data, now)
+		if len(data) >= FECHeaderLen {
+			gid := uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
+			_ = dec.ProcessMulti(gid, data[4], data[5], data[FECHeaderLen:])
+		}
 	})
 }
