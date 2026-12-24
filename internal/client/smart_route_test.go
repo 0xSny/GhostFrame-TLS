@@ -49,7 +49,7 @@ func TestCompleteAPNICAndDomesticCloudGeoIP(t *testing.T) {
 	directIPs := []string{
 		"81.68.100.1:443",  // Tencent Cloud
 		"82.156.10.1:443",  // Tencent Cloud
-		"43.132.1.1:443",   // Tencent Cloud / WeChat MiniGame
+		"43.138.1.1:443",   // Tencent Cloud Mainland CN (43.136.0.0/13)
 		"159.75.10.1:443",  // Tencent Cloud
 		"175.24.10.1:443",  // Tencent Cloud
 		"129.204.10.1:443", // Tencent Cloud
@@ -70,6 +70,7 @@ func TestCompleteAPNICAndDomesticCloudGeoIP(t *testing.T) {
 	overseasIPs := []string{
 		"1.1.1.1:443",
 		"8.8.8.8:53",
+		"43.132.1.1:443", // Tencent Cloud overseas (SG/HK 43.128.0.0/13), must NOT be misrouted as CN
 		"[2606:4700:4700::1111]:443",
 	}
 	for _, hp := range overseasIPs {
@@ -191,7 +192,7 @@ func TestSmartRouteUnknownDomainTunnelFirstZeroCNLeak(t *testing.T) {
 		cnCalls.Add(1)
 		switch host {
 		case "minigame.cn-thirdparty.example":
-			ip := net.ParseIP("43.132.88.9")
+			ip := net.ParseIP("43.138.88.9")
 			return []net.IP{ip}, buildMockAResponse(0xABCD, host, ip), nil
 		default:
 			return nil, nil, context.DeadlineExceeded
@@ -237,9 +238,9 @@ func TestSmartRouteUnknownDomainTunnelFirstZeroCNLeak(t *testing.T) {
 	}
 
 	// 4. Unknown CN mini-game domain resolves via tunnel DNS to 81.68.10.20 (Tencent Shanghai),
-	// then refreshes nearby CN CDN IP 43.132.88.9 via directCNResolveFn -> ActionDirect.
+	// then refreshes nearby CN CDN IP 43.138.88.9 via directCNResolveFn -> ActionDirect.
 	act, resolvedDial, reason := eng.DecideSmartRoute("198.18.1.9:443", "minigame.cn-thirdparty.example:443")
-	if act != ActionDirect || reason != "direct:cn-dns" || resolvedDial != "43.132.88.9:443" {
+	if act != ActionDirect || reason != "direct:cn-dns" || resolvedDial != "43.138.88.9:443" {
 		t.Fatalf("expected smart direct with local CDN IP, got (%v, %q, %q)", act, resolvedDial, reason)
 	}
 	if calls := cnCalls.Load(); calls != 1 {
@@ -415,7 +416,7 @@ func TestSmartRouteTimeoutBackoffAndNetGenInvalidation(t *testing.T) {
 
 	eng.SetDirectCNResolverForTest(func(ctx context.Context, host string) ([]net.IP, []byte, error) {
 		cnCalls.Add(1)
-		ip := net.ParseIP("43.132.88.9")
+		ip := net.ParseIP("43.138.88.9")
 		return []net.IP{ip}, buildMockAResponse(0x1122, host, ip), nil
 	})
 	eng.SetTunnelDNSResolverForTest(func(ctx context.Context, host string) ([]net.IP, error) {

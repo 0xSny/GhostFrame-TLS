@@ -249,12 +249,12 @@ func (s *UDPServer) readLoop(fd int) {
 		copy(tup.dstIP[:4], dstIP[:])
 		tup.dstPort = dstPort
 
-		ent := s.getOrCreateSession(tup)
+		payload := buf[:n]
+		ent := s.getOrCreateSession(tup, payload)
 		if ent == nil {
 			continue
 		}
 		ent.lastUsed.Store(time.Now().UnixNano())
-		payload := buf[:n]
 		if ent.assoc != nil {
 			_ = ent.assoc.SendTo(ent.dstStr, payload)
 		} else if ent.direct != nil {
@@ -305,12 +305,12 @@ func (s *UDPServer) readLoop6(fd int) {
 			dstIP:   dstIP,
 			dstPort: dstPort,
 		}
-		ent := s.getOrCreateSession(tup)
+		payload := buf[:n]
+		ent := s.getOrCreateSession(tup, payload)
 		if ent == nil {
 			continue
 		}
 		ent.lastUsed.Store(time.Now().UnixNano())
-		payload := buf[:n]
 		if ent.assoc != nil {
 			_ = ent.assoc.SendTo(ent.dstStr, payload)
 		} else if ent.direct != nil {
@@ -319,7 +319,7 @@ func (s *UDPServer) readLoop6(fd int) {
 	}
 }
 
-func (s *UDPServer) getOrCreateSession(tup udpTuple) *udpNatEntry {
+func (s *UDPServer) getOrCreateSession(tup udpTuple, firstPayload []byte) *udpNatEntry {
 	s.mu.Lock()
 	if ent, ok := s.sessions[tup]; ok {
 		s.mu.Unlock()
@@ -329,7 +329,8 @@ func (s *UDPServer) getOrCreateSession(tup udpTuple) *udpNatEntry {
 
 	srcIP := tup.srcNetIP()
 	dstIP := tup.dstNetIP()
-	dstStr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(tup.dstPort)))
+	portStr := strconv.Itoa(int(tup.dstPort))
+	dstStr := net.JoinHostPort(dstIP.String(), portStr)
 	gwMode := ModeRule
 	if s.modeFn != nil {
 		gwMode = s.modeFn()
@@ -337,7 +338,11 @@ func (s *UDPServer) getOrCreateSession(tup udpTuple) *udpNatEntry {
 
 	act := client.ActionProxy
 	if gwMode == ModeRule {
-		act = s.engine.RouteDecision(dstStr)
+		if sni, ok := gft.ExtractQUICInitialSNI(firstPayload); ok && sni != "" {
+			act, _, _ = s.engine.DecideSmartRoute(dstStr, net.JoinHostPort(sni, portStr))
+		} else {
+			act = s.engine.RouteDecision(dstStr)
+		}
 	}
 	if act == client.ActionReject {
 		return nil

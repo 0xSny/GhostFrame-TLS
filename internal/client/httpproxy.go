@@ -196,7 +196,19 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 			return werr
 		}
 		tStart := time.Now()
-		st, act, rc, ackSent, err := s.engine.OpenStreamWithOptionalSNISniff(sniffConn, target, sendOK)
+		var (
+			st      gft.DataStream
+			act     RouteAction
+			rc      net.Conn
+			ackSent bool
+		)
+		if metaEng, ok := s.engine.(interface {
+			OpenStreamWithOptionalSNISniffMeta(c net.Conn, target string, sendAck func() error, meta RouteMeta) (gft.DataStream, RouteAction, net.Conn, bool, error)
+		}); ok {
+			st, act, rc, ackSent, err = metaEng.OpenStreamWithOptionalSNISniffMeta(sniffConn, target, sendOK, RouteMeta{ProcessName: appName})
+		} else {
+			st, act, rc, ackSent, err = s.engine.OpenStreamWithOptionalSNISniff(sniffConn, target, sendOK)
+		}
 		openDur := time.Since(tStart)
 		if err != nil {
 			if act == ActionProxy {
@@ -256,7 +268,17 @@ func (s *HTTPProxyServer) handleConn(c net.Conn) {
 		return
 	}
 
-	st, act, err := s.engine.OpenTargetStream(target, firstBuf[:n])
+	var (
+		st  gft.DataStream
+		act RouteAction
+	)
+	if metaEng, ok := s.engine.(interface {
+		OpenTargetStreamWithMeta(dialTarget, routeTarget string, first []byte, meta RouteMeta) (gft.DataStream, RouteAction, error)
+	}); ok {
+		st, act, err = metaEng.OpenTargetStreamWithMeta(target, target, firstBuf[:n], RouteMeta{ProcessName: appName})
+	} else {
+		st, act, err = s.engine.OpenTargetStream(target, firstBuf[:n])
+	}
 	if err != nil {
 		_ = pr.CloseWithError(err)
 		if act == ActionProxy {

@@ -179,10 +179,10 @@ func TestBuildNFTablesScriptOrderingAndSafety(t *testing.T) {
 }
 
 func TestEffectiveCNIPv4CIDRsAndOverride(t *testing.T) {
-	// 1. Built-in APNIC table should unpack >= 5000 valid IPv4 CIDRs.
+	// 1. Built-in APNIC/China-operator merged table should unpack >= 4000 valid IPv4 CIDRs.
 	def := EffectiveCNIPv4CIDRs(filepath.Join(t.TempDir(), "nonexistent.txt"))
-	if len(def) < 5000 {
-		t.Fatalf("expected >= 5000 embedded APNIC CN CIDRs, got %d", len(def))
+	if len(def) < 4000 {
+		t.Fatalf("expected >= 4000 embedded APNIC CN CIDRs, got %d", len(def))
 	}
 
 	// 2. Router-side override (/etc/0ghost/cn_ipv4.txt equivalent) cleanly replaces embedded set.

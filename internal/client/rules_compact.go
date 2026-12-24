@@ -26,12 +26,15 @@ const (
 	// DefaultRuleBundleURL points to the public pure-binary distribution release artifact.
 	DefaultRuleBundleURL = "https://github.com/0xSny/Ghost/releases/latest/download/rules_bundle.zlib"
 
-	ruleBundleMagic      = "KSLR"
-	ruleBundleVersion    = uint32(1)
-	ruleBundleHeaderSize = 32
-	maxRuleBundleBytes   = 6 << 20 // 6 MiB compressed safety cap
-	maxRuleBundleEntries = 500000
-	ruleBundleFileName   = "rules_bundle.zlib"
+	ruleBundleMagic        = "KSLR"
+	ruleBundleVersion      = uint32(1)
+	ruleBundleVersionV2    = uint32(2)
+	ruleBundleHeaderSize   = 32
+	ruleBundleHeaderSizeV2 = 48
+	maxRuleBundleBytes     = 10 << 20 // 10 MiB compressed safety cap
+	maxRuleBundleEntries   = 600000
+	maxRuleBundleCIDRs     = 100000
+	ruleBundleFileName     = "rules_bundle.zlib"
 )
 
 //go:embed rules_bundle.zlib
@@ -42,22 +45,39 @@ var (
 	embeddedBundlePtr  *CompactRuleBundle
 )
 
-// CompactRuleBundle stores sorted ascending 64-bit domain suffix hashes with zero heap pointers.
-// At ~137k rules, runtime heap footprint is ~1.05 MiB with zero GC pointer scanning overhead.
+// CompactRuleBundle stores sorted ascending 64-bit domain hashes (and optional KSLR v2
+// exact/reject tables plus hot-updatable CN IPv4/IPv6 ranges) with zero heap pointers.
 type CompactRuleBundle struct {
-	Salt         uint64
-	ProxyHashes  []uint64
-	DirectHashes []uint64
-	Source       string // "embedded" or "local"
-	UpdatedAt    int64
+	Version           uint32
+	Salt              uint64
+	ProxyHashes       []uint64
+	DirectHashes      []uint64
+	ProxyExactHashes  []uint64
+	DirectExactHashes []uint64
+	RejectHashes      []uint64
+	RejectExactHashes []uint64
+	CNIPv4            []ipRange
+	CNIPv6            []ipv6Span
+	Source            string // "embedded" or "local"
+	UpdatedAt         int64
 }
 
-// TotalCount returns the total number of compact suffix entries (Proxy + Direct).
+// TotalCount returns the total number of compact domain entries (Proxy + Direct + Reject).
 func (b *CompactRuleBundle) TotalCount() int {
 	if b == nil {
 		return 0
 	}
-	return len(b.ProxyHashes) + len(b.DirectHashes)
+	return len(b.ProxyHashes) + len(b.DirectHashes) +
+		len(b.ProxyExactHashes) + len(b.DirectExactHashes) +
+		len(b.RejectHashes) + len(b.RejectExactHashes)
+}
+
+// RejectCount returns the total number of embedded ad/tracker reject domain entries.
+func (b *CompactRuleBundle) RejectCount() int {
+	if b == nil {
+		return 0
+	}
+	return len(b.RejectHashes) + len(b.RejectExactHashes)
 }
 
 // HashDomain64 hashes host (ASCII-lowercased, stripped of trailing dots) using FNV-1a 64-bit
@@ -139,30 +159,198 @@ func (b *CompactRuleBundle) ContainsDirectSuffix(hostLower string) bool {
 // "cn.bing.com" is not shadowed by a broader Proxy entry like "bing.com". At the same level Proxy
 // wins (the encoder already guarantees the two tables are disjoint). Each level is hashed once.
 func (b *CompactRuleBundle) MatchMostSpecific(hostLower string) (act RouteAction, found bool) {
-	if b == nil || hostLower == "" || (len(b.ProxyHashes) == 0 && len(b.DirectHashes) == 0) {
+	return b.MatchMostSpecificWithAds(hostLower, false)
+}
+
+// MatchMostSpecificWithAds evaluates exact domain tables first, then walks suffix tables from
+// most specific to broadest. When blockAds is true, Reject tables are also checked (highest priority
+// at the same specificity level).
+func (b *CompactRuleBundle) MatchMostSpecificWithAds(hostLower string, blockAds bool) (act RouteAction, found bool) {
+	if b == nil || hostLower == "" {
 		return ActionProxy, false
 	}
-	check := func(suffix string) (RouteAction, bool) {
-		h := HashDomain64(suffix, b.Salt)
-		if containsUint64Sorted(b.ProxyHashes, h) {
+	fullHash := HashDomain64(hostLower, b.Salt)
+	if blockAds && len(b.RejectExactHashes) > 0 && containsUint64Sorted(b.RejectExactHashes, fullHash) {
+		return ActionReject, true
+	}
+	if len(b.ProxyExactHashes) > 0 && containsUint64Sorted(b.ProxyExactHashes, fullHash) {
+		return ActionProxy, true
+	}
+	if len(b.DirectExactHashes) > 0 && containsUint64Sorted(b.DirectExactHashes, fullHash) {
+		return ActionDirect, true
+	}
+
+	if len(b.ProxyHashes) == 0 && len(b.DirectHashes) == 0 && (!blockAds || len(b.RejectHashes) == 0) {
+		return ActionProxy, false
+	}
+	checkHash := func(h uint64) (RouteAction, bool) {
+		if blockAds && len(b.RejectHashes) > 0 && containsUint64Sorted(b.RejectHashes, h) {
+			return ActionReject, true
+		}
+		if len(b.ProxyHashes) > 0 && containsUint64Sorted(b.ProxyHashes, h) {
 			return ActionProxy, true
 		}
-		if containsUint64Sorted(b.DirectHashes, h) {
+		if len(b.DirectHashes) > 0 && containsUint64Sorted(b.DirectHashes, h) {
 			return ActionDirect, true
 		}
 		return ActionProxy, false
 	}
-	if a, ok := check(hostLower); ok {
+	if a, ok := checkHash(fullHash); ok {
 		return a, true
 	}
 	for i := 0; i < len(hostLower); i++ {
 		if hostLower[i] == '.' && i+1 < len(hostLower) {
-			if a, ok := check(hostLower[i+1:]); ok {
+			if a, ok := checkHash(HashDomain64(hostLower[i+1:], b.Salt)); ok {
 				return a, true
 			}
 		}
 	}
 	return ActionProxy, false
+}
+
+// CompactRuleBundleV2Input holds normalized domain sets and optional raw CN CIDR payloads
+// for encoding a KSLR v2 bundle.
+type CompactRuleBundleV2Input struct {
+	ProxySuffix  []string
+	DirectSuffix []string
+	ProxyExact   []string
+	DirectExact  []string
+	RejectSuffix []string
+	RejectExact  []string
+	// CNIPv4Raw holds packed 5-byte records (4B big-endian IPv4 + 1B prefixLen).
+	CNIPv4Raw []byte
+	// CNIPv6Raw holds packed 17-byte records (16B IPv6 + 1B prefixLen).
+	CNIPv6Raw []byte
+}
+
+// EncodeCompactRuleBundleV2 encodes suffix, exact, reject hash tables and optional CN IPv4/IPv6
+// CIDR tables into a zlib-compressed KSLR v2 bundle with a collision-free 64-bit salt.
+func EncodeCompactRuleBundleV2(in CompactRuleBundleV2Input) ([]byte, uint64, error) {
+	if len(in.CNIPv4Raw)%5 != 0 {
+		return nil, 0, errors.New("rules: CNIPv4Raw must be a multiple of 5 bytes")
+	}
+	if len(in.CNIPv6Raw)%17 != 0 {
+		return nil, 0, errors.New("rules: CNIPv6Raw must be a multiple of 17 bytes")
+	}
+
+	pSuf := normalizeDomainSlice(in.ProxySuffix)
+	dSuf := subtractDomainSlice(normalizeDomainSlice(in.DirectSuffix), pSuf)
+	pEx := normalizeDomainSlice(in.ProxyExact)
+	dEx := subtractDomainSlice(normalizeDomainSlice(in.DirectExact), pEx)
+	rSuf := normalizeDomainSlice(in.RejectSuffix)
+	rEx := normalizeDomainSlice(in.RejectExact)
+
+	// Collect all distinct strings across every table so a single collision-free salt covers all of them.
+	allSet := make(map[string]struct{}, len(pSuf)+len(dSuf)+len(pEx)+len(dEx)+len(rSuf)+len(rEx))
+	for _, list := range [][]string{pSuf, dSuf, pEx, dEx, rSuf, rEx} {
+		for _, d := range list {
+			allSet[d] = struct{}{}
+		}
+	}
+	allList := make([]string, 0, len(allSet))
+	for d := range allSet {
+		allList = append(allList, d)
+	}
+
+	var salt uint64
+	foundSalt := false
+	allHashes := make([]uint64, len(allList))
+	for attempt := 0; attempt < 64; attempt++ {
+		s := uint64(attempt)
+		for i, d := range allList {
+			allHashes[i] = HashDomain64(d, s)
+		}
+		sort.Slice(allHashes, func(i, j int) bool { return allHashes[i] < allHashes[j] })
+		if !hasDuplicateUint64(allHashes) {
+			salt = s
+			foundSalt = true
+			break
+		}
+	}
+	if !foundSalt {
+		return nil, 0, errors.New("rules: failed to find collision-free 64-bit salt for v2 bundle")
+	}
+
+	hashList := func(list []string) []uint64 {
+		out := make([]uint64, len(list))
+		for i, d := range list {
+			out[i] = HashDomain64(d, salt)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		return out
+	}
+
+	pSufH := hashList(pSuf)
+	dSufH := hashList(dSuf)
+	pExH := hashList(pEx)
+	dExH := hashList(dEx)
+	rSufH := hashList(rSuf)
+	rExH := hashList(rEx)
+
+	v4Count := len(in.CNIPv4Raw) / 5
+	v6Count := len(in.CNIPv6Raw) / 17
+
+	var out bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&out, zlib.BestCompression)
+	if err != nil {
+		return nil, 0, err
+	}
+	var hdr [ruleBundleHeaderSizeV2]byte
+	copy(hdr[0:4], ruleBundleMagic)
+	binary.LittleEndian.PutUint32(hdr[4:8], ruleBundleVersionV2)
+	binary.LittleEndian.PutUint64(hdr[8:16], salt)
+	binary.LittleEndian.PutUint32(hdr[16:20], uint32(len(pSufH)))
+	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(dSufH)))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(len(pExH)))
+	binary.LittleEndian.PutUint32(hdr[28:32], uint32(len(dExH)))
+	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(rSufH)))
+	binary.LittleEndian.PutUint32(hdr[36:40], uint32(len(rExH)))
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(v4Count))
+	binary.LittleEndian.PutUint32(hdr[44:48], uint32(v6Count))
+
+	if _, err := zw.Write(hdr[:]); err != nil {
+		_ = zw.Close()
+		return nil, 0, err
+	}
+	for _, sl := range [][]uint64{pSufH, dSufH, pExH, dExH, rSufH, rExH} {
+		if err := writeUint64SliceLE(zw, sl); err != nil {
+			_ = zw.Close()
+			return nil, 0, err
+		}
+	}
+	if len(in.CNIPv4Raw) > 0 {
+		if _, err := zw.Write(in.CNIPv4Raw); err != nil {
+			_ = zw.Close()
+			return nil, 0, err
+		}
+	}
+	if len(in.CNIPv6Raw) > 0 {
+		if _, err := zw.Write(in.CNIPv6Raw); err != nil {
+			_ = zw.Close()
+			return nil, 0, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, 0, err
+	}
+	return out.Bytes(), salt, nil
+}
+
+func subtractDomainSlice(base, exclude []string) []string {
+	if len(base) == 0 || len(exclude) == 0 {
+		return base
+	}
+	ex := make(map[string]struct{}, len(exclude))
+	for _, d := range exclude {
+		ex[d] = struct{}{}
+	}
+	out := make([]string, 0, len(base))
+	for _, d := range base {
+		if _, drop := ex[d]; !drop {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // EncodeCompactRuleBundle computes collision-free sorted 64-bit hash slices for proxy & direct
@@ -319,8 +507,9 @@ func readUint64SliceLE(r io.Reader, count int) ([]uint64, error) {
 	return out, nil
 }
 
-// DecodeCompactRuleBundle streams and validates a zlib-compressed KSLR bundle directly into
-// pointer-free sorted uint64 slices without keeping uncompressed raw bytes on the heap.
+// DecodeCompactRuleBundle streams and validates a zlib-compressed KSLR v1 or v2 bundle directly into
+// pointer-free sorted uint64 slices (and optional hot-updatable CN IPv4/IPv6 CIDR spans) without
+// keeping uncompressed raw bytes on the heap.
 func DecodeCompactRuleBundle(zlibData []byte, source string, updatedAt int64) (*CompactRuleBundle, error) {
 	if len(zlibData) == 0 || len(zlibData) > maxRuleBundleBytes {
 		return nil, errors.New("rules: invalid compressed bundle size")
@@ -339,39 +528,161 @@ func DecodeCompactRuleBundle(zlibData []byte, source string, updatedAt int64) (*
 		return nil, errors.New("rules: invalid KSLR magic")
 	}
 	ver := binary.LittleEndian.Uint32(hdr[4:8])
-	if ver != ruleBundleVersion {
-		return nil, fmt.Errorf("rules: unsupported bundle version %d", ver)
-	}
 	salt := binary.LittleEndian.Uint64(hdr[8:16])
 	proxyN := int(binary.LittleEndian.Uint32(hdr[16:20]))
 	directN := int(binary.LittleEndian.Uint32(hdr[20:24]))
-	if proxyN < 0 || directN < 0 || proxyN+directN > maxRuleBundleEntries {
-		return nil, errors.New("rules: entry count out of bounds")
+
+	var proxyExactN, directExactN, rejectN, rejectExactN, cnV4N, cnV6N int
+	switch ver {
+	case ruleBundleVersion:
+		if proxyN < 0 || directN < 0 || proxyN+directN > maxRuleBundleEntries {
+			return nil, errors.New("rules: entry count out of bounds")
+		}
+	case ruleBundleVersionV2:
+		var ext [ruleBundleHeaderSizeV2 - ruleBundleHeaderSize]byte
+		if _, err := io.ReadFull(zr, ext[:]); err != nil {
+			return nil, fmt.Errorf("rules: v2 extended header read failed: %w", err)
+		}
+		proxyExactN = int(binary.LittleEndian.Uint32(hdr[24:28]))
+		directExactN = int(binary.LittleEndian.Uint32(hdr[28:32]))
+		rejectN = int(binary.LittleEndian.Uint32(ext[0:4]))
+		rejectExactN = int(binary.LittleEndian.Uint32(ext[4:8]))
+		cnV4N = int(binary.LittleEndian.Uint32(ext[8:12]))
+		cnV6N = int(binary.LittleEndian.Uint32(ext[12:16]))
+		totalDom := proxyN + directN + proxyExactN + directExactN + rejectN + rejectExactN
+		if proxyN < 0 || directN < 0 || proxyExactN < 0 || directExactN < 0 || rejectN < 0 || rejectExactN < 0 ||
+			totalDom > maxRuleBundleEntries || cnV4N < 0 || cnV6N < 0 || cnV4N+cnV6N > maxRuleBundleCIDRs {
+			return nil, errors.New("rules: v2 entry count out of bounds")
+		}
+	default:
+		return nil, fmt.Errorf("rules: unsupported bundle version %d", ver)
 	}
 
-	pHashes, err := readUint64SliceLE(zr, proxyN)
-	if err != nil {
-		return nil, fmt.Errorf("rules: read proxy hashes failed: %w", err)
+	readSorted := func(n int, name string) ([]uint64, error) {
+		if n == 0 {
+			return nil, nil
+		}
+		sl, rerr := readUint64SliceLE(zr, n)
+		if rerr != nil {
+			return nil, fmt.Errorf("rules: read %s failed: %w", name, rerr)
+		}
+		if !sort.SliceIsSorted(sl, func(i, j int) bool { return sl[i] < sl[j] }) {
+			return nil, fmt.Errorf("rules: unsorted %s hash table", name)
+		}
+		return sl, nil
 	}
-	dHashes, err := readUint64SliceLE(zr, directN)
+
+	pHashes, err := readSorted(proxyN, "proxy")
 	if err != nil {
-		return nil, fmt.Errorf("rules: read direct hashes failed: %w", err)
+		return nil, err
 	}
+	dHashes, err := readSorted(directN, "direct")
+	if err != nil {
+		return nil, err
+	}
+	pExact, err := readSorted(proxyExactN, "proxy_exact")
+	if err != nil {
+		return nil, err
+	}
+	dExact, err := readSorted(directExactN, "direct_exact")
+	if err != nil {
+		return nil, err
+	}
+	rHashes, err := readSorted(rejectN, "reject")
+	if err != nil {
+		return nil, err
+	}
+	rExact, err := readSorted(rejectExactN, "reject_exact")
+	if err != nil {
+		return nil, err
+	}
+
+	var cnV4 []ipRange
+	if cnV4N > 0 {
+		rawV4 := make([]byte, cnV4N*5)
+		if _, err := io.ReadFull(zr, rawV4); err != nil {
+			return nil, fmt.Errorf("rules: read cn_ipv4 failed: %w", err)
+		}
+		cnV4 = decodePackedIPv4Ranges(rawV4)
+	}
+	var cnV6 []ipv6Span
+	if cnV6N > 0 {
+		rawV6 := make([]byte, cnV6N*17)
+		if _, err := io.ReadFull(zr, rawV6); err != nil {
+			return nil, fmt.Errorf("rules: read cn_ipv6 failed: %w", err)
+		}
+		cnV6 = decodePackedIPv6Spans(rawV6)
+	}
+
 	var tail [1]byte
 	if n, rerr := zr.Read(tail[:]); n > 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
 		return nil, errors.New("rules: trailing bytes after bundle payload")
 	}
-	if !sort.SliceIsSorted(pHashes, func(i, j int) bool { return pHashes[i] < pHashes[j] }) ||
-		!sort.SliceIsSorted(dHashes, func(i, j int) bool { return dHashes[i] < dHashes[j] }) {
-		return nil, errors.New("rules: unsorted hash table")
-	}
+
 	return &CompactRuleBundle{
-		Salt:         salt,
-		ProxyHashes:  pHashes,
-		DirectHashes: dHashes,
-		Source:       source,
-		UpdatedAt:    updatedAt,
+		Version:           ver,
+		Salt:              salt,
+		ProxyHashes:       pHashes,
+		DirectHashes:      dHashes,
+		ProxyExactHashes:  pExact,
+		DirectExactHashes: dExact,
+		RejectHashes:      rHashes,
+		RejectExactHashes: rExact,
+		CNIPv4:            cnV4,
+		CNIPv6:            cnV6,
+		Source:            source,
+		UpdatedAt:         updatedAt,
 	}, nil
+}
+
+func decodePackedIPv4Ranges(raw []byte) []ipRange {
+	n := len(raw) / 5
+	out := make([]ipRange, 0, n)
+	for i := 0; i < n; i++ {
+		off := i * 5
+		ipU32 := binary.BigEndian.Uint32(raw[off : off+4])
+		pref := raw[off+4]
+		if pref > 32 {
+			continue
+		}
+		var mask uint32
+		if pref > 0 {
+			mask = ^uint32(0) << (32 - pref)
+		}
+		lo := ipU32 & mask
+		out = append(out, ipRange{lo: lo, hi: lo | ^mask})
+	}
+	return out
+}
+
+func decodePackedIPv6Spans(raw []byte) []ipv6Span {
+	n := len(raw) / 17
+	ranges := make([]ipv6Range, 0, n)
+	for i := 0; i < n; i++ {
+		off := i * 17
+		pref := int(raw[off+16])
+		if pref > 128 {
+			continue
+		}
+		hi := binary.BigEndian.Uint64(raw[off : off+8])
+		lo := binary.BigEndian.Uint64(raw[off+8 : off+16])
+		var maskHi, maskLo uint64
+		if pref == 0 {
+			maskHi, maskLo = 0, 0
+		} else if pref <= 64 {
+			maskHi = ^uint64(0) << (64 - pref)
+		} else {
+			maskHi = ^uint64(0)
+			maskLo = ^uint64(0) << (128 - pref)
+		}
+		ranges = append(ranges, ipv6Range{
+			netHi:  hi & maskHi,
+			netLo:  lo & maskLo,
+			maskHi: maskHi,
+			maskLo: maskLo,
+		})
+	}
+	return buildIPv6Spans(ranges)
 }
 
 func loadEmbeddedCompactRuleBundle() *CompactRuleBundle {
@@ -503,11 +814,19 @@ func (e *Engine) UpdateRuleBundle(ctx context.Context, rawURL string) (RuleStats
 	if err != nil {
 		return e.router.Stats(), err
 	}
-	return e.ApplyRuleBundleBytes(raw)
+	st, err := e.ApplyRuleBundleBytes(raw)
+	if err != nil {
+		return st, err
+	}
+	if _, _, rsErr := e.RefreshRuleSets(ctx); rsErr != nil {
+		e.Logf("[RuleSet] 部分外部规则集刷新失败: %v", rsErr)
+	}
+	return e.router.Stats(), nil
 }
 
 // ApplyRuleBundleBytes validates raw rules_bundle.zlib bytes, writes them to disk if a data dir
-// is configured, swaps the router's active zero-pointer hash bundle, and clears smart DNS cache.
+// is configured, swaps the router's active zero-pointer hash bundle (and CN CIDRs if KSLR v2),
+// and clears smart DNS cache.
 func (e *Engine) ApplyRuleBundleBytes(raw []byte) (RuleStats, error) {
 	nowUnix := time.Now().Unix()
 	bundle, err := DecodeCompactRuleBundle(raw, "local", nowUnix)
@@ -537,7 +856,7 @@ func (e *Engine) ApplyRuleBundleBytes(raw []byte) (RuleStats, error) {
 	}
 	runtime.GC()
 	st := e.router.Stats()
-	e.Logf("[RuleSet] Hot-reloaded compact bundle: %d domains (proxy=%d, direct=%d)",
-		st.BuiltinDomains, st.ProxyDomains, st.DirectDomains)
+	e.Logf("[RuleSet] Hot-reloaded compact bundle v%d: %d domains (proxy=%d, direct=%d, reject=%d), %d CN CIDRs",
+		bundle.Version, st.BuiltinDomains, st.ProxyDomains, st.DirectDomains, st.RejectDomains, st.BuiltinCIDRs)
 	return st, nil
 }

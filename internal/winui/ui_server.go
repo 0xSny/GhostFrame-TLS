@@ -53,15 +53,15 @@ type uiServer struct {
 	autostartName string
 	autostartExe  string
 	hwnd          uintptr
-	token       string
-	listener    net.Listener
-	srv         *http.Server
-	addr        string
-	onTraySync  func()
-	onQuitMu    sync.Mutex
-	onQuitFn    func()
-	switchSeq   atomic.Uint64
-	rulesUpdate atomic.Bool
+	token         string
+	listener      net.Listener
+	srv           *http.Server
+	addr          string
+	onTraySync    func()
+	onQuitMu      sync.Mutex
+	onQuitFn      func()
+	switchSeq     atomic.Uint64
+	rulesUpdate   atomic.Bool
 
 	updAvail atomic.Bool
 	updTag   atomic.Value
@@ -342,6 +342,8 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleSetRules)
 	case "/api/rules/update":
 		s.requirePost(w, r, s.handleUpdateRules)
+	case "/api/rules/ads":
+		s.requirePost(w, r, s.handleSetBlockAds)
 	case "/api/logs/clear":
 		s.requirePost(w, r, s.handleClearLogs)
 	case "/api/diagnostic":
@@ -431,6 +433,7 @@ func (s *uiServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		st["logs"] = s.eng.Logs()
 	}
 	st["rules_updating"] = s.rulesUpdate.Load()
+	st["block_ads"] = s.eng.BlockAds()
 	st["update_available"] = s.updAvail.Load()
 	if tag, _ := s.updTag.Load().(string); tag != "" {
 		st["latest_version"] = tag
@@ -1400,10 +1403,33 @@ func (s *uiServer) handleUpdateRules(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			s.setToast("规则库更新失败: "+err.Error(), true)
 		} else {
-			s.setToastSuccess(fmt.Sprintf("KSLR 规则库已更新: %d 条域名 (0指针)", st.BuiltinDomains))
+			s.setToastSuccess(fmt.Sprintf("KSLR 规则库已更新: %d 条域名, %d 个外部规则集", st.BuiltinDomains, st.RuleSets))
 		}
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true})
+}
+
+func (s *uiServer) handleSetBlockAds(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enable bool `json:"enable"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.eng.SetBlockAds(req.Enable); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.Enable {
+		s.setToastSuccess("已开启内置广告/追踪拦截")
+	} else {
+		s.setToast("已关闭内置广告/追踪拦截", false)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"block_ads": req.Enable,
+	})
 }
 
 func (s *uiServer) handleClearLogs(w http.ResponseWriter, r *http.Request) {

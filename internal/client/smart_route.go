@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -106,14 +109,31 @@ type smartInFlightCall struct {
 	res  smartRouteEntry
 }
 
+const (
+	smartCachePersistFile     = "smart_route_cache.json"
+	smartCachePersistMax      = 1024
+	smartCacheSaveMinInterval = 15 * time.Second
+)
+
+type persistedSmartEntry struct {
+	Host     string `json:"h"`
+	Action   string `json:"a"`
+	Reason   string `json:"r"`
+	DirectIP string `json:"ip,omitempty"`
+	Expires  int64  `json:"e"`
+}
+
 type smartRouteCache struct {
-	mu       sync.Mutex
-	cap      int
-	lru      *list.List
-	entries  map[string]*list.Element
-	inflight map[string]*smartInFlightCall
-	nowFn    func() time.Time
-	netGen   atomic.Uint64
+	mu          sync.Mutex
+	cap         int
+	lru         *list.List
+	entries     map[string]*list.Element
+	inflight    map[string]*smartInFlightCall
+	nowFn       func() time.Time
+	netGen      atomic.Uint64
+	persistPath string
+	lastSavedAt time.Time
+	savePending bool
 }
 
 func newSmartRouteCache(capacity int) *smartRouteCache {
@@ -129,6 +149,126 @@ func newSmartRouteCache(capacity int) *smartRouteCache {
 	}
 	c.netGen.Store(1)
 	return c
+}
+
+// EnablePersistence configures disk persistence for confirmed smart-route decisions and loads
+// any unexpired entries from disk so restarts skip cold 800ms+250ms DNS pre-probes.
+func (c *smartRouteCache) EnablePersistence(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	path := filepath.Join(dir, smartCachePersistFile)
+	c.mu.Lock()
+	c.persistPath = path
+	c.mu.Unlock()
+	c.loadFromDisk(path)
+}
+
+func (c *smartRouteCache) loadFromDisk(path string) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 || len(raw) > 2<<20 {
+		return
+	}
+	var items []persistedSmartEntry
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return
+	}
+	now := c.nowFn()
+	curGen := c.netGen.Load()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		exp := time.Unix(it.Expires, 0)
+		if it.Host == "" || !exp.After(now) {
+			continue
+		}
+		var act RouteAction
+		switch it.Action {
+		case "direct":
+			act = ActionDirect
+		case "proxy":
+			act = ActionProxy
+		default:
+			continue
+		}
+		if _, exists := c.entries[it.Host]; exists {
+			continue
+		}
+		if c.lru.Len() >= c.cap {
+			break
+		}
+		val := smartRouteEntry{
+			host:     it.Host,
+			act:      act,
+			reason:   it.Reason,
+			directIP: it.DirectIP,
+			netGen:   curGen,
+			expires:  exp,
+		}
+		el := c.lru.PushFront(&val)
+		c.entries[it.Host] = el
+	}
+}
+
+func (c *smartRouteCache) schedulePersistLocked() {
+	if c.persistPath == "" || c.savePending {
+		return
+	}
+	wait := time.Until(c.lastSavedAt.Add(smartCacheSaveMinInterval))
+	if wait < 2*time.Second {
+		wait = 2 * time.Second
+	}
+	c.savePending = true
+	time.AfterFunc(wait, func() {
+		c.SaveNow()
+	})
+}
+
+// SaveNow flushes confirmed unexpired smart-route entries atomically to disk when persistence is enabled.
+func (c *smartRouteCache) SaveNow() {
+	now := c.nowFn()
+	c.mu.Lock()
+	path := c.persistPath
+	c.savePending = false
+	if path == "" {
+		c.mu.Unlock()
+		return
+	}
+	items := make([]persistedSmartEntry, 0, min(c.lru.Len(), smartCachePersistMax))
+	for el := c.lru.Front(); el != nil && len(items) < smartCachePersistMax; el = el.Next() {
+		ent := el.Value.(*smartRouteEntry)
+		if !ent.expires.After(now) {
+			continue
+		}
+		// Only persist confirmed decisions (skip transient timeouts/offline backoff).
+		if ent.reason == "proxy:tunnel-dns-timeout" || ent.reason == "proxy:tunnel-offline" {
+			continue
+		}
+		items = append(items, persistedSmartEntry{
+			Host:     ent.host,
+			Action:   ent.act.String(),
+			Reason:   ent.reason,
+			DirectIP: ent.directIP,
+			Expires:  ent.expires.Unix(),
+		})
+	}
+	c.lastSavedAt = now
+	c.mu.Unlock()
+
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 func (c *smartRouteCache) NetGen() uint64 {
@@ -197,6 +337,7 @@ func (c *smartRouteCache) Put(ent smartRouteEntry) {
 		dst := el.Value.(*smartRouteEntry)
 		*dst = ent
 		c.lru.MoveToFront(el)
+		c.schedulePersistLocked()
 		return
 	}
 	for c.lru.Len() >= c.cap {
@@ -211,13 +352,18 @@ func (c *smartRouteCache) Put(ent smartRouteEntry) {
 	val := ent
 	el := c.lru.PushFront(&val)
 	c.entries[ent.host] = el
+	c.schedulePersistLocked()
 }
 
 func (c *smartRouteCache) Clear() {
 	c.mu.Lock()
 	c.lru.Init()
 	c.entries = make(map[string]*list.Element, 256)
+	path := c.persistPath
 	c.mu.Unlock()
+	if path != "" {
+		_ = os.Remove(path)
+	}
 }
 
 // Delete drops the cached decision for host so the next lookup re-probes it.
@@ -627,12 +773,19 @@ func splitHostPortSafe(target string) (host, port string) {
 // for unknown candidate domains under RouteRule (zero local/CN DNS queries on overseas hosts).
 // Known proxy rules strictly skip all DNS pre-probes.
 func (e *Engine) DecideSmartRoute(dialTarget, routeTarget string) (act RouteAction, resolvedDialTarget, reason string) {
+	act, _, resolvedDialTarget, reason = e.DecideSmartRouteWithMeta(dialTarget, routeTarget, RouteMeta{})
+	return act, resolvedDialTarget, reason
+}
+
+// DecideSmartRouteWithMeta classifies routeTarget with optional connection metadata (e.g. process name)
+// and returns (action, outboundPolicy, resolvedDialTarget, reason).
+func (e *Engine) DecideSmartRouteWithMeta(dialTarget, routeTarget string, meta RouteMeta) (act RouteAction, outbound OutboundPolicy, resolvedDialTarget, reason string) {
 	e.mu.RLock()
 	mode := e.config.RouteMode
 	e.mu.RUnlock()
 
 	resolvedDialTarget = dialTarget
-	act, reason, unknownDomain := e.router.evaluateStatic(mode, routeTarget)
+	act, outbound, reason, unknownDomain := e.router.evaluateStaticWithMeta(mode, routeTarget, meta)
 
 	hostRaw, _ := splitHostPortSafe(routeTarget)
 	hostLower := strings.ToLower(strings.TrimSuffix(hostRaw, "."))
@@ -665,7 +818,7 @@ func (e *Engine) DecideSmartRoute(dialTarget, routeTarget string) (act RouteActi
 	if e.recentRoutes != nil && hostLower != "" {
 		e.recentRoutes.Push(routeTarget, hostLower, act, reason)
 	}
-	return act, resolvedDialTarget, reason
+	return act, outbound, resolvedDialTarget, reason
 }
 
 // ResolveSmartDNS evaluates a LAN/router DNS query without leaking known or unknown overseas domains.

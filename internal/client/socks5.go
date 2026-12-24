@@ -228,7 +228,19 @@ func (s *SOCKS5Server) handleConn(c net.Conn) {
 			_, werr := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return werr
 		}
-		st, act, rc, ackSent, err := s.engine.OpenStreamWithOptionalSNISniff(c, target, sendOK)
+		var (
+			st      gft.DataStream
+			act     RouteAction
+			rc      net.Conn
+			ackSent bool
+		)
+		if metaEng, ok := s.engine.(interface {
+			OpenStreamWithOptionalSNISniffMeta(c net.Conn, target string, sendAck func() error, meta RouteMeta) (gft.DataStream, RouteAction, net.Conn, bool, error)
+		}); ok {
+			st, act, rc, ackSent, err = metaEng.OpenStreamWithOptionalSNISniffMeta(c, target, sendOK, RouteMeta{ProcessName: appName})
+		} else {
+			st, act, rc, ackSent, err = s.engine.OpenStreamWithOptionalSNISniff(c, target, sendOK)
+		}
 		c = rc
 		if err != nil {
 			if act == ActionProxy {
@@ -472,7 +484,7 @@ func (s *SOCKS5Server) handleUDPAssociate(ctrl net.Conn, appName string) {
 		rt, cached := udpRoutes[target]
 		if !cached || time.Since(rt.at) > udpRouteCacheTTL {
 			var ok bool
-			if rt, ok = s.decideUDPRoute(target); !ok {
+			if rt, ok = s.decideUDPRoute(target, payload, appName); !ok {
 				continue // transient failure: not cached, retried on the next datagram
 			}
 			if len(udpRoutes) >= udpRouteCacheMax {
@@ -518,10 +530,30 @@ type udpRouteEntry struct {
 	at  time.Time
 }
 
-// decideUDPRoute classifies a SOCKS5 UDP target once and, for direct targets, resolves the physical
-// destination. ok is false for transient failures that must not be cached.
-func (s *SOCKS5Server) decideUDPRoute(target string) (rt udpRouteEntry, ok bool) {
-	act, resolvedTarget, reason := s.engine.DecideSmartRoute(target, target)
+// decideUDPRoute classifies a SOCKS5 UDP target once (sniffing QUIC Initial SNI when target is a raw IP)
+// and, for direct targets, resolves the physical destination. ok is false for transient failures.
+func (s *SOCKS5Server) decideUDPRoute(target string, payload []byte, appName string) (rt udpRouteEntry, ok bool) {
+	routeTarget := target
+	if host, portStr, err := net.SplitHostPort(target); err == nil {
+		cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+		if ip := net.ParseIP(cleanHost); ip != nil && !isLANIP(ip) {
+			if sni, okSNI := gft.ExtractQUICInitialSNI(payload); okSNI && sni != "" {
+				routeTarget = net.JoinHostPort(sni, portStr)
+			}
+		}
+	}
+	var (
+		act            RouteAction
+		resolvedTarget string
+		reason         string
+	)
+	if metaEng, hasMeta := s.engine.(interface {
+		DecideSmartRouteWithMeta(dialTarget, routeTarget string, meta RouteMeta) (RouteAction, OutboundPolicy, string, string)
+	}); hasMeta {
+		act, _, resolvedTarget, reason = metaEng.DecideSmartRouteWithMeta(target, routeTarget, RouteMeta{ProcessName: appName})
+	} else {
+		act, resolvedTarget, reason = s.engine.DecideSmartRoute(target, routeTarget)
+	}
 	rt = udpRouteEntry{act: act, at: time.Now()}
 	switch act {
 	case ActionReject:

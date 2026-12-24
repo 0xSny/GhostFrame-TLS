@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,10 +45,17 @@ type ipRange struct {
 	hi uint32
 }
 
+// RouteMeta carries optional connection metadata (such as client process name) for rule matching.
+type RouteMeta struct {
+	ProcessName string
+}
+
 // Router classifies destinations without triggering local DNS lookups for domains.
 type Router struct {
-	cnRanges        []ipRange
-	cnIPv6          []ipv6Span
+	cnRanges        atomic.Pointer[[]ipRange]
+	cnIPv6          atomic.Pointer[[]ipv6Span]
+	telegramV4      []ipRange
+	telegramV6      []ipv6Span
 	lanSuffixMap    map[string]string
 	proxySuffixMap  map[string]string
 	directSuffixMap map[string]string
@@ -61,6 +69,7 @@ type Router struct {
 	rejectHits      atomic.Uint64
 	enableIPv6      atomic.Bool
 	blockStunBypass atomic.Bool
+	blockAds        atomic.Bool
 	nodeBypassHosts atomic.Pointer[map[string]struct{}]
 }
 
@@ -119,14 +128,8 @@ var privateIPv4CIDRs = []string{
 	"192.168.0.0/16",
 }
 
-// NewRouter constructs a Router preloaded with APNIC CN CIDRs, curated rules, and the embedded compact KSLR index.
-func NewRouter() *Router {
-	return NewRouterWithDataDir("")
-}
-
-// NewRouterWithDataDir constructs a Router preferring <dataDir>/rules_bundle.zlib when valid on disk.
-func NewRouterWithDataDir(dataDir string) *Router {
-	raw := make([]ipRange, 0, len(privateIPv4CIDRs)+6000)
+func buildMergedPrivateAndCNRanges(cn []ipRange) []ipRange {
+	raw := make([]ipRange, 0, len(privateIPv4CIDRs)+len(cn))
 	for _, s := range privateIPv4CIDRs {
 		_, ipNet, err := net.ParseCIDR(s)
 		if err != nil {
@@ -138,27 +141,75 @@ func NewRouterWithDataDir(dataDir string) *Router {
 		}
 		lo := binary.BigEndian.Uint32(ip4)
 		mask := binary.BigEndian.Uint32(ipNet.Mask)
-		hi := lo | ^mask
-		raw = append(raw, ipRange{lo: lo, hi: hi})
+		raw = append(raw, ipRange{lo: lo, hi: lo | ^mask})
 	}
-	raw = appendBuiltinCNRanges(raw)
-	sort.Slice(raw, func(i, j int) bool {
-		if raw[i].lo == raw[j].lo {
-			return raw[i].hi < raw[j].hi
-		}
-		return raw[i].lo < raw[j].lo
-	})
-	merged := make([]ipRange, 0, len(raw))
-	for _, r := range raw {
-		n := len(merged)
-		if n > 0 && uint64(merged[n-1].hi)+1 >= uint64(r.lo) {
-			if r.hi > merged[n-1].hi {
-				merged[n-1].hi = r.hi
-			}
+	raw = append(raw, cn...)
+	return mergeIPRanges(raw)
+}
+
+func buildStaticIPv4Ranges(cidrs []string) []ipRange {
+	raw := make([]ipRange, 0, len(cidrs))
+	for _, s := range cidrs {
+		_, ipNet, err := net.ParseCIDR(s)
+		if err != nil {
 			continue
 		}
-		merged = append(merged, r)
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil {
+			continue
+		}
+		lo := binary.BigEndian.Uint32(ip4)
+		mask := binary.BigEndian.Uint32(ipNet.Mask)
+		raw = append(raw, ipRange{lo: lo, hi: lo | ^mask})
 	}
+	return mergeIPRanges(raw)
+}
+
+func buildStaticIPv6Spans(cidrs []string) []ipv6Span {
+	ranges := make([]ipv6Range, 0, len(cidrs))
+	for _, s := range cidrs {
+		_, ipNet, err := net.ParseCIDR(s)
+		if err != nil || ipNet.IP.To4() != nil {
+			continue
+		}
+		ip16 := ipNet.IP.Mask(ipNet.Mask).To16()
+		if ip16 == nil {
+			continue
+		}
+		ones, totalBits := ipNet.Mask.Size()
+		if totalBits != 128 || ones < 0 || ones > 128 {
+			continue
+		}
+		hi := binary.BigEndian.Uint64(ip16[0:8])
+		lo := binary.BigEndian.Uint64(ip16[8:16])
+		var maskHi, maskLo uint64
+		if ones == 0 {
+			maskHi, maskLo = 0, 0
+		} else if ones <= 64 {
+			maskHi = ^uint64(0) << (64 - ones)
+		} else {
+			maskHi = ^uint64(0)
+			maskLo = ^uint64(0) << (128 - ones)
+		}
+		ranges = append(ranges, ipv6Range{
+			netHi:  hi & maskHi,
+			netLo:  lo & maskLo,
+			maskHi: maskHi,
+			maskLo: maskLo,
+		})
+	}
+	return buildIPv6Spans(ranges)
+}
+
+// NewRouter constructs a Router preloaded with APNIC CN CIDRs, curated rules, and the embedded compact KSLR index.
+func NewRouter() *Router {
+	return NewRouterWithDataDir("")
+}
+
+// NewRouterWithDataDir constructs a Router preferring <dataDir>/rules_bundle.zlib when valid on disk.
+func NewRouterWithDataDir(dataDir string) *Router {
+	merged := buildMergedPrivateAndCNRanges(appendBuiltinCNRanges(nil))
+	v6Spans := buildIPv6Spans(appendBuiltinCNIPv6Ranges(nil))
 
 	lanMap := make(map[string]string, len(builtinLanSuffixes))
 	for _, sfx := range builtinLanSuffixes {
@@ -174,15 +225,17 @@ func NewRouterWithDataDir(dataDir string) *Router {
 	}
 
 	r := &Router{
-		cnRanges:        merged,
-		cnIPv6:          buildIPv6Spans(appendBuiltinCNIPv6Ranges(nil)),
+		telegramV4:      buildStaticIPv4Ranges(builtinTelegramIPv4CIDRs),
+		telegramV6:      buildStaticIPv6Spans(builtinTelegramIPv6CIDRs),
 		lanSuffixMap:    lanMap,
 		proxySuffixMap:  proxyMap,
 		directSuffixMap: directMap,
 	}
+	r.cnRanges.Store(&merged)
+	r.cnIPv6.Store(&v6Spans)
 	r.enableIPv6.Store(true)
 	if b := LoadCompactRuleBundleFromDir(dataDir); b != nil {
-		r.compact.Store(b)
+		r.SetCompactBundle(b)
 	}
 	return r
 }
@@ -254,10 +307,30 @@ func (r *Router) BlockStunBypass() bool {
 	return r.blockStunBypass.Load()
 }
 
-// SetCompactBundle atomically swaps the zero-pointer 64-bit hash rule index at runtime.
+// SetBlockAds toggles whether embedded KSLR v2 Reject (ad/tracker) domains are blocked in Rule mode.
+func (r *Router) SetBlockAds(on bool) {
+	r.blockAds.Store(on)
+}
+
+// BlockAds reports whether embedded KSLR v2 ad/tracker blocking is enabled.
+func (r *Router) BlockAds() bool {
+	return r.blockAds.Load()
+}
+
+// SetCompactBundle atomically swaps the zero-pointer 64-bit hash rule index at runtime
+// and, if the KSLR v2 bundle carries updated CN IPv4/IPv6 CIDR tables, hot-reloads them too.
 func (r *Router) SetCompactBundle(b *CompactRuleBundle) {
-	if b != nil {
-		r.compact.Store(b)
+	if b == nil {
+		return
+	}
+	r.compact.Store(b)
+	if len(b.CNIPv4) > 0 {
+		merged := buildMergedPrivateAndCNRanges(b.CNIPv4)
+		r.cnRanges.Store(&merged)
+	}
+	if len(b.CNIPv6) > 0 {
+		v6 := append([]ipv6Span(nil), b.CNIPv6...)
+		r.cnIPv6.Store(&v6)
 	}
 }
 
@@ -270,45 +343,115 @@ func (r *Router) SetCustomRules(rules []CustomRule) {
 	r.customMu.Unlock()
 }
 
+// RemoteRuleSetURLs returns the distinct HTTP(S) RULE-SET URLs currently configured on this router.
+func (r *Router) RemoteRuleSetURLs() []string {
+	r.customMu.RLock()
+	rules := r.customRules
+	r.customMu.RUnlock()
+
+	seen := make(map[string]struct{})
+	var out []string
+	for _, rule := range rules {
+		if rule.Type == "RULE-SET" && isRemoteRuleSetSource(rule.Value) {
+			if _, ok := seen[rule.Value]; !ok {
+				seen[rule.Value] = struct{}{}
+				out = append(out, rule.Value)
+			}
+		}
+	}
+	return out
+}
+
+// ApplyCompiledRuleSets atomically attaches freshly downloaded/compiled rule-sets to matching RULE-SET rules.
+func (r *Router) ApplyCompiledRuleSets(compiled map[string]*CompiledRuleSet) {
+	if len(compiled) == 0 {
+		return
+	}
+	r.customMu.Lock()
+	defer r.customMu.Unlock()
+	if len(r.customRules) == 0 {
+		return
+	}
+	updated := make([]CustomRule, len(r.customRules))
+	copy(updated, r.customRules)
+	for i := range updated {
+		if updated[i].Type == "RULE-SET" {
+			if cs, ok := compiled[updated[i].Value]; ok && cs != nil {
+				updated[i].RuleSet = cs
+			}
+		}
+	}
+	r.customRules = updated
+}
+
 // Stats returns embedded rule capacities and cumulative decision hit counters.
 func (r *Router) Stats() RuleStats {
 	r.customMu.RLock()
-	customN := len(r.customRules)
+	rules := r.customRules
 	r.customMu.RUnlock()
+	customN := len(rules)
+	rsCount := 0
+	rsEntries := 0
+	for _, rule := range rules {
+		if rule.Type == "RULE-SET" && rule.RuleSet != nil {
+			rsCount++
+			rsEntries += rule.RuleSet.EntryCount
+		}
+	}
+
 	b := r.compact.Load()
 	proxyN := len(r.proxySuffixMap)
 	directN := len(r.directSuffixMap)
+	rejectN := 0
 	src := "embedded"
 	var upd int64
 	if b != nil {
-		proxyN += len(b.ProxyHashes)
-		directN += len(b.DirectHashes)
+		proxyN += len(b.ProxyHashes) + len(b.ProxyExactHashes)
+		directN += len(b.DirectHashes) + len(b.DirectExactHashes)
+		rejectN += len(b.RejectHashes) + len(b.RejectExactHashes)
 		if b.Source != "" {
 			src = b.Source
 		}
 		upd = b.UpdatedAt
 	}
+	v4Len := 0
+	if p := r.cnRanges.Load(); p != nil {
+		v4Len = len(*p)
+	}
+	v6Len := 0
+	if p := r.cnIPv6.Load(); p != nil {
+		v6Len = len(*p)
+	}
 	return RuleStats{
 		Version:        BuiltinRuleSetVersion,
-		BuiltinDomains: proxyN + directN,
-		BuiltinCIDRs:   len(r.cnRanges) + len(r.cnIPv6),
+		BuiltinDomains: proxyN + directN + rejectN,
+		BuiltinCIDRs:   v4Len + v6Len,
 		CustomRules:    customN,
 		DirectHits:     r.directHits.Load(),
 		ProxyHits:      r.proxyHits.Load(),
 		RejectHits:     r.rejectHits.Load(),
 		ProxyDomains:   proxyN,
 		DirectDomains:  directN,
+		RejectDomains:  rejectN,
+		RuleSets:       rsCount,
+		RuleSetEntries: rsEntries,
+		BlockAds:       r.blockAds.Load(),
 		RulesSource:    src,
 		RulesUpdatedAt: upd,
 	}
 }
 
 func (r *Router) isDirectIPv4(ip4 net.IP) bool {
+	p := r.cnRanges.Load()
+	if p == nil || len(*p) == 0 {
+		return false
+	}
+	ranges := *p
 	v := binary.BigEndian.Uint32(ip4)
-	idx := sort.Search(len(r.cnRanges), func(i int) bool {
-		return r.cnRanges[i].hi >= v
+	idx := sort.Search(len(ranges), func(i int) bool {
+		return ranges[i].hi >= v
 	})
-	return idx < len(r.cnRanges) && r.cnRanges[idx].lo <= v
+	return idx < len(ranges) && ranges[idx].lo <= v
 }
 
 // IsDirectIPv4 reports whether ip4 belongs to LAN or Mainland China IPv4 ranges.
@@ -325,7 +468,24 @@ func (r *Router) isDirectIPv6(ip net.IP) bool {
 	if ip16 == nil || ip.To4() != nil {
 		return false
 	}
-	return containsIPv6(r.cnIPv6, ip16)
+	p := r.cnIPv6.Load()
+	if p == nil || len(*p) == 0 {
+		return false
+	}
+	return containsIPv6(*p, ip16)
+}
+
+func (r *Router) isTelegramIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return containsIPv4Range(r.telegramV4, ip4)
+	}
+	if ip16 := ip.To16(); ip16 != nil {
+		return containsIPv6(r.telegramV6, ip16)
+	}
+	return false
 }
 
 // lookupSuffixMapsMostSpecific walks hostLower from the full name up through its parent suffixes
@@ -389,7 +549,7 @@ func isLANIP(ip net.IP) bool {
 	return false
 }
 
-func (r *Router) matchCustomRule(hostLower string, ip net.IP) (CustomRule, bool) {
+func (r *Router) matchCustomRule(hostLower string, ip net.IP, port uint16, procLower string) (CustomRule, bool) {
 	r.customMu.RLock()
 	rules := r.customRules
 	r.customMu.RUnlock()
@@ -411,6 +571,18 @@ func (r *Router) matchCustomRule(hostLower string, ip net.IP) (CustomRule, bool)
 			}
 		case "IP-CIDR":
 			if ip != nil && rule.CIDR != nil && rule.CIDR.Contains(ip) {
+				return rule, true
+			}
+		case "PROCESS-NAME":
+			if procLower != "" && matchProcessPattern(rule.Value, procLower) {
+				return rule, true
+			}
+		case "DST-PORT":
+			if port != 0 && port >= rule.PortSpan.lo && port <= rule.PortSpan.hi {
+				return rule, true
+			}
+		case "RULE-SET":
+			if rule.RuleSet != nil && rule.RuleSet.Match(hostLower, ip, port, procLower) {
 				return rule, true
 			}
 		}
@@ -440,98 +612,124 @@ func (r *Router) Decide(mode RouteMode, hostport string) RouteAction {
 // DecideWithReason evaluates destination hostport under mode and returns (action, ruleTag)
 // with zero heap allocations on suffix lookups and zero local DNS leaks.
 func (r *Router) DecideWithReason(mode RouteMode, hostport string) (RouteAction, string) {
-	act, reason, _ := r.evaluateStatic(mode, hostport)
+	act, _, reason, _ := r.evaluateStaticWithMeta(mode, hostport, RouteMeta{})
 	return r.RecordDecision(act, reason)
+}
+
+// DecideWithMeta evaluates destination hostport with optional process metadata and returns (action, outbound, ruleTag).
+func (r *Router) DecideWithMeta(mode RouteMode, hostport string, meta RouteMeta) (RouteAction, OutboundPolicy, string) {
+	act, outbound, reason, _ := r.evaluateStaticWithMeta(mode, hostport, meta)
+	act, reason = r.RecordDecision(act, reason)
+	return act, outbound, reason
 }
 
 // evaluateStatic checks all built-in and custom rules without mutating hit counters.
 // unknownDomain is true only when RouteRule receives a non-IP hostname that matches no built-in or custom rule.
 func (r *Router) evaluateStatic(mode RouteMode, hostport string) (act RouteAction, reason string, unknownDomain bool) {
-	host, _, err := net.SplitHostPort(hostport)
+	act, _, reason, unknownDomain = r.evaluateStaticWithMeta(mode, hostport, RouteMeta{})
+	return act, reason, unknownDomain
+}
+
+func (r *Router) evaluateStaticWithMeta(mode RouteMode, hostport string, meta RouteMeta) (act RouteAction, outbound OutboundPolicy, reason string, unknownDomain bool) {
+	host, portStr, err := net.SplitHostPort(hostport)
 	if err != nil {
 		host = hostport
+		portStr = ""
+	}
+	var dstPort uint16
+	if portStr != "" {
+		if p, perr := strconv.Atoi(portStr); perr == nil && p > 0 && p <= 65535 {
+			dstPort = uint16(p)
+		}
 	}
 	host = strings.TrimSuffix(strings.TrimSpace(strings.Trim(host, "[]")), ".")
 	hostLower := strings.ToLower(host)
+	procLower := normalizeProcessRuleValue(meta.ProcessName)
 
 	// Internal management domain ALWAYS goes through the GhostFrame tunnel.
 	if hostLower == "gft.internal.panel" {
-		return ActionProxy, "internal:panel", false
+		return ActionProxy, OutboundDefault, "internal:panel", false
 	}
 
 	// Strict IPv6 anti-leak gate: when IPv6 is disabled, reject any non-loopback literal IPv6.
 	if !r.IPv6Enabled() {
 		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil && !ip.IsLoopback() {
-			return ActionReject, "ipv6:disabled", false
+			return ActionReject, OutboundDefault, "ipv6:disabled", false
 		}
 	}
 
 	// Anti-loop shield: strictly reject proxied traffic targeting configured node hosts/IPs
 	// (prevents third-party WFP drivers like AdGuard from looping node packets back into sched.OpenStream).
 	if r.IsNodeHost(hostLower) {
-		return ActionReject, "anti-loop:node-host", false
+		return ActionReject, OutboundDefault, "anti-loop:node-host", false
 	}
 
 	switch mode {
 	case RouteCore, RouteDirect, RouteGlobal:
 		// Keep loopback direct so local GUI/apps never loop into VPS; everything else uses tunnel.
 		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			return ActionDirect, "lan", false
+			return ActionDirect, OutboundDefault, "lan", false
 		}
 		if hostLower == "localhost" {
-			return ActionDirect, "lan", false
+			return ActionDirect, OutboundDefault, "lan", false
 		}
-		return ActionProxy, "mode:global", false
+		return ActionProxy, OutboundDefault, "mode:global", false
 
 	default: // RouteRule
 		ip := net.ParseIP(host)
-		if rule, ok := r.matchCustomRule(hostLower, ip); ok {
-			return rule.Action, rule.Tag, false
+		if rule, ok := r.matchCustomRule(hostLower, ip, dstPort, procLower); ok {
+			return rule.Action, rule.Outbound, rule.Tag, false
 		}
 
 		if ip != nil {
 			if isLANIP(ip) {
-				return ActionDirect, "lan", false
+				return ActionDirect, OutboundDefault, "lan", false
+			}
+			if r.isTelegramIP(ip) {
+				return ActionProxy, OutboundDefault, "proxy:telegram", false
 			}
 			if ip4 := ip.To4(); ip4 != nil {
 				if r.isDirectIPv4(ip4) {
-					return ActionDirect, "geoip:cn", false
+					return ActionDirect, OutboundDefault, "geoip:cn", false
 				}
-				return ActionProxy, "geoip:overseas", false
+				return ActionProxy, OutboundDefault, "geoip:overseas", false
 			}
 			if r.isDirectIPv6(ip) {
-				return ActionDirect, "geoip:cn", false
+				return ActionDirect, OutboundDefault, "geoip:cn", false
 			}
-			return ActionProxy, "geoip:overseas", false
+			return ActionProxy, OutboundDefault, "geoip:overseas", false
 		}
 
 		if tag, ok := lookupSuffixMap(hostLower, r.lanSuffixMap); ok {
-			return ActionDirect, tag, false
+			return ActionDirect, OutboundDefault, tag, false
 		}
 		if r.BlockStunBypass() && isStunBypassHost(hostLower) {
-			return ActionProxy, "proxy:block-stun", false
+			return ActionProxy, OutboundDefault, "proxy:block-stun", false
 		}
 		// Curated Proxy & Direct overrides are evaluated before the 100K compact hash tables. Within
 		// each tier the most specific matching suffix wins, so a narrower Direct entry is never
 		// shadowed by a broader Proxy parent (and vice versa).
 		if act, tag, ok := lookupSuffixMapsMostSpecific(hostLower, r.proxySuffixMap, r.directSuffixMap); ok {
-			return act, tag, false
+			return act, OutboundDefault, tag, false
 		}
 		if b := r.compact.Load(); b != nil {
-			if act, ok := b.MatchMostSpecific(hostLower); ok {
+			if act, ok := b.MatchMostSpecificWithAds(hostLower, r.BlockAds()); ok {
+				if act == ActionReject {
+					return ActionReject, OutboundDefault, "reject:ads", false
+				}
 				if act == ActionProxy {
-					return ActionProxy, "proxy:ruleset", false
+					return ActionProxy, OutboundDefault, "proxy:ruleset", false
 				}
 				if strings.HasSuffix(hostLower, ".cn") {
-					return ActionDirect, "direct:cn", false
+					return ActionDirect, OutboundDefault, "direct:cn", false
 				}
-				return ActionDirect, "direct:cn-ruleset", false
+				return ActionDirect, OutboundDefault, "direct:cn-ruleset", false
 			}
 		}
 		if strings.HasSuffix(hostLower, ".cn") {
-			return ActionDirect, "direct:cn", false
+			return ActionDirect, OutboundDefault, "direct:cn", false
 		}
 		// Unknown hostname: caller runs Tunnel-First GeoIP pre-probe or falls back directly to proxy.
-		return ActionProxy, "final:proxy", true
+		return ActionProxy, OutboundDefault, "final:proxy", true
 	}
 }

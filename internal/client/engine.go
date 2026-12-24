@@ -24,7 +24,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.35"
+var Version = "v4.2.36"
 
 type ConnState string
 
@@ -48,6 +48,7 @@ type ClientConfig struct {
 	AutoFailover      bool                `json:"auto_failover,omitempty"`
 	EnableIPv6        bool                `json:"enable_ipv6,omitempty"`
 	BlockStunBypass   *bool               `json:"block_stun_bypass,omitempty"` // nil = default on (STUN/TURN via proxy, anti WebRTC IP leak)
+	BlockAds          bool                `json:"block_ads,omitempty"`         // enable embedded KSLR v2 ad/tracker blocking
 	CloseToTray       *bool               `json:"close_to_tray,omitempty"`
 	CustomRules       []string            `json:"custom_rules,omitempty"`
 	RuleBundleURL     string              `json:"rule_bundle_url,omitempty"`
@@ -131,6 +132,7 @@ type Engine struct {
 	sysDNSFailUntil      atomic.Int64
 	enableIPv6           atomic.Bool
 	blockStunBypass      atomic.Bool
+	blockAds             atomic.Bool
 	lastAntiLoopTCPLogNs atomic.Int64
 	lastAntiLoopUDPLogNs atomic.Int64
 	antiLoopBlocked      atomic.Uint64
@@ -302,6 +304,11 @@ func NewEngine(cfgPath string) (*Engine, error) {
 	blockStun := e.config.BlockStunBypass == nil || *e.config.BlockStunBypass
 	e.blockStunBypass.Store(blockStun)
 	e.router.SetBlockStunBypass(blockStun)
+	e.blockAds.Store(e.config.BlockAds)
+	e.router.SetBlockAds(e.config.BlockAds)
+	if e.ruleDataDir != "" && e.smartCache != nil {
+		e.smartCache.EnablePersistence(e.ruleDataDir)
+	}
 	e.mu.Lock()
 	gen := e.syncRouterNodeHostsLocked()
 	e.mu.Unlock()
@@ -314,8 +321,15 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		e.paramStore.Set(p)
 	}
 
-	if combinedRules := e.compileCustomRules(e.config.CustomRules); len(combinedRules) > 0 {
+	if combinedRules, needFetch := e.compileCustomRulesWithFetch(e.config.CustomRules); len(combinedRules) > 0 {
 		e.router.SetCustomRules(combinedRules)
+		if len(needFetch) > 0 {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_, _, _ = e.RefreshRuleSets(ctx)
+			}()
+		}
 	}
 
 	// Defer pre-crash system-proxy recovery when an immediate auto-connect is about to run,
@@ -1405,6 +1419,17 @@ func (e *Engine) SetRuleDataDir(dir string) {
 				e.smartCache.Clear()
 			}
 		}
+		if e.smartCache != nil {
+			e.smartCache.EnablePersistence(clean)
+		}
+		e.mu.RLock()
+		customLines := append([]string(nil), e.config.CustomRules...)
+		e.mu.RUnlock()
+		if len(customLines) > 0 {
+			if combined, _ := e.compileCustomRulesWithFetch(customLines); len(combined) > 0 {
+				e.router.SetCustomRules(combined)
+			}
+		}
 	}
 }
 
@@ -1621,6 +1646,31 @@ func (e *Engine) SetBlockStunBypass(enabled bool) error {
 		stateWord = "开启 (强制 STUN/TURN 走代理防泄露)"
 	}
 	e.Logf("STUN 防泄露开关已%s", stateWord)
+	return e.SaveConfig()
+}
+
+// BlockAds reports whether embedded KSLR v2 ad/tracker blocking is enabled.
+func (e *Engine) BlockAds() bool {
+	return e.blockAds.Load()
+}
+
+// SetBlockAds toggles embedded KSLR v2 ad/tracker blocking, clears smart cache, and persists config.
+func (e *Engine) SetBlockAds(enabled bool) error {
+	e.mu.Lock()
+	e.config.BlockAds = enabled
+	e.blockAds.Store(enabled)
+	if e.router != nil {
+		e.router.SetBlockAds(enabled)
+	}
+	e.mu.Unlock()
+	if e.smartCache != nil {
+		e.smartCache.Clear()
+	}
+	stateWord := "关闭"
+	if enabled {
+		stateWord = "开启"
+	}
+	e.Logf("内置去广告/防追踪规则已%s", stateWord)
 	return e.SaveConfig()
 }
 
@@ -1971,6 +2021,12 @@ func (e *Engine) dialDirectWithPinnedFallback(resolvedDial, dialTarget, routeTar
 // OpenTargetStreamWithRoute classifies routing using routeTarget (e.g. sniffed TLS SNI)
 // while opening the connection to dialTarget without local DNS leakage on known overseas hosts.
 func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first []byte) (gft.DataStream, RouteAction, error) {
+	return e.OpenTargetStreamWithMeta(dialTarget, routeTarget, first, RouteMeta{})
+}
+
+// OpenTargetStreamWithMeta classifies routing with optional connection metadata (e.g. ProcessName)
+// and supports per-rule OutboundPolicy (CHAIN / VPS) in addition to DIRECT / PROXY / REJECT.
+func (e *Engine) OpenTargetStreamWithMeta(dialTarget, routeTarget string, first []byte, meta RouteMeta) (gft.DataStream, RouteAction, error) {
 	if recovered, rerr := e.RecoverFakeIPTarget(dialTarget); rerr != nil {
 		return nil, ActionReject, rerr
 	} else if recovered != dialTarget {
@@ -2007,7 +2063,7 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 			if effTarget == "" {
 				effTarget = dialTarget
 			}
-			act, reason, unknown := e.router.evaluateStatic(mode, effTarget)
+			act, _, reason, unknown := e.router.evaluateStaticWithMeta(mode, effTarget, meta)
 			if !unknown {
 				act, reason = e.router.RecordDecision(act, reason)
 				if e.recentRoutes != nil {
@@ -2023,7 +2079,7 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 		}
 		return nil, ActionProxy, errNoActiveSession
 	}
-	act, resolvedDial, reason := e.DecideSmartRoute(dialTarget, routeTarget)
+	act, outbound, resolvedDial, reason := e.DecideSmartRouteWithMeta(dialTarget, routeTarget, meta)
 	if act == ActionReject {
 		if reason == "anti-loop:node-host" {
 			e.logAntiLoopThrottled("TCP", dialTarget)
@@ -2038,7 +2094,19 @@ func (e *Engine) OpenTargetStreamWithRoute(dialTarget, routeTarget string, first
 	var st gft.DataStream
 	var err error
 	streamAction := "PROXY"
-	if chainCfg, chainEpoch := e.activeChainProxyWithEpoch(); chainCfg.Enabled {
+
+	var chainCfg ChainProxyConfig
+	var chainEpoch uint64
+	switch outbound {
+	case OutboundVPS:
+		// Explicitly routed via primary VPS tunnel, bypassing global ChainProxy.
+	case OutboundChain:
+		chainCfg, chainEpoch = e.configuredChainProxyWithEpoch()
+	default:
+		chainCfg, chainEpoch = e.activeChainProxyWithEpoch()
+	}
+
+	if chainCfg.Enabled {
 		streamAction = "CHAIN"
 		st, err = sched.OpenStream(chainCfg.Address(), nil)
 		if err != nil {
@@ -2103,6 +2171,12 @@ func selectProxyDialTarget(dialTarget, routeTarget string) string {
 // OpenStreamWithOptionalSNISniff performs 30ms TLS SNI sniffing when target is a raw public IP
 // under Rule mode, calling sendAck prior to reading the ClientHello when sniffing applies.
 func (e *Engine) OpenStreamWithOptionalSNISniff(c net.Conn, target string, sendAck func() error) (st gft.DataStream, act RouteAction, rc net.Conn, ackSent bool, err error) {
+	return e.OpenStreamWithOptionalSNISniffMeta(c, target, sendAck, RouteMeta{})
+}
+
+// OpenStreamWithOptionalSNISniffMeta extends OpenStreamWithOptionalSNISniff with optional RouteMeta
+// (such as local process name) so PROCESS-NAME rules are evaluated before/with SNI routing.
+func (e *Engine) OpenStreamWithOptionalSNISniffMeta(c net.Conn, target string, sendAck func() error, meta RouteMeta) (st gft.DataStream, act RouteAction, rc net.Conn, ackSent bool, err error) {
 	rc = c
 	if e.IsNodeHost(target) {
 		e.logAntiLoopThrottled("TCP", target)
@@ -2122,10 +2196,10 @@ func (e *Engine) OpenStreamWithOptionalSNISniff(c net.Conn, target string, sendA
 				routeTarget = net.JoinHostPort(sni, portStr)
 			}
 		}
-		st, act, err = e.OpenTargetStreamWithRoute(target, routeTarget, nil)
+		st, act, err = e.OpenTargetStreamWithMeta(target, routeTarget, nil, meta)
 		return st, act, rc, ackSent, err
 	}
-	st, act, err = e.OpenTargetStream(target, nil)
+	st, act, err = e.OpenTargetStreamWithMeta(target, target, nil, meta)
 	return st, act, rc, false, err
 }
 
@@ -2222,6 +2296,47 @@ func (e *Engine) activeChainProxyWithEpoch() (ChainProxyConfig, uint64) {
 	var cp ChainProxyConfig
 	if e.config.ChainProxy != nil {
 		cp = *e.config.ChainProxy
+	}
+	epoch := e.chainEpoch.Load()
+	e.mu.RUnlock()
+	if cp.Protocol == "" {
+		cp.Protocol = "socks5"
+	}
+	if !cp.Enabled || cp.Host == "" || cp.Port <= 0 {
+		return ChainProxyConfig{}, epoch
+	}
+	return cp, epoch
+}
+
+// configuredChainProxyWithEpoch returns a usable residential chain proxy configuration for rules
+// explicitly targeting CHAIN, even when global chain-proxy routing is toggled off.
+func (e *Engine) configuredChainProxyWithEpoch() (ChainProxyConfig, uint64) {
+	e.mu.RLock()
+	var cp ChainProxyConfig
+	if e.config.ChainProxy != nil && e.config.ChainProxy.Host != "" && e.config.ChainProxy.Port > 0 {
+		cp = *e.config.ChainProxy
+		cp.Enabled = true
+	} else if len(e.config.ResidentialNodes) > 0 {
+		var chosen *ResidentialNode
+		if e.config.ActiveResidential != "" {
+			for i := range e.config.ResidentialNodes {
+				if e.config.ResidentialNodes[i].ID == e.config.ActiveResidential {
+					chosen = &e.config.ResidentialNodes[i]
+					break
+				}
+			}
+		}
+		if chosen == nil {
+			for i := range e.config.ResidentialNodes {
+				if e.config.ResidentialNodes[i].Host != "" && e.config.ResidentialNodes[i].Port > 0 {
+					chosen = &e.config.ResidentialNodes[i]
+					break
+				}
+			}
+		}
+		if chosen != nil {
+			cp = chosen.ToChainProxyConfig(true)
+		}
 	}
 	epoch := e.chainEpoch.Load()
 	e.mu.RUnlock()
@@ -3501,11 +3616,20 @@ func (e *Engine) SetHopRange(hopRange string) error {
 // lines. Used both at startup and on every runtime update so file-based rules are never dropped;
 // a runtime update also picks up edits made to rules.txt since the last load.
 func (e *Engine) compileCustomRules(configLines []string) []CustomRule {
+	rules, _ := e.compileCustomRulesWithFetch(configLines)
+	return rules
+}
+
+func (e *Engine) compileCustomRulesWithFetch(configLines []string) ([]CustomRule, []string) {
 	var combined []CustomRule
+	cfgDir := ""
 	if e.cfgPath != "" {
-		combined = append(combined, LoadCustomRulesFile(filepath.Join(filepath.Dir(e.cfgPath), "rules.txt"))...)
+		cfgDir = filepath.Dir(e.cfgPath)
+		combined = append(combined, LoadCustomRulesFile(filepath.Join(cfgDir, "rules.txt"))...)
 	}
-	return append(combined, ParseCustomRules(configLines)...)
+	combined = append(combined, ParseCustomRules(configLines)...)
+	needFetch := hydrateRuleSetsLocal(combined, e.RuleDataDir(), cfgDir)
+	return combined, needFetch
 }
 
 // SetCustomRules updates, compiles, and persists user-defined custom routing rules.
@@ -3516,7 +3640,7 @@ func (e *Engine) SetCustomRules(lines []string) error {
 			cp = append(cp, ln)
 		}
 	}
-	parsed := e.compileCustomRules(cp)
+	parsed, needFetch := e.compileCustomRulesWithFetch(cp)
 	e.mu.Lock()
 	e.config.CustomRules = cp
 	e.router.SetCustomRules(parsed)
@@ -3525,6 +3649,13 @@ func (e *Engine) SetCustomRules(lines []string) error {
 		e.smartCache.Clear()
 	}
 	e.Logf("Custom rules updated (%d active entries)", len(parsed))
+	if len(needFetch) > 0 {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, _, _ = e.RefreshRuleSets(ctx)
+		}()
+	}
 	return e.SaveConfig()
 }
 
@@ -4940,6 +5071,9 @@ func (e *Engine) Close() {
 	}
 	e.closePortBindings()
 	e.disconnectWithWait(1200 * time.Millisecond)
+	if e.smartCache != nil {
+		e.smartCache.SaveNow()
+	}
 	_ = e.FlushTrafficStats()
 	_, _ = e.RecoverSystemProxyIfDirty()
 }

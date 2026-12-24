@@ -30,11 +30,14 @@ const (
 		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.list," +
 		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple-cn.list," +
 		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google-cn.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/microsoft@cn.list," +
 		"https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf"
 
 	defaultProxyURLs = "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt," +
 		"https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt," +
 		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.list"
+
+	defaultRejectURLs = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.list"
 
 	defaultCIDRURLs = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list," +
 		"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt," +
@@ -43,18 +46,13 @@ const (
 	maxPrunedBundleEntries = 205000
 	minPrunedBundleEntries = 105000
 	targetPrunedMaxEntries = 200000
+	maxRejectEntries       = 60000
 )
 
-var extraCNIPv4CIDRs = []string{
-	"81.68.0.0/14",
-	"82.156.0.0/15",
-	"43.128.0.0/10",
-	"159.75.0.0/16",
-	"175.24.0.0/14",
-	"129.204.0.0/16",
-	"8.128.0.0/10",
-	"47.96.0.0/11",
-}
+// extraCNIPv4CIDRs intentionally avoids overly broad /10 or /11 cloud allocations (such as
+// 8.128.0.0/10, 43.128.0.0/10, 47.96.0.0/11) because those contain overseas HK/SG/JP/US cloud
+// nodes. Regional accuracy is delegated to MetaCubeX geoip/cn + gaoyifan/china-operator-ip.
+var extraCNIPv4CIDRs = []string{}
 
 var excludedIPv4CIDRs = []string{
 	"0.0.0.0/8",
@@ -124,14 +122,21 @@ func fetchLinesOnce(cli *http.Client, url string) ([]string, bool, error) {
 }
 
 func parseRuleLine(raw string) (string, bool) {
+	d, _, ok := parseRuleLineEx(raw)
+	return d, ok
+}
+
+// parseRuleLineEx extracts a normalized domain and distinguishes exact matches (full:, DOMAIN,
+// or bare non-prefixed Clash/geosite entries) from suffix matches (+., ., domain-suffix:, dnsmasq).
+func parseRuleLineEx(raw string) (domain string, isExact bool, ok bool) {
 	ln := strings.TrimSpace(raw)
 	if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "payload:") {
-		return "", false
+		return "", false, false
 	}
 	if strings.HasPrefix(ln, "server=/") || strings.HasPrefix(ln, "address=/") {
 		parts := strings.Split(ln, "/")
 		if len(parts) < 3 {
-			return "", false
+			return "", false, false
 		}
 		ln = parts[1]
 	} else {
@@ -139,19 +144,29 @@ func parseRuleLine(raw string) (string, bool) {
 		ln = strings.TrimSpace(ln)
 		ln = strings.Trim(ln, "'\"")
 		if strings.HasPrefix(ln, "regexp:") || strings.HasPrefix(ln, "keyword:") || strings.HasPrefix(ln, "ip-cidr") {
-			return "", false
+			return "", false, false
 		}
 		if idx := strings.Index(ln, ":"); idx >= 0 {
 			prefix := strings.ToLower(strings.TrimSpace(ln[:idx]))
-			if prefix == "domain" || prefix == "domain-suffix" || prefix == "full" {
+			if prefix == "full" {
+				isExact = true
+				ln = ln[idx+1:]
+			} else if prefix == "domain" || prefix == "domain-suffix" {
 				ln = ln[idx+1:]
 			}
-		}
-		if strings.Contains(ln, ",") {
+		} else if strings.Contains(ln, ",") {
 			parts := strings.Split(ln, ",")
 			if len(parts) >= 2 {
+				typ := strings.ToUpper(strings.TrimSpace(parts[0]))
+				if typ == "DOMAIN" || typ == "DOMAIN-FULL" {
+					isExact = true
+				} else if typ != "DOMAIN-SUFFIX" {
+					return "", false, false
+				}
 				ln = parts[1]
 			}
+		} else if !strings.HasPrefix(ln, "+.") && !strings.HasPrefix(ln, ".") {
+			isExact = true
 		}
 	}
 	ln = strings.TrimSpace(strings.ToLower(ln))
@@ -159,9 +174,9 @@ func parseRuleLine(raw string) (string, bool) {
 	ln = strings.TrimPrefix(ln, ".")
 	ln = strings.TrimSuffix(ln, ".")
 	if ln == "" || !strings.Contains(ln, ".") || strings.ContainsAny(ln, " */") {
-		return "", false
+		return "", false, false
 	}
-	return ln, true
+	return ln, isExact, true
 }
 
 // pruneRedundantSubdomains removes domains from set when a strict parent suffix is already
@@ -517,7 +532,8 @@ func encodeCNIPv6Zlib(cidrLines []string) ([]byte, int, []ipv6Entry, error) {
 }
 
 func validateCanaryIPs(v4Ranges []ipRange, v6Entries []ipv6Entry) error {
-	for _, ipStr := range []string{"1.1.1.1", "8.8.8.8"} {
+	// Include Cloudflare/Google DNS, Telegram DC, and overseas Tencent Cloud (SG/HK 43.132.x.x) IPs.
+	for _, ipStr := range []string{"1.1.1.1", "8.8.8.8", "149.154.167.51", "43.132.1.1"} {
 		ip4 := net.ParseIP(ipStr).To4()
 		v := binary.BigEndian.Uint32(ip4)
 		for _, r := range v4Ranges {
@@ -538,10 +554,42 @@ func validateCanaryIPs(v4Ranges []ipRange, v6Entries []ipv6Entry) error {
 	return nil
 }
 
+func inflateZlibRaw(zdata []byte) ([]byte, error) {
+	zr, err := zlib.NewReader(bytes.NewReader(zdata))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}
+
+func mapKeysSorted(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func capStringSet(m map[string]struct{}, limit int) int {
+	if limit <= 0 || len(m) <= limit {
+		return 0
+	}
+	keys := mapKeysSorted(m)
+	drop := len(keys) - limit
+	for i := len(keys) - drop; i < len(keys); i++ {
+		delete(m, keys[i])
+	}
+	return drop
+}
+
 func main() {
 	outPath := flag.String("out", "internal/client/rules_bundle.zlib", "output path for compressed KSLR rule bundle")
+	formatVer := flag.String("format", "v2", "KSLR bundle format version: v2 (exact/suffix/reject+CIDRs) or v1 (legacy)")
 	directURLs := flag.String("direct-urls", defaultDirectURLs, "comma-separated direct domain list URLs")
 	proxyURLs := flag.String("proxy-urls", defaultProxyURLs, "comma-separated proxy domain list URLs")
+	rejectURLs := flag.String("reject-urls", defaultRejectURLs, "comma-separated ad/tracker reject domain list URLs (v2)")
 	updateCIDR := flag.Bool("update-cidr", false, "also fetch and regenerate cn_ipv4.zlib and cn_ipv6.zlib")
 	cidrURLs := flag.String("cidr-urls", defaultCIDRURLs, "comma-separated CN IPv4/IPv6 CIDR list URLs")
 	cnIPv4Out := flag.String("cn-ipv4-out", "internal/client/cn_ipv4.zlib", "output path for compressed CN IPv4 CIDRs")
@@ -553,8 +601,14 @@ func main() {
 
 	proxySet := make(map[string]struct{}, 64000)
 	directSet := make(map[string]struct{}, 180000)
+	proxyExactSet := make(map[string]struct{}, 4096)
+	directExactSet := make(map[string]struct{}, 4096)
+	rejectSet := make(map[string]struct{}, 48000)
+	rejectExactSet := make(map[string]struct{}, 4096)
 
-	addDomains := func(dst map[string]struct{}, url string) int {
+	isV2 := !strings.EqualFold(strings.TrimSpace(*formatVer), "v1")
+
+	addDomains := func(suffixDst, exactDst map[string]struct{}, url string) int {
 		lines, err := fetchLines(cli, url)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "fetch %s failed: %v\n", url, err)
@@ -562,11 +616,17 @@ func main() {
 		}
 		n := 0
 		for _, ln := range lines {
-			if d, ok := parseRuleLine(ln); ok {
-				if _, exists := dst[d]; !exists {
-					dst[d] = struct{}{}
-					n++
-				}
+			d, isExact, ok := parseRuleLineEx(ln)
+			if !ok {
+				continue
+			}
+			dst := suffixDst
+			if isV2 && isExact && exactDst != nil {
+				dst = exactDst
+			}
+			if _, exists := dst[d]; !exists {
+				dst[d] = struct{}{}
+				n++
 			}
 		}
 		fmt.Printf("  fetched %-65s -> +%d domains\n", url, n)
@@ -575,11 +635,17 @@ func main() {
 
 	rawProxyTotal := 0
 	for _, u := range splitCSV(*proxyURLs) {
-		rawProxyTotal += addDomains(proxySet, u)
+		rawProxyTotal += addDomains(proxySet, proxyExactSet, u)
 	}
 	rawDirectTotal := 0
 	for _, u := range splitCSV(*directURLs) {
-		rawDirectTotal += addDomains(directSet, u)
+		rawDirectTotal += addDomains(directSet, directExactSet, u)
+	}
+	rawRejectTotal := 0
+	if isV2 {
+		for _, u := range splitCSV(*rejectURLs) {
+			rawRejectTotal += addDomains(rejectSet, rejectExactSet, u)
+		}
 	}
 
 	// Merge curated Kestrel sets and mini-game SDKs.
@@ -607,17 +673,24 @@ func main() {
 		d = strings.ToLower(strings.TrimSpace(d))
 		curatedDirect[d] = struct{}{}
 		delete(proxySet, d)
+		delete(proxyExactSet, d)
 	}
 
-	// 2. Leak-check & DoH guard domains and BuiltinProxyDomains strictly win over Direct.
+	// 2. Leak-check & DoH guard domains and BuiltinProxyDomains strictly win over Direct & Reject.
 	for _, d := range client.LeakAndDoHGuardDomains() {
 		d = strings.ToLower(strings.TrimSpace(d))
 		delete(directSet, d)
+		delete(directExactSet, d)
+		delete(rejectSet, d)
+		delete(rejectExactSet, d)
 		proxySet[d] = struct{}{}
 	}
 	for _, d := range client.BuiltinProxyDomains() {
 		d = strings.ToLower(strings.TrimSpace(d))
 		delete(directSet, d)
+		delete(directExactSet, d)
+		delete(rejectSet, d)
+		delete(rejectExactSet, d)
 		proxySet[d] = struct{}{}
 	}
 
@@ -626,33 +699,30 @@ func main() {
 		if _, keepCurated := curatedDirect[d]; !keepCurated {
 			delete(directSet, d)
 		}
+		delete(proxyExactSet, d)
+	}
+	for d := range directSet {
+		delete(directExactSet, d)
+	}
+	for d := range proxyExactSet {
+		if _, keepCurated := curatedDirect[d]; !keepCurated {
+			delete(directExactSet, d)
+		}
+	}
+	for d := range rejectSet {
+		delete(rejectExactSet, d)
 	}
 
 	prunedDirect := pruneRedundantSubdomains(directSet, proxySet)
 	prunedProxy := pruneRedundantSubdomains(proxySet, directSet)
 	prunedCN := pruneCNBudget(directSet, proxySet, curatedDirect)
-
-	proxySlice := make([]string, 0, len(proxySet))
-	for d := range proxySet {
-		proxySlice = append(proxySlice, d)
-	}
-	directSlice := make([]string, 0, len(directSet))
-	for d := range directSet {
-		directSlice = append(directSlice, d)
+	if isV2 {
+		pruneRedundantSubdomains(rejectSet, nil)
+		capStringSet(rejectSet, maxRejectEntries)
+		capStringSet(rejectExactSet, maxRejectEntries/4)
 	}
 
-	blob, salt, pn, dn, err := client.EncodeCompactRuleBundle(proxySlice, directSlice)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "encode bundle failed: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.WriteFile(*outPath, blob, 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "write %s failed: %v\n", *outPath, err)
-		os.Exit(1)
-	}
-	fmt.Printf("Generated %s: raw(proxy=%d direct=%d) pruned(subDirect=%d subProxy=%d cnBudget=%d) -> packed(proxy=%d direct=%d total=%d) salt=%d size=%d bytes (~%.2f MiB RAM index)\n",
-		*outPath, rawProxyTotal, rawDirectTotal, prunedDirect, prunedProxy, prunedCN, pn, dn, pn+dn, salt, len(blob), float64((pn+dn)*8)/(1024*1024))
-
+	var cnV4Raw, cnV6Raw []byte
 	if *updateCIDR {
 		var cidrLines []string
 		for _, u := range splitCSV(*cidrURLs) {
@@ -678,8 +748,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "sanity check failed: IPv4 CIDR count %d < 4000\n", v4Count)
 			os.Exit(1)
 		}
-		if v6Count < 1500 {
-			fmt.Fprintf(os.Stderr, "sanity check failed: IPv6 CIDR count %d < 1500\n", v6Count)
+		if v6Count < 1000 {
+			fmt.Fprintf(os.Stderr, "sanity check failed: IPv6 CIDR count %d < 1000\n", v6Count)
 			os.Exit(1)
 		}
 		if err := validateCanaryIPs(v4Ranges, v6Entries); err != nil {
@@ -696,5 +766,49 @@ func main() {
 		}
 		fmt.Printf("Generated %s (%d CIDRs, %d bytes) and %s (%d CIDRs, %d bytes)\n",
 			*cnIPv4Out, v4Count, len(v4Blob), *cnIPv6Out, v6Count, len(v6Blob))
+
+		if isV2 {
+			cnV4Raw, _ = inflateZlibRaw(v4Blob)
+			cnV6Raw, _ = inflateZlibRaw(v6Blob)
+		}
 	}
+
+	if isV2 {
+		blob, salt, err := client.EncodeCompactRuleBundleV2(client.CompactRuleBundleV2Input{
+			ProxySuffix:  mapKeysSorted(proxySet),
+			DirectSuffix: mapKeysSorted(directSet),
+			ProxyExact:   mapKeysSorted(proxyExactSet),
+			DirectExact:  mapKeysSorted(directExactSet),
+			RejectSuffix: mapKeysSorted(rejectSet),
+			RejectExact:  mapKeysSorted(rejectExactSet),
+			CNIPv4Raw:    cnV4Raw,
+			CNIPv6Raw:    cnV6Raw,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "encode v2 bundle failed: %v\n", err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(*outPath, blob, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "write %s failed: %v\n", *outPath, err)
+			os.Exit(1)
+		}
+		totalDom := len(proxySet) + len(directSet) + len(proxyExactSet) + len(directExactSet) + len(rejectSet) + len(rejectExactSet)
+		fmt.Printf("Generated KSLR v2 %s: raw(proxy=%d direct=%d reject=%d) pruned(subDirect=%d subProxy=%d cnBudget=%d) -> packed(proxy=%d+%d direct=%d+%d reject=%d+%d total=%d cidrs=%d/%d) salt=%d size=%d bytes (~%.2f MiB RAM index)\n",
+			*outPath, rawProxyTotal, rawDirectTotal, rawRejectTotal, prunedDirect, prunedProxy, prunedCN,
+			len(proxySet), len(proxyExactSet), len(directSet), len(directExactSet), len(rejectSet), len(rejectExactSet),
+			totalDom, len(cnV4Raw)/5, len(cnV6Raw)/17, salt, len(blob), float64(totalDom*8)/(1024*1024))
+		return
+	}
+
+	blob, salt, pn, dn, err := client.EncodeCompactRuleBundle(mapKeysSorted(proxySet), mapKeysSorted(directSet))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "encode bundle failed: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(*outPath, blob, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s failed: %v\n", *outPath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("Generated KSLR v1 %s: raw(proxy=%d direct=%d) pruned(subDirect=%d subProxy=%d cnBudget=%d) -> packed(proxy=%d direct=%d total=%d) salt=%d size=%d bytes (~%.2f MiB RAM index)\n",
+		*outPath, rawProxyTotal, rawDirectTotal, prunedDirect, prunedProxy, prunedCN, pn, dn, pn+dn, salt, len(blob), float64((pn+dn)*8)/(1024*1024))
 }

@@ -40,6 +40,31 @@ func TestParseRuleLine(t *testing.T) {
 	}
 }
 
+func TestParseRuleLineExDistinguishesExactAndSuffix(t *testing.T) {
+	cases := []struct {
+		raw       string
+		want      string
+		wantExact bool
+		wantOK    bool
+	}{
+		{"+.microsoft.com", "microsoft.com", false, true},
+		{"domain-suffix:gifshow.com", "gifshow.com", false, true},
+		{"DOMAIN-SUFFIX,kwimgs.com,DIRECT", "kwimgs.com", false, true},
+		{"server=/v3.kwaicdn.com/114.114.114.114", "v3.kwaicdn.com", false, true},
+		{"full:download.microsoft.com", "download.microsoft.com", true, true},
+		{"DOMAIN,api.example.com,DIRECT", "api.example.com", true, true},
+		{"download.microsoft.com", "download.microsoft.com", true, true},
+		{"IP-CIDR,1.2.3.0/24,DIRECT", "", false, false},
+	}
+	for _, tc := range cases {
+		got, exact, ok := parseRuleLineEx(tc.raw)
+		if ok != tc.wantOK || got != tc.want || exact != tc.wantExact {
+			t.Fatalf("parseRuleLineEx(%q) = (%q, exact=%v, ok=%v), want (%q, exact=%v, ok=%v)",
+				tc.raw, got, exact, ok, tc.want, tc.wantExact, tc.wantOK)
+		}
+	}
+}
+
 func TestPruneRedundantSubdomainsPreservesConflicts(t *testing.T) {
 	set := map[string]struct{}{
 		"example.com":         {},

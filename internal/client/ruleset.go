@@ -7,7 +7,7 @@ import (
 )
 
 // BuiltinRuleSetVersion identifies the embedded multi-category domain & CIDR rule engine.
-const BuiltinRuleSetVersion = "v4.3-KSLR100K"
+const BuiltinRuleSetVersion = "v5.0-KSLR2-SRS"
 
 // RuleStats captures embedded rule capacities and cumulative per-action decision hits.
 type RuleStats struct {
@@ -20,8 +20,33 @@ type RuleStats struct {
 	RejectHits     uint64 `json:"reject_hits"`
 	ProxyDomains   int    `json:"proxy_domains,omitempty"`
 	DirectDomains  int    `json:"direct_domains,omitempty"`
+	RejectDomains  int    `json:"reject_domains,omitempty"`
+	RuleSets       int    `json:"rule_sets,omitempty"`
+	RuleSetEntries int    `json:"rule_set_entries,omitempty"`
+	BlockAds       bool   `json:"block_ads,omitempty"`
 	RulesSource    string `json:"rules_source,omitempty"`
 	RulesUpdatedAt int64  `json:"rules_updated_at,omitempty"`
+}
+
+// OutboundPolicy refines ActionProxy routing for multi-policy split-tunneling
+// (e.g., routing AI/streaming through residential ChainProxy while keeping bulk traffic on VPS).
+type OutboundPolicy int
+
+const (
+	OutboundDefault OutboundPolicy = iota // Follow global ChainProxy setting when ActionProxy
+	OutboundVPS                           // Explicitly route via primary VPS tunnel (skip ChainProxy)
+	OutboundChain                         // Explicitly route via configured residential ChainProxy
+)
+
+func (p OutboundPolicy) String() string {
+	switch p {
+	case OutboundVPS:
+		return "vps"
+	case OutboundChain:
+		return "chain"
+	default:
+		return "default"
+	}
 }
 
 // BuiltinProxyDomains returns curated proxy/leak-check/DoH domains preserved in every rule bundle.
@@ -60,11 +85,14 @@ func LeakAndDoHGuardDomains() []string {
 
 // CustomRule defines a user-supplied override rule loaded from rules.txt or ClientConfig.CustomRules.
 type CustomRule struct {
-	Type   string
-	Value  string
-	Action RouteAction
-	CIDR   *net.IPNet
-	Tag    string
+	Type     string
+	Value    string
+	Action   RouteAction
+	Outbound OutboundPolicy
+	CIDR     *net.IPNet
+	PortSpan portSpan
+	RuleSet  *CompiledRuleSet
+	Tag      string
 }
 
 type ruleSeed struct {
@@ -72,26 +100,47 @@ type ruleSeed struct {
 	tag    string
 }
 
-// ParseCustomRules parses Surge/Clash/Shadowrocket style lines:
+func stripRuleLineComment(raw string) string {
+	ln := strings.TrimSpace(raw)
+	if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "//") || strings.HasPrefix(ln, ";") {
+		return ""
+	}
+	if idx := strings.Index(ln, "#"); idx >= 0 {
+		ln = ln[:idx]
+	}
+	if idx := strings.Index(ln, ";"); idx >= 0 {
+		ln = ln[:idx]
+	}
+	// Only strip "//" comment when it is NOT part of a URL scheme like "https://" or "file://".
+	for off := 0; off < len(ln); {
+		idx := strings.Index(ln[off:], "//")
+		if idx < 0 {
+			break
+		}
+		abs := off + idx
+		if abs > 0 && ln[abs-1] == ':' {
+			off = abs + 2
+			continue
+		}
+		ln = ln[:abs]
+		break
+	}
+	return strings.TrimSpace(ln)
+}
+
+// ParseCustomRules parses Surge/Clash/Shadowrocket/Kestrel style lines:
 //
-//	DOMAIN,example.com,DIRECT|PROXY|REJECT
+//	DOMAIN,example.com,DIRECT|PROXY|REJECT|CHAIN|VPS
 //	DOMAIN-SUFFIX,example.org,PROXY
 //	DOMAIN-KEYWORD,ads,REJECT
 //	IP-CIDR,1.2.3.0/24,DIRECT[,no-resolve]
+//	PROCESS-NAME,WeChat.exe,DIRECT
+//	DST-PORT,8000-8100,DIRECT
+//	RULE-SET,https://.../openai.srs,CHAIN
 func ParseCustomRules(lines []string) []CustomRule {
 	var out []CustomRule
 	for _, raw := range lines {
-		ln := raw
-		if idx := strings.Index(ln, "#"); idx >= 0 {
-			ln = ln[:idx]
-		}
-		if idx := strings.Index(ln, "//"); idx >= 0 {
-			ln = ln[:idx]
-		}
-		if idx := strings.Index(ln, ";"); idx >= 0 {
-			ln = ln[:idx]
-		}
-		ln = strings.TrimSpace(ln)
+		ln := stripRuleLineComment(raw)
 		if ln == "" {
 			continue
 		}
@@ -107,11 +156,18 @@ func ParseCustomRules(lines []string) []CustomRule {
 		}
 
 		var act RouteAction
+		var outbound OutboundPolicy
 		switch actStr {
 		case "DIRECT":
 			act = ActionDirect
 		case "PROXY", "KSL", "KESTREL":
 			act = ActionProxy
+		case "CHAIN", "RESIDENTIAL":
+			act = ActionProxy
+			outbound = OutboundChain
+		case "VPS", "DIRECT-PROXY", "MAIN":
+			act = ActionProxy
+			outbound = OutboundVPS
 		case "REJECT", "BLOCK", "DROP":
 			act = ActionReject
 		default:
@@ -120,15 +176,21 @@ func ParseCustomRules(lines []string) []CustomRule {
 
 		tag := "custom:" + strings.ToLower(typ)
 		switch typ {
-		case "DOMAIN", "DOMAIN-SUFFIX":
+		case "DOMAIN", "DOMAIN-FULL":
 			v := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(val), "."), ".")
 			if v == "" {
 				continue
 			}
-			out = append(out, CustomRule{Type: typ, Value: v, Action: act, Tag: tag})
+			out = append(out, CustomRule{Type: "DOMAIN", Value: v, Action: act, Outbound: outbound, Tag: "custom:domain"})
+		case "DOMAIN-SUFFIX":
+			v := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(val), "."), ".")
+			if v == "" {
+				continue
+			}
+			out = append(out, CustomRule{Type: typ, Value: v, Action: act, Outbound: outbound, Tag: tag})
 		case "DOMAIN-KEYWORD":
 			v := strings.ToLower(val)
-			out = append(out, CustomRule{Type: typ, Value: v, Action: act, Tag: tag})
+			out = append(out, CustomRule{Type: typ, Value: v, Action: act, Outbound: outbound, Tag: tag})
 		case "IP-CIDR", "IP-CIDR6":
 			spec := val
 			if !strings.Contains(spec, "/") {
@@ -144,10 +206,53 @@ func ParseCustomRules(lines []string) []CustomRule {
 			if err != nil {
 				continue
 			}
-			out = append(out, CustomRule{Type: "IP-CIDR", Value: spec, Action: act, CIDR: ipNet, Tag: tag})
+			out = append(out, CustomRule{Type: "IP-CIDR", Value: spec, Action: act, Outbound: outbound, CIDR: ipNet, Tag: "custom:ip-cidr"})
+		case "PROCESS-NAME":
+			v := normalizeProcessRuleValue(val)
+			if v == "" {
+				continue
+			}
+			out = append(out, CustomRule{Type: "PROCESS-NAME", Value: v, Action: act, Outbound: outbound, Tag: "custom:process"})
+		case "DST-PORT":
+			sp, ok := parsePortSpan(val)
+			if !ok {
+				continue
+			}
+			out = append(out, CustomRule{Type: "DST-PORT", Value: val, Action: act, Outbound: outbound, PortSpan: sp, Tag: "custom:dst-port"})
+		case "RULE-SET":
+			out = append(out, CustomRule{
+				Type:     "RULE-SET",
+				Value:    val,
+				Action:   act,
+				Outbound: outbound,
+				Tag:      ruleSetTagLabel(val),
+			})
 		}
 	}
 	return out
+}
+
+// builtinTelegramIPv4CIDRs and builtinTelegramIPv6CIDRs cover official Telegram DC ranges
+// so raw-IP MTProto connections are classified directly as proxy:telegram without GeoIP ambiguity.
+var builtinTelegramIPv4CIDRs = []string{
+	"91.108.4.0/22",
+	"91.108.8.0/22",
+	"91.108.12.0/22",
+	"91.108.16.0/22",
+	"91.108.20.0/22",
+	"91.108.56.0/22",
+	"91.105.192.0/23",
+	"149.154.160.0/20",
+	"185.76.151.0/24",
+}
+
+var builtinTelegramIPv6CIDRs = []string{
+	"2001:67c:4e8::/48",
+	"2001:b28:f23c::/48",
+	"2001:b28:f23d::/48",
+	"2001:b28:f23f::/48",
+	"200a:a70:280::/48",
+	"2a0a:f280::/32",
 }
 
 // LoadCustomRulesFile reads and parses rules from disk (returns nil if missing/unreadable).

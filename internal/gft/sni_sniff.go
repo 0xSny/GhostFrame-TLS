@@ -89,7 +89,27 @@ func ExtractTLSClientHelloSNI(b []byte) (string, bool) {
 	if end <= 9 {
 		return "", false
 	}
-	hs := b[9:end]
+	return extractTLSClientHelloBodySNI(b[9:end])
+}
+
+// extractTLSHandshakeSNI parses a raw TLS ClientHello handshake message (without the 5-byte TLS record header),
+// as carried inside QUIC CRYPTO frames.
+func extractTLSHandshakeSNI(hsMsg []byte) (string, bool) {
+	if len(hsMsg) < 4 || hsMsg[0] != 0x01 {
+		return "", false
+	}
+	hsLen := int(uint32(hsMsg[1])<<16 | uint32(hsMsg[2])<<8 | uint32(hsMsg[3]))
+	end := len(hsMsg)
+	if 4+hsLen < end {
+		end = 4 + hsLen
+	}
+	if end <= 4 {
+		return "", false
+	}
+	return extractTLSClientHelloBodySNI(hsMsg[4:end])
+}
+
+func extractTLSClientHelloBodySNI(hs []byte) (string, bool) {
 	// ClientVersion(2) + Random(32) = 34 bytes
 	off := 34
 	if off+1 > len(hs) {
