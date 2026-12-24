@@ -29,8 +29,10 @@ const (
 	ruleBundleMagic        = "KSLR"
 	ruleBundleVersion      = uint32(1)
 	ruleBundleVersionV2    = uint32(2)
+	ruleBundleVersionV3    = uint32(3)
 	ruleBundleHeaderSize   = 32
 	ruleBundleHeaderSizeV2 = 48
+	ruleBundleHeaderSizeV3 = 64
 	maxRuleBundleBytes     = 10 << 20 // 10 MiB compressed safety cap
 	maxRuleBundleEntries   = 600000
 	maxRuleBundleCIDRs     = 100000
@@ -45,21 +47,25 @@ var (
 	embeddedBundlePtr  *CompactRuleBundle
 )
 
-// CompactRuleBundle stores sorted ascending 64-bit domain hashes (and optional KSLR v2
-// exact/reject tables plus hot-updatable CN IPv4/IPv6 ranges) with zero heap pointers.
+// CompactRuleBundle stores sorted ascending 64-bit domain hashes (and optional KSLR v2/v3
+// exact/reject/category tables plus hot-updatable CN IPv4/IPv6 ranges) with zero heap pointers.
 type CompactRuleBundle struct {
-	Version           uint32
-	Salt              uint64
-	ProxyHashes       []uint64
-	DirectHashes      []uint64
-	ProxyExactHashes  []uint64
-	DirectExactHashes []uint64
-	RejectHashes      []uint64
-	RejectExactHashes []uint64
-	CNIPv4            []ipRange
-	CNIPv6            []ipv6Span
-	Source            string // "embedded" or "local"
-	UpdatedAt         int64
+	Version               uint32
+	Salt                  uint64
+	ProxyHashes           []uint64
+	DirectHashes          []uint64
+	ProxyExactHashes      []uint64
+	DirectExactHashes     []uint64
+	RejectHashes          []uint64
+	RejectExactHashes     []uint64
+	AISuffixHashes        []uint64
+	AIExactHashes         []uint64
+	StreamingSuffixHashes []uint64
+	StreamingExactHashes  []uint64
+	CNIPv4                []ipRange
+	CNIPv6                []ipv6Span
+	Source                string // "embedded" or "local"
+	UpdatedAt             int64
 }
 
 // TotalCount returns the total number of compact domain entries (Proxy + Direct + Reject).
@@ -78,6 +84,31 @@ func (b *CompactRuleBundle) RejectCount() int {
 		return 0
 	}
 	return len(b.RejectHashes) + len(b.RejectExactHashes)
+}
+
+// MatchCategory checks whether hostLower belongs to a built-in embedded category ("AI", "STREAMING", "ADS").
+func (b *CompactRuleBundle) MatchCategory(cat, hostLower string) bool {
+	if b == nil || hostLower == "" {
+		return false
+	}
+	var exact, suffix []uint64
+	switch cat {
+	case "AI":
+		exact, suffix = b.AIExactHashes, b.AISuffixHashes
+	case "STREAMING":
+		exact, suffix = b.StreamingExactHashes, b.StreamingSuffixHashes
+	case "ADS":
+		exact, suffix = b.RejectExactHashes, b.RejectHashes
+	default:
+		return false
+	}
+	if len(exact) > 0 && containsUint64Sorted(exact, HashDomain64(hostLower, b.Salt)) {
+		return true
+	}
+	if len(suffix) > 0 && lookupHashSuffix(hostLower, suffix, b.Salt) {
+		return true
+	}
+	return false
 }
 
 // HashDomain64 hashes host (ASCII-lowercased, stripped of trailing dots) using FNV-1a 64-bit
@@ -208,23 +239,27 @@ func (b *CompactRuleBundle) MatchMostSpecificWithAds(hostLower string, blockAds 
 	return ActionProxy, false
 }
 
-// CompactRuleBundleV2Input holds normalized domain sets and optional raw CN CIDR payloads
-// for encoding a KSLR v2 bundle.
+// CompactRuleBundleV2Input holds normalized domain sets, embedded category sets (AI/Streaming),
+// and optional raw CN CIDR payloads for encoding a KSLR v2/v3 bundle.
 type CompactRuleBundleV2Input struct {
-	ProxySuffix  []string
-	DirectSuffix []string
-	ProxyExact   []string
-	DirectExact  []string
-	RejectSuffix []string
-	RejectExact  []string
+	ProxySuffix     []string
+	DirectSuffix    []string
+	ProxyExact      []string
+	DirectExact     []string
+	RejectSuffix    []string
+	RejectExact     []string
+	AISuffix        []string
+	AIExact         []string
+	StreamingSuffix []string
+	StreamingExact  []string
 	// CNIPv4Raw holds packed 5-byte records (4B big-endian IPv4 + 1B prefixLen).
 	CNIPv4Raw []byte
 	// CNIPv6Raw holds packed 17-byte records (16B IPv6 + 1B prefixLen).
 	CNIPv6Raw []byte
 }
 
-// EncodeCompactRuleBundleV2 encodes suffix, exact, reject hash tables and optional CN IPv4/IPv6
-// CIDR tables into a zlib-compressed KSLR v2 bundle with a collision-free 64-bit salt.
+// EncodeCompactRuleBundleV2 encodes suffix, exact, reject, category (AI/Streaming) hash tables and
+// optional CN IPv4/IPv6 CIDR tables into a zlib-compressed KSLR v2/v3 bundle with a collision-free 64-bit salt.
 func EncodeCompactRuleBundleV2(in CompactRuleBundleV2Input) ([]byte, uint64, error) {
 	if len(in.CNIPv4Raw)%5 != 0 {
 		return nil, 0, errors.New("rules: CNIPv4Raw must be a multiple of 5 bytes")
@@ -239,10 +274,14 @@ func EncodeCompactRuleBundleV2(in CompactRuleBundleV2Input) ([]byte, uint64, err
 	dEx := subtractDomainSlice(normalizeDomainSlice(in.DirectExact), pEx)
 	rSuf := normalizeDomainSlice(in.RejectSuffix)
 	rEx := normalizeDomainSlice(in.RejectExact)
+	aiSuf := normalizeDomainSlice(in.AISuffix)
+	aiEx := normalizeDomainSlice(in.AIExact)
+	stSuf := normalizeDomainSlice(in.StreamingSuffix)
+	stEx := normalizeDomainSlice(in.StreamingExact)
 
 	// Collect all distinct strings across every table so a single collision-free salt covers all of them.
-	allSet := make(map[string]struct{}, len(pSuf)+len(dSuf)+len(pEx)+len(dEx)+len(rSuf)+len(rEx))
-	for _, list := range [][]string{pSuf, dSuf, pEx, dEx, rSuf, rEx} {
+	allSet := make(map[string]struct{}, len(pSuf)+len(dSuf)+len(pEx)+len(dEx)+len(rSuf)+len(rEx)+len(aiSuf)+len(aiEx)+len(stSuf)+len(stEx))
+	for _, list := range [][]string{pSuf, dSuf, pEx, dEx, rSuf, rEx, aiSuf, aiEx, stSuf, stEx} {
 		for _, d := range list {
 			allSet[d] = struct{}{}
 		}
@@ -268,7 +307,7 @@ func EncodeCompactRuleBundleV2(in CompactRuleBundleV2Input) ([]byte, uint64, err
 		}
 	}
 	if !foundSalt {
-		return nil, 0, errors.New("rules: failed to find collision-free 64-bit salt for v2 bundle")
+		return nil, 0, errors.New("rules: failed to find collision-free 64-bit salt for v2/v3 bundle")
 	}
 
 	hashList := func(list []string) []uint64 {
@@ -286,18 +325,29 @@ func EncodeCompactRuleBundleV2(in CompactRuleBundleV2Input) ([]byte, uint64, err
 	dExH := hashList(dEx)
 	rSufH := hashList(rSuf)
 	rExH := hashList(rEx)
+	aiSufH := hashList(aiSuf)
+	aiExH := hashList(aiEx)
+	stSufH := hashList(stSuf)
+	stExH := hashList(stEx)
 
 	v4Count := len(in.CNIPv4Raw) / 5
 	v6Count := len(in.CNIPv6Raw) / 17
+	hasV3Categories := len(aiSufH) > 0 || len(aiExH) > 0 || len(stSufH) > 0 || len(stExH) > 0
 
 	var out bytes.Buffer
 	zw, err := zlib.NewWriterLevel(&out, zlib.BestCompression)
 	if err != nil {
 		return nil, 0, err
 	}
-	var hdr [ruleBundleHeaderSizeV2]byte
+	var hdr [ruleBundleHeaderSizeV3]byte
 	copy(hdr[0:4], ruleBundleMagic)
-	binary.LittleEndian.PutUint32(hdr[4:8], ruleBundleVersionV2)
+	hdrLen := ruleBundleHeaderSizeV2
+	if hasV3Categories {
+		binary.LittleEndian.PutUint32(hdr[4:8], ruleBundleVersionV3)
+		hdrLen = ruleBundleHeaderSizeV3
+	} else {
+		binary.LittleEndian.PutUint32(hdr[4:8], ruleBundleVersionV2)
+	}
 	binary.LittleEndian.PutUint64(hdr[8:16], salt)
 	binary.LittleEndian.PutUint32(hdr[16:20], uint32(len(pSufH)))
 	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(dSufH)))
@@ -307,12 +357,20 @@ func EncodeCompactRuleBundleV2(in CompactRuleBundleV2Input) ([]byte, uint64, err
 	binary.LittleEndian.PutUint32(hdr[36:40], uint32(len(rExH)))
 	binary.LittleEndian.PutUint32(hdr[40:44], uint32(v4Count))
 	binary.LittleEndian.PutUint32(hdr[44:48], uint32(v6Count))
+	binary.LittleEndian.PutUint32(hdr[48:52], uint32(len(aiSufH)))
+	binary.LittleEndian.PutUint32(hdr[52:56], uint32(len(aiExH)))
+	binary.LittleEndian.PutUint32(hdr[56:60], uint32(len(stSufH)))
+	binary.LittleEndian.PutUint32(hdr[60:64], uint32(len(stExH)))
 
-	if _, err := zw.Write(hdr[:]); err != nil {
+	if _, err := zw.Write(hdr[:hdrLen]); err != nil {
 		_ = zw.Close()
 		return nil, 0, err
 	}
-	for _, sl := range [][]uint64{pSufH, dSufH, pExH, dExH, rSufH, rExH} {
+	slicesToWrite := [][]uint64{pSufH, dSufH, pExH, dExH, rSufH, rExH}
+	if hasV3Categories {
+		slicesToWrite = append(slicesToWrite, aiSufH, aiExH, stSufH, stExH)
+	}
+	for _, sl := range slicesToWrite {
 		if err := writeUint64SliceLE(zw, sl); err != nil {
 			_ = zw.Close()
 			return nil, 0, err
@@ -533,12 +591,13 @@ func DecodeCompactRuleBundle(zlibData []byte, source string, updatedAt int64) (*
 	directN := int(binary.LittleEndian.Uint32(hdr[20:24]))
 
 	var proxyExactN, directExactN, rejectN, rejectExactN, cnV4N, cnV6N int
+	var aiSufN, aiExN, stSufN, stExN int
 	switch ver {
 	case ruleBundleVersion:
 		if proxyN < 0 || directN < 0 || proxyN+directN > maxRuleBundleEntries {
 			return nil, errors.New("rules: entry count out of bounds")
 		}
-	case ruleBundleVersionV2:
+	case ruleBundleVersionV2, ruleBundleVersionV3:
 		var ext [ruleBundleHeaderSizeV2 - ruleBundleHeaderSize]byte
 		if _, err := io.ReadFull(zr, ext[:]); err != nil {
 			return nil, fmt.Errorf("rules: v2 extended header read failed: %w", err)
@@ -549,10 +608,21 @@ func DecodeCompactRuleBundle(zlibData []byte, source string, updatedAt int64) (*
 		rejectExactN = int(binary.LittleEndian.Uint32(ext[4:8]))
 		cnV4N = int(binary.LittleEndian.Uint32(ext[8:12]))
 		cnV6N = int(binary.LittleEndian.Uint32(ext[12:16]))
-		totalDom := proxyN + directN + proxyExactN + directExactN + rejectN + rejectExactN
+		if ver == ruleBundleVersionV3 {
+			var ext3 [ruleBundleHeaderSizeV3 - ruleBundleHeaderSizeV2]byte
+			if _, err := io.ReadFull(zr, ext3[:]); err != nil {
+				return nil, fmt.Errorf("rules: v3 extended header read failed: %w", err)
+			}
+			aiSufN = int(binary.LittleEndian.Uint32(ext3[0:4]))
+			aiExN = int(binary.LittleEndian.Uint32(ext3[4:8]))
+			stSufN = int(binary.LittleEndian.Uint32(ext3[8:12]))
+			stExN = int(binary.LittleEndian.Uint32(ext3[12:16]))
+		}
+		totalDom := proxyN + directN + proxyExactN + directExactN + rejectN + rejectExactN + aiSufN + aiExN + stSufN + stExN
 		if proxyN < 0 || directN < 0 || proxyExactN < 0 || directExactN < 0 || rejectN < 0 || rejectExactN < 0 ||
+			aiSufN < 0 || aiExN < 0 || stSufN < 0 || stExN < 0 ||
 			totalDom > maxRuleBundleEntries || cnV4N < 0 || cnV6N < 0 || cnV4N+cnV6N > maxRuleBundleCIDRs {
-			return nil, errors.New("rules: v2 entry count out of bounds")
+			return nil, errors.New("rules: v2/v3 entry count out of bounds")
 		}
 	default:
 		return nil, fmt.Errorf("rules: unsupported bundle version %d", ver)
@@ -596,6 +666,22 @@ func DecodeCompactRuleBundle(zlibData []byte, source string, updatedAt int64) (*
 	if err != nil {
 		return nil, err
 	}
+	aiSuf, err := readSorted(aiSufN, "ai_suffix")
+	if err != nil {
+		return nil, err
+	}
+	aiEx, err := readSorted(aiExN, "ai_exact")
+	if err != nil {
+		return nil, err
+	}
+	stSuf, err := readSorted(stSufN, "streaming_suffix")
+	if err != nil {
+		return nil, err
+	}
+	stEx, err := readSorted(stExN, "streaming_exact")
+	if err != nil {
+		return nil, err
+	}
 
 	var cnV4 []ipRange
 	if cnV4N > 0 {
@@ -620,18 +706,22 @@ func DecodeCompactRuleBundle(zlibData []byte, source string, updatedAt int64) (*
 	}
 
 	return &CompactRuleBundle{
-		Version:           ver,
-		Salt:              salt,
-		ProxyHashes:       pHashes,
-		DirectHashes:      dHashes,
-		ProxyExactHashes:  pExact,
-		DirectExactHashes: dExact,
-		RejectHashes:      rHashes,
-		RejectExactHashes: rExact,
-		CNIPv4:            cnV4,
-		CNIPv6:            cnV6,
-		Source:            source,
-		UpdatedAt:         updatedAt,
+		Version:               ver,
+		Salt:                  salt,
+		ProxyHashes:           pHashes,
+		DirectHashes:          dHashes,
+		ProxyExactHashes:      pExact,
+		DirectExactHashes:     dExact,
+		RejectHashes:          rHashes,
+		RejectExactHashes:     rExact,
+		AISuffixHashes:        aiSuf,
+		AIExactHashes:         aiEx,
+		StreamingSuffixHashes: stSuf,
+		StreamingExactHashes:  stEx,
+		CNIPv4:                cnV4,
+		CNIPv6:                cnV6,
+		Source:                source,
+		UpdatedAt:             updatedAt,
 	}, nil
 }
 

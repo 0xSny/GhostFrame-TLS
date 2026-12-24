@@ -585,9 +585,66 @@ func (r *Router) matchCustomRule(hostLower string, ip net.IP, port uint16, procL
 			if rule.RuleSet != nil && rule.RuleSet.Match(hostLower, ip, port, procLower) {
 				return rule, true
 			}
+		case "CATEGORY":
+			if r.matchEmbeddedCategory(rule.Value, hostLower, ip) {
+				return rule, true
+			}
 		}
 	}
 	return CustomRule{}, false
+}
+
+func (r *Router) matchEmbeddedCategory(cat, hostLower string, ip net.IP) bool {
+	b := r.compact.Load()
+	switch cat {
+	case "AI":
+		if tag, ok := lookupSuffixMap(hostLower, r.proxySuffixMap); ok && tag == "proxy:ai" {
+			return true
+		}
+		return b != nil && b.MatchCategory("AI", hostLower)
+	case "STREAMING":
+		if tag, ok := lookupSuffixMap(hostLower, r.proxySuffixMap); ok && tag == "proxy:streaming" {
+			return true
+		}
+		return b != nil && b.MatchCategory("STREAMING", hostLower)
+	case "ADS":
+		return b != nil && b.MatchCategory("ADS", hostLower)
+	case "TELEGRAM":
+		if ip != nil && r.isTelegramIP(ip) {
+			return true
+		}
+		for _, sfx := range []string{"telegram.org", "t.me", "telegra.ph", "tdesktop.com", "telegram.me", "telesco.pe"} {
+			if hostLower == sfx || strings.HasSuffix(hostLower, "."+sfx) {
+				return true
+			}
+		}
+		return false
+	case "LAN":
+		if ip != nil && isLANIP(ip) {
+			return true
+		}
+		_, ok := lookupSuffixMap(hostLower, r.lanSuffixMap)
+		return ok
+	case "CN":
+		if ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				return !isLANIP(ip4) && r.isDirectIPv4(ip4)
+			}
+			return !isLANIP(ip) && r.isDirectIPv6(ip)
+		}
+		if hostLower != "" {
+			if _, ok := lookupSuffixMap(hostLower, r.directSuffixMap); ok {
+				return true
+			}
+			if b != nil {
+				if act, ok := b.MatchMostSpecific(hostLower); ok && act == ActionDirect {
+					return true
+				}
+			}
+			return strings.HasSuffix(hostLower, ".cn")
+		}
+	}
+	return false
 }
 
 // RecordDecision increments rule hit counters and returns (act, reason).

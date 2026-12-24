@@ -7,7 +7,7 @@ import (
 )
 
 // BuiltinRuleSetVersion identifies the embedded multi-category domain & CIDR rule engine.
-const BuiltinRuleSetVersion = "v5.0-KSLR2-SRS"
+const BuiltinRuleSetVersion = "v5.0-KSLR3"
 
 // RuleStats captures embedded rule capacities and cumulative per-action decision hits.
 type RuleStats struct {
@@ -54,6 +54,17 @@ func BuiltinProxyDomains() []string {
 	out := make([]string, len(builtinProxyRules))
 	for i, seed := range builtinProxyRules {
 		out[i] = seed.domain
+	}
+	return out
+}
+
+// BuiltinProxyDomainsByTag returns curated proxy domains matching tag (e.g. "proxy:ai", "proxy:streaming").
+func BuiltinProxyDomainsByTag(tag string) []string {
+	var out []string
+	for _, seed := range builtinProxyRules {
+		if seed.tag == tag {
+			out = append(out, seed.domain)
+		}
 	}
 	return out
 }
@@ -227,6 +238,18 @@ func ParseCustomRules(lines []string) []CustomRule {
 				Outbound: outbound,
 				Tag:      ruleSetTagLabel(val),
 			})
+		case "CATEGORY":
+			cat := strings.ToUpper(strings.TrimSpace(val))
+			switch cat {
+			case "AI", "STREAMING", "ADS", "TELEGRAM", "CN", "LAN":
+				out = append(out, CustomRule{
+					Type:     "CATEGORY",
+					Value:    cat,
+					Action:   act,
+					Outbound: outbound,
+					Tag:      "category:" + strings.ToLower(cat),
+				})
+			}
 		}
 	}
 	return out

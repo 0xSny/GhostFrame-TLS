@@ -3,18 +3,21 @@ package client
 import (
 	"bufio"
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,13 +26,19 @@ const (
 	maxRuleSetBytes       = 16 << 20 // 16 MiB safety cap per external rule-set
 	ruleSetCacheDirName   = "rulesets"
 	ruleSetStaleThreshold = 24 * time.Hour
+
+	kslsMagic      = "KSLS"
+	kslsVersion    = uint32(1)
+	kslsHeaderSize = 36
+	kslsMaxEntries = 500000
+	kslsMaxCIDRs   = 100000
 )
 
-// CompiledRuleSet is an immutable, pointer-light rule-set index compiled from either a
-// sing-box binary .srs file or a Surge/Clash/Shadowrocket/dnsmasq/hosts/AdGuard text list.
+// CompiledRuleSet is Kestrel's native zero-pointer rule-set index compiled from either a
+// Kestrel binary .kslr (KSLS) package or a plain Kestrel domain/CIDR/rule text file.
 type CompiledRuleSet struct {
 	Source       string
-	Format       string // "srs" | "text"
+	Format       string // "ksls" | "text"
 	EntryCount   int
 	UpdatedAt    int64
 	salt         uint64
@@ -40,20 +49,33 @@ type CompiledRuleSet struct {
 	v6Spans      []ipv6Span
 	ports        []portSpan
 	processNames map[string]struct{}
-	srsRules     []srsCompiledRule
+}
+
+// IsKSLSBinary reports whether raw starts with Kestrel's native single-set magic "KSLS" (zlib-wrapped).
+func IsKSLSBinary(raw []byte) bool {
+	if len(raw) < 6 {
+		return false
+	}
+	// Check raw header or zlib magic header (0x78)
+	if string(raw[:4]) == kslsMagic {
+		return true
+	}
+	if raw[0] == 0x78 {
+		zr, err := zlib.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return false
+		}
+		defer zr.Close()
+		var magic [4]byte
+		_, err = io.ReadFull(zr, magic[:])
+		return err == nil && string(magic[:]) == kslsMagic
+	}
+	return false
 }
 
 // Match evaluates whether the target metadata hits any entry in this compiled rule-set.
 func (s *CompiledRuleSet) Match(hostLower string, ip net.IP, port uint16, procLower string) bool {
 	if s == nil {
-		return false
-	}
-	if len(s.srsRules) > 0 {
-		for i := range s.srsRules {
-			if s.srsRules[i].match(hostLower, ip, port, procLower) {
-				return true
-			}
-		}
 		return false
 	}
 	if hostLower != "" {
@@ -89,8 +111,210 @@ func (s *CompiledRuleSet) Match(hostLower string, ip net.IP, port uint16, procLo
 	return false
 }
 
-// CompileRuleSetBytes auto-detects sing-box .srs binary or text rule-sets (Surge/Clash/Shadowrocket
-// .list, Clash payload YAML, dnsmasq, hosts, AdGuard ||domain^) and compiles them into a fast index.
+// KSLSRuleSetInput describes normalized entries to pack into a native Kestrel KSLS binary (.kslr).
+type KSLSRuleSetInput struct {
+	ExactDomains  []string
+	SuffixDomains []string
+	IPv4CIDRs     []string
+	IPv6CIDRs     []string
+}
+
+// EncodeKSLSRuleSet encodes domains and CIDRs into Kestrel's native zlib-compressed KSLS binary format.
+func EncodeKSLSRuleSet(in KSLSRuleSetInput) ([]byte, error) {
+	exClean := normalizeDomainSlice(in.ExactDomains)
+	sufClean := normalizeDomainSlice(in.SuffixDomains)
+
+	allSet := make(map[string]struct{}, len(exClean)+len(sufClean))
+	for _, d := range exClean {
+		allSet[d] = struct{}{}
+	}
+	for _, d := range sufClean {
+		allSet[d] = struct{}{}
+	}
+	allList := make([]string, 0, len(allSet))
+	for d := range allSet {
+		allList = append(allList, d)
+	}
+
+	var salt uint64
+	foundSalt := false
+	allHashes := make([]uint64, len(allList))
+	for attempt := 0; attempt < 64; attempt++ {
+		s := uint64(attempt)
+		for i, d := range allList {
+			allHashes[i] = HashDomain64(d, s)
+		}
+		sort.Slice(allHashes, func(i, j int) bool { return allHashes[i] < allHashes[j] })
+		if !hasDuplicateUint64(allHashes) {
+			salt = s
+			foundSalt = true
+			break
+		}
+	}
+	if !foundSalt {
+		return nil, errors.New("ksls: failed to find collision-free 64-bit salt")
+	}
+
+	exHashes := hashSliceSorted(exClean, salt)
+	sufHashes := hashSliceSorted(sufClean, salt)
+
+	v4Ranges := buildStaticIPv4Ranges(in.IPv4CIDRs)
+	v6Spans := buildStaticIPv6Spans(in.IPv6CIDRs)
+
+	var out bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&out, zlib.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	var hdr [kslsHeaderSize]byte
+	copy(hdr[0:4], kslsMagic)
+	binary.LittleEndian.PutUint32(hdr[4:8], kslsVersion)
+	binary.LittleEndian.PutUint64(hdr[8:16], salt)
+	binary.LittleEndian.PutUint32(hdr[16:20], uint32(len(exHashes)))
+	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(sufHashes)))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(len(v4Ranges)))
+	binary.LittleEndian.PutUint32(hdr[28:32], uint32(len(v6Spans)))
+
+	if _, err := zw.Write(hdr[:]); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := writeUint64SliceLE(zw, exHashes); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := writeUint64SliceLE(zw, sufHashes); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	var r4 [8]byte
+	for _, r := range v4Ranges {
+		binary.LittleEndian.PutUint32(r4[0:4], r.lo)
+		binary.LittleEndian.PutUint32(r4[4:8], r.hi)
+		if _, err := zw.Write(r4[:]); err != nil {
+			_ = zw.Close()
+			return nil, err
+		}
+	}
+	var r6 [32]byte
+	for _, sp := range v6Spans {
+		binary.LittleEndian.PutUint64(r6[0:8], sp.loHi)
+		binary.LittleEndian.PutUint64(r6[8:16], sp.loLo)
+		binary.LittleEndian.PutUint64(r6[16:24], sp.hiHi)
+		binary.LittleEndian.PutUint64(r6[24:32], sp.hiLo)
+		if _, err := zw.Write(r6[:]); err != nil {
+			_ = zw.Close()
+			return nil, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// DecodeKSLSRuleSet decodes a zlib-compressed Kestrel KSLS binary rule-set.
+func DecodeKSLSRuleSet(source string, raw []byte, updatedAt int64) (*CompiledRuleSet, error) {
+	if len(raw) == 0 || len(raw) > maxRuleSetBytes {
+		return nil, errors.New("ksls: invalid size")
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("ksls: zlib open failed: %w", err)
+	}
+	defer zr.Close()
+
+	var hdr [kslsHeaderSize]byte
+	if _, err := io.ReadFull(zr, hdr[:]); err != nil {
+		return nil, fmt.Errorf("ksls: header read failed: %w", err)
+	}
+	if string(hdr[0:4]) != kslsMagic {
+		return nil, errors.New("ksls: invalid magic")
+	}
+	ver := binary.LittleEndian.Uint32(hdr[4:8])
+	if ver != kslsVersion {
+		return nil, fmt.Errorf("ksls: unsupported version %d", ver)
+	}
+	salt := binary.LittleEndian.Uint64(hdr[8:16])
+	exN := int(binary.LittleEndian.Uint32(hdr[16:20]))
+	sufN := int(binary.LittleEndian.Uint32(hdr[20:24]))
+	v4N := int(binary.LittleEndian.Uint32(hdr[24:28]))
+	v6N := int(binary.LittleEndian.Uint32(hdr[28:32]))
+	if exN < 0 || sufN < 0 || exN+sufN > kslsMaxEntries || v4N < 0 || v6N < 0 || v4N+v6N > kslsMaxCIDRs {
+		return nil, errors.New("ksls: entry count out of bounds")
+	}
+
+	var exH, sufH []uint64
+	if exN > 0 {
+		if exH, err = readUint64SliceLE(zr, exN); err != nil {
+			return nil, err
+		}
+		if !sort.SliceIsSorted(exH, func(i, j int) bool { return exH[i] < exH[j] }) {
+			return nil, errors.New("ksls: unsorted exact hash table")
+		}
+	}
+	if sufN > 0 {
+		if sufH, err = readUint64SliceLE(zr, sufN); err != nil {
+			return nil, err
+		}
+		if !sort.SliceIsSorted(sufH, func(i, j int) bool { return sufH[i] < sufH[j] }) {
+			return nil, errors.New("ksls: unsorted suffix hash table")
+		}
+	}
+
+	var v4 []ipRange
+	if v4N > 0 {
+		v4 = make([]ipRange, v4N)
+		var r4 [8]byte
+		for i := 0; i < v4N; i++ {
+			if _, err := io.ReadFull(zr, r4[:]); err != nil {
+				return nil, err
+			}
+			v4[i] = ipRange{
+				lo: binary.LittleEndian.Uint32(r4[0:4]),
+				hi: binary.LittleEndian.Uint32(r4[4:8]),
+			}
+		}
+		v4 = mergeIPRanges(v4)
+	}
+
+	var v6 []ipv6Span
+	if v6N > 0 {
+		v6 = make([]ipv6Span, v6N)
+		var r6 [32]byte
+		for i := 0; i < v6N; i++ {
+			if _, err := io.ReadFull(zr, r6[:]); err != nil {
+				return nil, err
+			}
+			v6[i] = ipv6Span{
+				loHi: binary.LittleEndian.Uint64(r6[0:8]),
+				loLo: binary.LittleEndian.Uint64(r6[8:16]),
+				hiHi: binary.LittleEndian.Uint64(r6[16:24]),
+				hiLo: binary.LittleEndian.Uint64(r6[24:32]),
+			}
+		}
+		v6 = mergeIPv6Spans(v6)
+	}
+
+	total := len(exH) + len(sufH) + len(v4) + len(v6)
+	if total == 0 {
+		return nil, errors.New("ksls: empty rule-set")
+	}
+	return &CompiledRuleSet{
+		Source:       source,
+		Format:       "ksls",
+		EntryCount:   total,
+		UpdatedAt:    updatedAt,
+		salt:         salt,
+		exactHashes:  exH,
+		suffixHashes: sufH,
+		v4Ranges:     v4,
+		v6Spans:      v6,
+	}, nil
+}
+
+// CompileRuleSetBytes compiles either a native Kestrel KSLS binary (.kslr) package or a plain
+// Kestrel text list (domains, CIDRs, or DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/DST-PORT/PROCESS-NAME lines).
 func CompileRuleSetBytes(source string, raw []byte, updatedAt int64) (*CompiledRuleSet, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("rule-set: empty content")
@@ -98,25 +322,15 @@ func CompileRuleSetBytes(source string, raw []byte, updatedAt int64) (*CompiledR
 	if len(raw) > maxRuleSetBytes {
 		return nil, fmt.Errorf("rule-set: size %d exceeds %d limit", len(raw), maxRuleSetBytes)
 	}
-	if IsSRSBinary(raw) {
-		rules, count, err := decodeSRSRuleSet(raw)
-		if err != nil {
-			return nil, err
-		}
-		return &CompiledRuleSet{
-			Source:     source,
-			Format:     "srs",
-			EntryCount: count,
-			UpdatedAt:  updatedAt,
-			srsRules:   rules,
-		}, nil
+	if IsKSLSBinary(raw) {
+		return DecodeKSLSRuleSet(source, raw, updatedAt)
 	}
-	return compileTextRuleSet(source, raw, updatedAt)
+	return compileNativeTextRuleSet(source, raw, updatedAt)
 }
 
-func compileTextRuleSet(source string, raw []byte, updatedAt int64) (*CompiledRuleSet, error) {
-	exactSet := make(map[string]struct{}, 256)
-	suffixSet := make(map[string]struct{}, 1024)
+func compileNativeTextRuleSet(source string, raw []byte, updatedAt int64) (*CompiledRuleSet, error) {
+	exactSet := make(map[string]struct{}, 128)
+	suffixSet := make(map[string]struct{}, 512)
 	kwSet := make(map[string]struct{})
 	var v4 []ipRange
 	var v6 []ipv6Span
@@ -174,82 +388,31 @@ func compileTextRuleSet(source string, raw []byte, updatedAt int64) (*CompiledRu
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		ln := strings.TrimSpace(sc.Text())
-		if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "//") || strings.HasPrefix(ln, ";") || strings.HasPrefix(ln, "!") {
-			continue
-		}
-		if strings.EqualFold(ln, "payload:") || strings.HasPrefix(ln, "[") {
-			continue
-		}
-		// Strip inline comments outside URLs/regexes
-		if idx := strings.Index(ln, " #"); idx >= 0 {
-			ln = strings.TrimSpace(ln[:idx])
-		}
-		// Strip YAML list prefix "- 'foo'" / "- foo"
-		if strings.HasPrefix(ln, "- ") {
-			ln = strings.TrimSpace(ln[2:])
-		}
-		ln = strings.Trim(ln, "'\"")
+		ln := stripRuleLineComment(sc.Text())
 		if ln == "" {
 			continue
 		}
 
-		// 1. dnsmasq: server=/example.com/114.114.114.114 or address=/example.com/0.0.0.0
-		if strings.HasPrefix(ln, "server=/") || strings.HasPrefix(ln, "address=/") {
-			parts := strings.Split(ln, "/")
-			if len(parts) >= 3 {
-				if d, ok := cleanRuleDomain(parts[1]); ok {
-					suffixSet[d] = struct{}{}
-				}
-			}
-			continue
-		}
-
-		// 2. AdGuard / ABP style: ||example.com^
-		if strings.HasPrefix(ln, "||") {
-			rest := strings.TrimPrefix(ln, "||")
-			if caret := strings.IndexByte(rest, '^'); caret > 0 {
-				rest = rest[:caret]
-			}
-			if !strings.ContainsAny(rest, "/*$?=") {
-				if d, ok := cleanRuleDomain(rest); ok {
-					suffixSet[d] = struct{}{}
-				}
-			}
-			continue
-		}
-
-		// 3. hosts format: 0.0.0.0 ad.example.com / 127.0.0.1 ad.example.com
-		if strings.HasPrefix(ln, "0.0.0.0 ") || strings.HasPrefix(ln, "127.0.0.1 ") || strings.HasPrefix(ln, ":: ") || strings.HasPrefix(ln, "::1 ") {
-			fields := strings.Fields(ln)
-			for _, f := range fields[1:] {
-				if d, ok := cleanRuleDomain(f); ok && d != "localhost" {
-					exactSet[d] = struct{}{}
-				}
-			}
-			continue
-		}
-
-		// 4. Surge / Clash / Quantumult X classical CSV line: TYPE,VALUE[,...]
+		// Native Kestrel CSV rule line: TYPE,VALUE[,...]
 		if strings.Contains(ln, ",") {
 			parts := strings.Split(ln, ",")
 			if len(parts) >= 2 {
 				typ := strings.ToUpper(strings.TrimSpace(parts[0]))
 				val := strings.TrimSpace(parts[1])
 				switch typ {
-				case "DOMAIN", "HOST", "DOMAIN-FULL":
+				case "DOMAIN", "DOMAIN-FULL":
 					if d, ok := cleanRuleDomain(val); ok {
 						exactSet[d] = struct{}{}
 					}
-				case "DOMAIN-SUFFIX", "HOST-SUFFIX":
+				case "DOMAIN-SUFFIX":
 					if d, ok := cleanRuleDomain(val); ok {
 						suffixSet[d] = struct{}{}
 					}
-				case "DOMAIN-KEYWORD", "HOST-KEYWORD":
+				case "DOMAIN-KEYWORD":
 					if kw := strings.ToLower(val); kw != "" {
 						kwSet[kw] = struct{}{}
 					}
-				case "IP-CIDR", "IP-CIDR6", "IP6-CIDR":
+				case "IP-CIDR", "IP-CIDR6":
 					addCIDR(val)
 				case "DST-PORT":
 					if sp, ok := parsePortSpan(val); ok {
@@ -267,61 +430,24 @@ func compileTextRuleSet(source string, raw []byte, updatedAt int64) (*CompiledRu
 			continue
 		}
 
-		// 5. v2ray / MetaCubeX geosite prefixed line: full:a.b.com / domain:b.com / keyword:foo
-		if idx := strings.IndexByte(ln, ':'); idx > 0 && !strings.Contains(ln, "/") {
-			prefix := strings.ToLower(strings.TrimSpace(ln[:idx]))
-			val := strings.TrimSpace(ln[idx+1:])
-			switch prefix {
-			case "full":
-				if d, ok := cleanRuleDomain(val); ok {
-					exactSet[d] = struct{}{}
-				}
-				continue
-			case "domain", "domain-suffix":
-				if d, ok := cleanRuleDomain(val); ok {
-					suffixSet[d] = struct{}{}
-				}
-				continue
-			case "keyword":
-				if kw := strings.ToLower(val); kw != "" {
-					kwSet[kw] = struct{}{}
-				}
-				continue
-			case "regexp":
-				continue
-			}
-		}
-
-		// 6. Bare CIDR / IP line (e.g., geoip/cn.list or Clash ipcidr behavior)
+		// Bare CIDR / IP line
 		if strings.Contains(ln, "/") || net.ParseIP(ln) != nil {
 			addCIDR(ln)
 			continue
 		}
 
-		// 7. Bare domain / Clash domain behavior: +.example.com / .example.com / example.com
-		if strings.HasPrefix(ln, "+.") || strings.HasPrefix(ln, "*.") || strings.HasPrefix(ln, ".") {
-			if d, ok := cleanRuleDomain(ln); ok {
-				suffixSet[d] = struct{}{}
+		// Bare domain line (".example.com" / "+.example.com" / "example.com" -> suffix; "full:a.b.com" -> exact)
+		if strings.HasPrefix(strings.ToLower(ln), "full:") {
+			if d, ok := cleanRuleDomain(ln[5:]); ok {
+				exactSet[d] = struct{}{}
 			}
-		} else if d, ok := cleanRuleDomain(ln); ok {
-			// In Clash domain-behavior lists & MetaCubeX .list, bare domains are exact matches unless prefixed with +.
-			// Wait: Loyalsoldier/MetaCubeX bare lines without +. are exact in Clash domain-set, while plain domain lists
-			// often omit +.; treat bare domains in pure domain files as suffix ONLY when they are 2-label registrable?
-			// Standard Clash/geosite convention: bare "example.com" in .list matches exact (or suffix if +.example.com).
-			// However, many community plain lists (like dnsmasq/plain lists) list bare "openai.com" expecting suffix match.
-			// Putting bare domains in exactSet if "+." is used elsewhere in the same file, else suffixSet!
-			exactSet[d] = struct{}{}
+			continue
+		}
+		if d, ok := cleanRuleDomain(ln); ok {
+			suffixSet[d] = struct{}{}
 		}
 	}
 
-	// Heuristic: if a plain text file contained zero "+." / "." suffix prefixes and zero CSV/v2ray prefixes,
-	// bare domain lines (e.g. a plain domain list) are treated as suffix rules so "openai.com" covers "api.openai.com".
-	if len(suffixSet) == 0 && len(exactSet) > 0 && !bytes.Contains(raw, []byte("+.")) && !bytes.Contains(raw, []byte("DOMAIN,")) && !bytes.Contains(raw, []byte("full:")) {
-		suffixSet = exactSet
-		exactSet = nil
-	}
-
-	// Build collision-free sorted uint64 hash slices.
 	const salt = uint64(0x9e3779b97f4a7c15)
 	exactHashes := hashDomainSetSorted(exactSet, salt)
 	suffixHashes := hashDomainSetSorted(suffixSet, salt)
@@ -370,6 +496,18 @@ func cleanRuleDomain(raw string) (string, bool) {
 	return d, true
 }
 
+func hashSliceSorted(list []string, salt uint64) []uint64 {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]uint64, len(list))
+	for i, d := range list {
+		out[i] = HashDomain64(d, salt)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 func hashDomainSetSorted(set map[string]struct{}, salt uint64) []uint64 {
 	if len(set) == 0 {
 		return nil
@@ -379,7 +517,6 @@ func hashDomainSetSorted(set map[string]struct{}, salt uint64) []uint64 {
 		out = append(out, HashDomain64(d, salt))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	// Deduplicate in-place
 	n := 0
 	for _, h := range out {
 		if n == 0 || out[n-1] != h {
@@ -448,7 +585,6 @@ func loadLocalOrCachedRuleSet(dataDir, cfgDir, src string) (*CompiledRuleSet, bo
 		return cs, !stale
 	}
 
-	// Local file path: supports "local:/path", "file:///path", relative to cfgDir, or absolute path.
 	localPath := trimmed
 	if strings.HasPrefix(strings.ToLower(localPath), "local:") {
 		localPath = strings.TrimSpace(localPath[6:])
@@ -589,4 +725,147 @@ func (e *Engine) fetchRuleSetBytes(ctx context.Context, targetURL string) ([]byt
 		return nil, fmt.Errorf("tunnel fetch failed (%v); direct fetch failed (%v)", lastErr, err)
 	}
 	return nil, err
+}
+
+// ---- Shared Range / Port / Process Helpers ----
+
+type portSpan struct {
+	lo uint16
+	hi uint16
+}
+
+func parsePortSpan(spec string) (portSpan, bool) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return portSpan{}, false
+	}
+	sep := "-"
+	if strings.Contains(s, ":") && !strings.Contains(s, "-") {
+		sep = ":"
+	}
+	if strings.Contains(s, sep) {
+		parts := strings.SplitN(s, sep, 2)
+		lo, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		hi, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 != nil || err2 != nil || lo <= 0 || hi <= 0 || lo > 65535 || hi > 65535 || lo > hi {
+			return portSpan{}, false
+		}
+		return portSpan{lo: uint16(lo), hi: uint16(hi)}, true
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil || p <= 0 || p > 65535 {
+		return portSpan{}, false
+	}
+	return portSpan{lo: uint16(p), hi: uint16(p)}, true
+}
+
+func matchPortSpans(spans []portSpan, port uint16) bool {
+	for _, sp := range spans {
+		if port >= sp.lo && port <= sp.hi {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeProcessRuleValue(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if idx := strings.LastIndexAny(v, `/\`); idx >= 0 {
+		v = v[idx+1:]
+	}
+	return strings.TrimSpace(v)
+}
+
+func matchProcessPattern(pattern, procLower string) bool {
+	if pattern == "" || procLower == "" {
+		return false
+	}
+	if strings.Contains(pattern, "*") {
+		if wildcardMatchHost(pattern, procLower) {
+			return true
+		}
+		if trimmed := strings.TrimSuffix(procLower, ".exe"); trimmed != procLower && wildcardMatchHost(pattern, trimmed) {
+			return true
+		}
+		return false
+	}
+	if procLower == pattern {
+		return true
+	}
+	return strings.TrimSuffix(procLower, ".exe") == strings.TrimSuffix(pattern, ".exe")
+}
+
+func matchProcessSet(set map[string]struct{}, procLower string) bool {
+	if procLower == "" || len(set) == 0 {
+		return false
+	}
+	if _, ok := set[procLower]; ok {
+		return true
+	}
+	trimmed := strings.TrimSuffix(procLower, ".exe")
+	if trimmed != procLower {
+		if _, ok := set[trimmed]; ok {
+			return true
+		}
+	} else {
+		if _, ok := set[procLower+".exe"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func containsIPv4Range(ranges []ipRange, ip4 net.IP) bool {
+	if len(ranges) == 0 || len(ip4) < 4 {
+		return false
+	}
+	v := binary.BigEndian.Uint32(ip4)
+	idx := sort.Search(len(ranges), func(i int) bool {
+		return ranges[i].hi >= v
+	})
+	return idx < len(ranges) && ranges[idx].lo <= v
+}
+
+func mergeIPRanges(raw []ipRange) []ipRange {
+	if len(raw) == 0 {
+		return nil
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		if raw[i].lo == raw[j].lo {
+			return raw[i].hi < raw[j].hi
+		}
+		return raw[i].lo < raw[j].lo
+	})
+	merged := make([]ipRange, 0, len(raw))
+	for _, r := range raw {
+		n := len(merged)
+		if n > 0 && uint64(merged[n-1].hi)+1 >= uint64(r.lo) {
+			if r.hi > merged[n-1].hi {
+				merged[n-1].hi = r.hi
+			}
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
+}
+
+func mergeIPv6Spans(raw []ipv6Span) []ipv6Span {
+	if len(raw) == 0 {
+		return nil
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		return less128(raw[i].loHi, raw[i].loLo, raw[j].loHi, raw[j].loLo)
+	})
+	merged := make([]ipv6Span, 0, len(raw))
+	for _, s := range raw {
+		if n := len(merged); n > 0 && !less128(merged[n-1].hiHi, merged[n-1].hiLo, s.loHi, s.loLo) {
+			if less128(merged[n-1].hiHi, merged[n-1].hiLo, s.hiHi, s.hiLo) {
+				merged[n-1].hiHi, merged[n-1].hiLo = s.hiHi, s.hiLo
+			}
+			continue
+		}
+		merged = append(merged, s)
+	}
+	return merged
 }

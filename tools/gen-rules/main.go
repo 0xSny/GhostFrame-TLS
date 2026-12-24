@@ -39,6 +39,16 @@ const (
 
 	defaultRejectURLs = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.list"
 
+	defaultAIURLs = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/openai.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/anthropic.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-!cn.list"
+
+	defaultStreamingURLs = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/netflix.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/disney.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/youtube.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/tiktok.list," +
+		"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/spotify.list"
+
 	defaultCIDRURLs = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list," +
 		"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt," +
 		"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
@@ -77,9 +87,11 @@ var excludedIPv6CIDRs = []string{
 
 func fetchLines(cli *http.Client, url string) ([]string, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * time.Second)
+			time.Sleep(time.Duration(1<<uint(attempt)) * time.Second)
+		} else {
+			time.Sleep(250 * time.Millisecond)
 		}
 		lines, retryable, err := fetchLinesOnce(cli, url)
 		if err == nil {
@@ -586,10 +598,12 @@ func capStringSet(m map[string]struct{}, limit int) int {
 
 func main() {
 	outPath := flag.String("out", "internal/client/rules_bundle.zlib", "output path for compressed KSLR rule bundle")
-	formatVer := flag.String("format", "v2", "KSLR bundle format version: v2 (exact/suffix/reject+CIDRs) or v1 (legacy)")
+	formatVer := flag.String("format", "v3", "KSLR bundle format version: v3 (exact/suffix/reject/categories+CIDRs) or v1 (legacy)")
 	directURLs := flag.String("direct-urls", defaultDirectURLs, "comma-separated direct domain list URLs")
 	proxyURLs := flag.String("proxy-urls", defaultProxyURLs, "comma-separated proxy domain list URLs")
-	rejectURLs := flag.String("reject-urls", defaultRejectURLs, "comma-separated ad/tracker reject domain list URLs (v2)")
+	rejectURLs := flag.String("reject-urls", defaultRejectURLs, "comma-separated ad/tracker reject domain list URLs")
+	aiURLs := flag.String("ai-urls", defaultAIURLs, "comma-separated AI category domain list URLs")
+	streamingURLs := flag.String("streaming-urls", defaultStreamingURLs, "comma-separated streaming category domain list URLs")
 	updateCIDR := flag.Bool("update-cidr", false, "also fetch and regenerate cn_ipv4.zlib and cn_ipv6.zlib")
 	cidrURLs := flag.String("cidr-urls", defaultCIDRURLs, "comma-separated CN IPv4/IPv6 CIDR list URLs")
 	cnIPv4Out := flag.String("cn-ipv4-out", "internal/client/cn_ipv4.zlib", "output path for compressed CN IPv4 CIDRs")
@@ -605,6 +619,10 @@ func main() {
 	directExactSet := make(map[string]struct{}, 4096)
 	rejectSet := make(map[string]struct{}, 48000)
 	rejectExactSet := make(map[string]struct{}, 4096)
+	aiSet := make(map[string]struct{}, 1024)
+	aiExactSet := make(map[string]struct{}, 512)
+	streamingSet := make(map[string]struct{}, 1024)
+	streamingExactSet := make(map[string]struct{}, 512)
 
 	isV2 := !strings.EqualFold(strings.TrimSpace(*formatVer), "v1")
 
@@ -646,9 +664,33 @@ func main() {
 		for _, u := range splitCSV(*rejectURLs) {
 			rawRejectTotal += addDomains(rejectSet, rejectExactSet, u)
 		}
+		for _, u := range splitCSV(*aiURLs) {
+			addDomains(aiSet, aiExactSet, u)
+		}
+		for _, u := range splitCSV(*streamingURLs) {
+			addDomains(streamingSet, streamingExactSet, u)
+		}
 	}
 
-	// Merge curated Kestrel sets and mini-game SDKs.
+	// Merge curated Kestrel sets, categories, and mini-game SDKs.
+	for _, d := range client.BuiltinProxyDomainsByTag("proxy:ai") {
+		aiSet[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
+	}
+	for _, d := range client.BuiltinProxyDomainsByTag("proxy:streaming") {
+		streamingSet[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
+	}
+	for d := range aiSet {
+		proxySet[d] = struct{}{}
+	}
+	for d := range aiExactSet {
+		proxyExactSet[d] = struct{}{}
+	}
+	for d := range streamingSet {
+		proxySet[d] = struct{}{}
+	}
+	for d := range streamingExactSet {
+		proxyExactSet[d] = struct{}{}
+	}
 	for _, d := range client.BuiltinProxyDomains() {
 		proxySet[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
 	}
@@ -774,18 +816,31 @@ func main() {
 	}
 
 	if isV2 {
+		for d := range aiSet {
+			delete(aiExactSet, d)
+		}
+		for d := range streamingSet {
+			delete(streamingExactSet, d)
+		}
+		pruneRedundantSubdomains(aiSet, nil)
+		pruneRedundantSubdomains(streamingSet, nil)
+
 		blob, salt, err := client.EncodeCompactRuleBundleV2(client.CompactRuleBundleV2Input{
-			ProxySuffix:  mapKeysSorted(proxySet),
-			DirectSuffix: mapKeysSorted(directSet),
-			ProxyExact:   mapKeysSorted(proxyExactSet),
-			DirectExact:  mapKeysSorted(directExactSet),
-			RejectSuffix: mapKeysSorted(rejectSet),
-			RejectExact:  mapKeysSorted(rejectExactSet),
-			CNIPv4Raw:    cnV4Raw,
-			CNIPv6Raw:    cnV6Raw,
+			ProxySuffix:     mapKeysSorted(proxySet),
+			DirectSuffix:    mapKeysSorted(directSet),
+			ProxyExact:      mapKeysSorted(proxyExactSet),
+			DirectExact:     mapKeysSorted(directExactSet),
+			RejectSuffix:    mapKeysSorted(rejectSet),
+			RejectExact:     mapKeysSorted(rejectExactSet),
+			AISuffix:        mapKeysSorted(aiSet),
+			AIExact:         mapKeysSorted(aiExactSet),
+			StreamingSuffix: mapKeysSorted(streamingSet),
+			StreamingExact:  mapKeysSorted(streamingExactSet),
+			CNIPv4Raw:       cnV4Raw,
+			CNIPv6Raw:       cnV6Raw,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "encode v2 bundle failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "encode v3 bundle failed: %v\n", err)
 			os.Exit(1)
 		}
 		if err := os.WriteFile(*outPath, blob, 0o644); err != nil {
@@ -793,10 +848,12 @@ func main() {
 			os.Exit(1)
 		}
 		totalDom := len(proxySet) + len(directSet) + len(proxyExactSet) + len(directExactSet) + len(rejectSet) + len(rejectExactSet)
-		fmt.Printf("Generated KSLR v2 %s: raw(proxy=%d direct=%d reject=%d) pruned(subDirect=%d subProxy=%d cnBudget=%d) -> packed(proxy=%d+%d direct=%d+%d reject=%d+%d total=%d cidrs=%d/%d) salt=%d size=%d bytes (~%.2f MiB RAM index)\n",
+		catDom := len(aiSet) + len(aiExactSet) + len(streamingSet) + len(streamingExactSet)
+		fmt.Printf("Generated KSLR v3 %s: raw(proxy=%d direct=%d reject=%d) pruned(subDirect=%d subProxy=%d cnBudget=%d) -> packed(proxy=%d+%d direct=%d+%d reject=%d+%d ai=%d+%d streaming=%d+%d total=%d cidrs=%d/%d) salt=%d size=%d bytes (~%.2f MiB RAM index)\n",
 			*outPath, rawProxyTotal, rawDirectTotal, rawRejectTotal, prunedDirect, prunedProxy, prunedCN,
 			len(proxySet), len(proxyExactSet), len(directSet), len(directExactSet), len(rejectSet), len(rejectExactSet),
-			totalDom, len(cnV4Raw)/5, len(cnV6Raw)/17, salt, len(blob), float64(totalDom*8)/(1024*1024))
+			len(aiSet), len(aiExactSet), len(streamingSet), len(streamingExactSet),
+			totalDom, len(cnV4Raw)/5, len(cnV6Raw)/17, salt, len(blob), float64((totalDom+catDom)*8)/(1024*1024))
 		return
 	}
 

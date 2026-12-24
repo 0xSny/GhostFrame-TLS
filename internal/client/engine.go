@@ -24,7 +24,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.36"
+var Version = "v4.2.37"
 
 type ConnState string
 
