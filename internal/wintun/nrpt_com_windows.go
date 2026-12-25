@@ -64,6 +64,9 @@ func withWmiDNSServices(fn func(svc uintptr) error) error {
 		if hr := int32(r1); hr < 0 {
 			return fmt.Errorf("CoCreateInstance(WbemLocator): HRESULT 0x%08x", uint32(hr))
 		}
+		if loc == 0 {
+			return fmt.Errorf("CoCreateInstance(WbemLocator): nil object")
+		}
 		defer comRelease(loc)
 
 		nsBstr, err := sysAllocString(wmiDNSNamespace)
@@ -83,6 +86,9 @@ func withWmiDNSServices(fn func(svc uintptr) error) error {
 		)
 		if hr := int32(r1); hr < 0 {
 			return fmt.Errorf("IWbemLocator::ConnectServer(%s): HRESULT 0x%08x", wmiDNSNamespace, uint32(hr))
+		}
+		if svc == 0 {
+			return fmt.Errorf("IWbemLocator::ConnectServer(%s): nil service", wmiDNSNamespace)
 		}
 		defer comRelease(svc)
 
@@ -104,6 +110,9 @@ func withWmiDNSServices(fn func(svc uintptr) error) error {
 }
 
 func wbemGetProp(obj uintptr, name string) (comVariant, error) {
+	if obj == 0 {
+		return comVariant{}, fmt.Errorf("IWbemClassObject::Get(%s): nil object", name)
+	}
 	u16, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return comVariant{}, err
@@ -127,6 +136,9 @@ func wbemGetProp(obj uintptr, name string) (comVariant, error) {
 }
 
 func wbemPutProp(obj uintptr, name string, v *comVariant) error {
+	if obj == 0 {
+		return fmt.Errorf("IWbemClassObject::Put(%s): nil object", name)
+	}
 	u16, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return err
@@ -148,6 +160,9 @@ func wbemPutProp(obj uintptr, name string, v *comVariant) error {
 }
 
 func wbemSpawnMethodInput(svc uintptr, className, methodName string) (uintptr, error) {
+	if svc == 0 {
+		return 0, fmt.Errorf("wbemSpawnMethodInput(%s.%s): nil service", className, methodName)
+	}
 	clsBstr, err := sysAllocString(className)
 	if err != nil {
 		return 0, err
@@ -167,6 +182,9 @@ func wbemSpawnMethodInput(svc uintptr, className, methodName string) (uintptr, e
 	)
 	if hr := int32(r1); hr < 0 {
 		return 0, fmt.Errorf("IWbemServices::GetObject(%s): HRESULT 0x%08x", className, uint32(hr))
+	}
+	if clsObj == 0 {
+		return 0, fmt.Errorf("IWbemServices::GetObject(%s): nil class object", className)
 	}
 	defer comRelease(clsObj)
 
@@ -188,6 +206,9 @@ func wbemSpawnMethodInput(svc uintptr, className, methodName string) (uintptr, e
 	if hr := int32(r1); hr < 0 {
 		return 0, fmt.Errorf("IWbemClassObject::GetMethod(%s.%s): HRESULT 0x%08x", className, methodName, uint32(hr))
 	}
+	if inSig == 0 {
+		return 0, nil
+	}
 	defer comRelease(inSig)
 
 	var inInst uintptr
@@ -201,10 +222,16 @@ func wbemSpawnMethodInput(svc uintptr, className, methodName string) (uintptr, e
 	if hr := int32(r1); hr < 0 {
 		return 0, fmt.Errorf("IWbemClassObject::SpawnInstance(%s.%s): HRESULT 0x%08x", className, methodName, uint32(hr))
 	}
+	if inInst == 0 {
+		return 0, fmt.Errorf("IWbemClassObject::SpawnInstance(%s.%s): nil instance", className, methodName)
+	}
 	return inInst, nil
 }
 
 func wbemExecMethod(svc uintptr, className, methodName string, inParams uintptr) (uintptr, error) {
+	if svc == 0 {
+		return 0, fmt.Errorf("IWbemServices::ExecMethod(%s.%s): nil service", className, methodName)
+	}
 	clsBstr, err := sysAllocString(className)
 	if err != nil {
 		return 0, err
@@ -264,6 +291,9 @@ func wmiListNRPTRules(svc uintptr) ([]nrptRuleInfo, error) {
 
 	if err := wbemCheckReturnValue(outParams, "PS_DnsClientNrptRule.Get"); err != nil {
 		return nil, err
+	}
+	if outParams == 0 {
+		return nil, nil
 	}
 	vOut, err := wbemGetProp(outParams, "cmdletOutput")
 	if err != nil {
@@ -386,7 +416,7 @@ func wmiAddNRPTRule(svc uintptr, namespace, dnsServer, comment string, passThru 
 	if err := wbemCheckReturnValue(outParams, "PS_DnsClientNrptRule.Add"); err != nil {
 		return "", err
 	}
-	if !passThru {
+	if !passThru || outParams == 0 {
 		return "", nil
 	}
 	vOut, err := wbemGetProp(outParams, "cmdletOutput")
@@ -429,6 +459,9 @@ func wmiListNRPTPolicies(svc uintptr) (int, bool, error) {
 
 	if err := wbemCheckReturnValue(outParams, "PS_DnsClientNrptPolicy.Get"); err != nil {
 		return 0, false, err
+	}
+	if outParams == 0 {
+		return 0, false, nil
 	}
 	vOut, err := wbemGetProp(outParams, "cmdletOutput")
 	if err != nil {

@@ -53,6 +53,9 @@ func withFwRules(fn func(rules uintptr) error) error {
 		if hr := int32(r1); hr < 0 {
 			return fmt.Errorf("CoCreateInstance(NetFwPolicy2): HRESULT 0x%08x", uint32(hr))
 		}
+		if policy == 0 {
+			return fmt.Errorf("CoCreateInstance(NetFwPolicy2): nil object")
+		}
 		defer comRelease(policy)
 
 		var rules uintptr
@@ -64,6 +67,9 @@ func withFwRules(fn func(rules uintptr) error) error {
 		)
 		if hr := int32(r1); hr < 0 {
 			return fmt.Errorf("INetFwPolicy2::get_Rules: HRESULT 0x%08x", uint32(hr))
+		}
+		if rules == 0 {
+			return fmt.Errorf("INetFwPolicy2::get_Rules: nil rules collection")
 		}
 		defer comRelease(rules)
 
@@ -112,6 +118,9 @@ func ensureSystemTCPFirewallRuleCOM(exePath string) error {
 		)
 		if hr := int32(r1); hr < 0 {
 			return fmt.Errorf("CoCreateInstance(NetFwRule): HRESULT 0x%08x", uint32(hr))
+		}
+		if rule == 0 {
+			return fmt.Errorf("CoCreateInstance(NetFwRule): nil object")
 		}
 		defer comRelease(rule)
 

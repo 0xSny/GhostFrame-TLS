@@ -207,3 +207,22 @@ func TestFirewallCOMReadOnlySmoke(t *testing.T) {
 	}
 	t.Logf("Firewall COM read-only probe succeeded: rules=%d", count)
 }
+
+func TestWbemNilObjectGuards(t *testing.T) {
+	if err := wbemCheckReturnValue(0, "test"); err != nil {
+		t.Fatalf("expected nil error for wbemCheckReturnValue(0), got: %v", err)
+	}
+	if _, err := wbemGetProp(0, "cmdletOutput"); err == nil {
+		t.Fatal("expected error for wbemGetProp(0)")
+	}
+	var v comVariant
+	if err := wbemPutProp(0, "Name", &v); err == nil {
+		t.Fatal("expected error for wbemPutProp(0)")
+	}
+	if _, err := wbemSpawnMethodInput(0, "cls", "m"); err == nil {
+		t.Fatal("expected error for wbemSpawnMethodInput(0)")
+	}
+	if _, err := wbemExecMethod(0, "cls", "m", 0); err == nil {
+		t.Fatal("expected error for wbemExecMethod(0)")
+	}
+}
