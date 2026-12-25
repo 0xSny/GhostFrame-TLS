@@ -1185,21 +1185,23 @@ func TestStreamRSTFinalExactWindowConservationAndDataBlocked(t *testing.T) {
 	cli.mu.Unlock()
 	cli.streamCount.Add(1)
 
-	payload := bytes.Repeat([]byte{'A'}, 5*1100)
+	payload := bytes.Repeat([]byte{'A'}, 5*MaxFrameArea)
 	if _, err := stTX.Write(payload); err != nil {
 		t.Fatal(err)
 	}
+	var wantFinalWire uint64
 	for i := 0; i < 2; i++ {
 		fr, dlen, _, _, ok := stTX.popSendFrame(MaxFrameArea, true)
-		if !ok || dlen != 1100 {
-			t.Fatalf("popSendFrame #%d failed: ok=%v dlen=%d", i, ok, dlen)
+		if !ok || dlen <= 1100 {
+			t.Fatalf("popSendFrame #%d failed: ok=%v dlen=%d (want >1100)", i, ok, dlen)
 		}
+		wantFinalWire += uint64(dlen)
 		cli.txStreamBytes.Add(int64(dlen))
 		cli.enqueueReliableFrame(fr) // simulate unacked chunk sitting in retransmitQ
 	}
 	_ = stTX.Close()
 
-	// Dead FrameStreamData for stream 1 must be pruned, while FrameStreamRSTFinal(1, 2200) is queued.
+	// Dead FrameStreamData for stream 1 must be pruned, while FrameStreamRSTFinal(1, wantFinalWire) is queued.
 	var foundRSTFinal bool
 	var finalWire uint64
 	cli.qMu.Lock()
@@ -1213,8 +1215,8 @@ func TestStreamRSTFinalExactWindowConservationAndDataBlocked(t *testing.T) {
 		}
 	}
 	cli.qMu.Unlock()
-	if !foundRSTFinal || finalWire != 2200 {
-		t.Fatalf("expected FrameStreamRSTFinal(1, 2200), got found=%v finalWire=%d", foundRSTFinal, finalWire)
+	if !foundRSTFinal || finalWire != wantFinalWire {
+		t.Fatalf("expected FrameStreamRSTFinal(1, %d), got found=%v finalWire=%d", wantFinalWire, foundRSTFinal, finalWire)
 	}
 	if cli.txQueuedBytes.Load() != cli.txStreamBytes.Load() {
 		t.Fatalf("expected txQueuedBytes (%d) aligned with txStreamBytes (%d) after Close()", cli.txQueuedBytes.Load(), cli.txStreamBytes.Load())

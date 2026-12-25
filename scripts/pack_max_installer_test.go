@@ -11,6 +11,7 @@ func TestPackAndUnpackRoundTrip(t *testing.T) {
 		{Name: "Kestrel-Max.exe", Data: bytes.Repeat([]byte("GUI"), 1024)},
 		{Name: "kestrel-max-core.exe", Data: bytes.Repeat([]byte("CORE"), 2048)},
 		{Name: "kestrel-max-svc.exe", Data: bytes.Repeat([]byte("SVC"), 1536)},
+		{Name: "wintun.dll", Data: bytes.Repeat([]byte("WINTUN"), 512)},
 	}
 	pkg, err := packInstallerBytes(stub, entries, "4.2.18")
 	if err != nil {

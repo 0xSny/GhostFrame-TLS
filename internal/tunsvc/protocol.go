@@ -15,7 +15,7 @@ const (
 	TunnelType  = "KestrelMaxTUN"
 	ClientHdr   = "X-Kestrel-Max-Client"
 	ClientHdrV  = "1"
-	SvcVersion  = "1.1.0"
+	SvcVersion  = "1.2.0"
 )
 
 // TunStats mirrors tunstack.Stats without importing gVisor into Kestrel-Max GUI.
@@ -59,24 +59,33 @@ type BypassRequest struct {
 	BlockStunBypass bool     `json:"block_stun_bypass"`
 }
 
+// LockdownRequest enables WFP kernel-level outbound lockdown for the specified executable paths.
+type LockdownRequest struct {
+	AppPaths  []string `json:"app_paths"`
+	CallerPID uint32   `json:"caller_pid,omitempty"`
+}
+
 // StatusResponse reports live service and TUN adapter telemetry.
 type StatusResponse struct {
-	OK              bool      `json:"ok"`
-	ServiceVersion  string    `json:"service_version"`
-	TunActive       bool      `json:"tun_active"`
-	AdapterName     string    `json:"adapter_name"`
-	AdapterIP       string    `json:"adapter_ip"`
-	MTU             int       `json:"mtu"`
-	StrictRoute     bool      `json:"strict_route"`
-	EnableIPv6      bool      `json:"enable_ipv6"`
-	BlockStunBypass bool      `json:"block_stun_bypass"`
-	StackMode       string    `json:"stack_mode,omitempty"`
-	EffectiveStack  string    `json:"effective_stack,omitempty"`
-	PhysicalIface   string    `json:"physical_iface,omitempty"`
-	PhysicalGateway string    `json:"physical_gateway,omitempty"`
-	SocksAddr       string    `json:"socks_addr,omitempty"`
-	LastError       string    `json:"last_error,omitempty"`
-	Stats           *TunStats `json:"stats,omitempty"`
+	OK                   bool      `json:"ok"`
+	ServiceVersion       string    `json:"service_version"`
+	TunActive            bool      `json:"tun_active"`
+	AdapterName          string    `json:"adapter_name"`
+	AdapterIP            string    `json:"adapter_ip"`
+	MTU                  int       `json:"mtu"`
+	StrictRoute          bool      `json:"strict_route"`
+	EnableIPv6           bool      `json:"enable_ipv6"`
+	BlockStunBypass      bool      `json:"block_stun_bypass"`
+	StackMode            string    `json:"stack_mode,omitempty"`
+	EffectiveStack       string    `json:"effective_stack,omitempty"`
+	PhysicalIface        string    `json:"physical_iface,omitempty"`
+	PhysicalGateway      string    `json:"physical_gateway,omitempty"`
+	SocksAddr            string    `json:"socks_addr,omitempty"`
+	LastError            string    `json:"last_error,omitempty"`
+	LockdownActive       bool      `json:"lockdown_active"`
+	LockdownApps         []string  `json:"lockdown_apps,omitempty"`
+	LockdownDNSBlackhole bool      `json:"lockdown_dns_blackhole,omitempty"`
+	Stats                *TunStats `json:"stats,omitempty"`
 }
 
 // ServiceInstallState describes the Windows SCM installation/running status.

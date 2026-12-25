@@ -127,7 +127,7 @@ jobs:
               if echo "${CHANGED_FILES}" | grep -Eq '^(cmd/0ghost/|openwrt/|scripts/install-kbox\.sh$|internal/(client|tproxy|tunstack)/)'; then
                 BUILD_KBOX="true"
               fi
-              if echo "${CHANGED_FILES}" | grep -Eq '^(cmd/kestrel-max|desktop-max|scripts/(fetch_wintun|pack_max_installer)|internal/(client|wintun|tunsvc|winui|wininstall)/)'; then
+              if echo "${CHANGED_FILES}" | grep -Eq '^(cmd/kestrel-max|desktop-max|scripts/(fetch_wintun|pack_max_installer|gen_win_ver_syso)|internal/(client|wintun|tunsvc|winui|wininstall)/)'; then
                 BUILD_WIN="true"
               fi
               if echo "${CHANGED_FILES}" | grep -Eq '^(ios/|mobile/|internal/(client|tunstack)/)'; then
@@ -302,13 +302,14 @@ jobs:
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
-          go run scripts/fetch_wintun.go
-          go build -tags wintun_embed -trimpath -ldflags="-s -w -H=windowsgui" -o dist/kestrel-max-svc.exe ./cmd/kestrel-max-svc
-          go build -trimpath -ldflags="-s -w -H=windowsgui -X ghostframe/internal/client.Version=${env:REL_VER}" -o dist/kestrel-max-core.exe ./cmd/kestrel-max
+          go run scripts/fetch_wintun.go -out dist/wintun.dll
+          go run scripts/gen_win_ver_syso.go
+          go build -trimpath -ldflags="-H=windowsgui" -o dist/kestrel-max-svc.exe ./cmd/kestrel-max-svc
+          go build -trimpath -ldflags="-H=windowsgui -X ghostframe/internal/client.Version=${env:REL_VER}" -o dist/kestrel-max-core.exe ./cmd/kestrel-max
           cargo build --release --manifest-path desktop-max/Cargo.toml
           Copy-Item -Force desktop-max/target/release/kestrel-max.exe dist/Kestrel-Max.exe
           cargo build --release --manifest-path desktop-max-installer/Cargo.toml
-          go run scripts/pack_max_installer.go -version "${env:APP_VER}" -out dist/Kestrel-Max-Setup.exe
+          go run scripts/pack_max_installer.go -version "${env:APP_VER}" -wintun dist/wintun.dll -out dist/Kestrel-Max-Setup.exe
           Get-ChildItem dist/Kestrel-Max-Setup.exe | Select-Object Name, Length
 
       - name: Upload Windows Max Artifacts

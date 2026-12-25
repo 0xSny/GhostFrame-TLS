@@ -32,12 +32,12 @@ const (
 )
 
 var (
-	kernel32                 = windows.NewLazySystemDLL("kernel32.dll")
-	pCreateNamedPipeW        = kernel32.NewProc("CreateNamedPipeW")
-	pConnectNamedPipe        = kernel32.NewProc("ConnectNamedPipe")
-	pDisconnectNamedPipe     = kernel32.NewProc("DisconnectNamedPipe")
-	pWaitNamedPipeW          = kernel32.NewProc("WaitNamedPipeW")
-	pWaitForMultipleObjects  = kernel32.NewProc("WaitForMultipleObjects")
+	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
+	pCreateNamedPipeW       = kernel32.NewProc("CreateNamedPipeW")
+	pConnectNamedPipe       = kernel32.NewProc("ConnectNamedPipe")
+	pDisconnectNamedPipe    = kernel32.NewProc("DisconnectNamedPipe")
+	pWaitNamedPipeW         = kernel32.NewProc("WaitNamedPipeW")
+	pWaitForMultipleObjects = kernel32.NewProc("WaitForMultipleObjects")
 )
 
 type pipeAddr string
@@ -400,12 +400,17 @@ func NewClient(pipeName string) *Client {
 		pipeName: pipeName,
 		httpCli: &http.Client{
 			Transport: tr,
-			Timeout:   8 * time.Second,
+			Timeout:   0,
 		},
 	}
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, in any, out any) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -482,4 +487,21 @@ func (c *Client) UpdateUpstream(ctx context.Context, req UpstreamRequest) error 
 // UpdateBypass updates bypass server IPs and domains.
 func (c *Client) UpdateBypass(ctx context.Context, req BypassRequest) error {
 	return c.doJSON(ctx, http.MethodPost, "/routes/bypass", req, nil)
+}
+
+// EnableLockdown enables WFP kernel-level outbound lockdown for req.AppPaths.
+func (c *Client) EnableLockdown(ctx context.Context, req LockdownRequest) (StatusResponse, error) {
+	if req.CallerPID == 0 {
+		req.CallerPID = uint32(os.Getpid())
+	}
+	var out StatusResponse
+	err := c.doJSON(ctx, http.MethodPost, "/lockdown/enable", req, &out)
+	return out, err
+}
+
+// DisableLockdown removes WFP kernel-level outbound lockdown and releases any retained DNS blackhole.
+func (c *Client) DisableLockdown(ctx context.Context) (StatusResponse, error) {
+	var out StatusResponse
+	err := c.doJSON(ctx, http.MethodPost, "/lockdown/disable", struct{}{}, &out)
+	return out, err
 }

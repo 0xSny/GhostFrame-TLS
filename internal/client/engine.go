@@ -24,7 +24,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.37"
+var Version = "v4.2.38"
 
 type ConnState string
 
@@ -173,6 +173,11 @@ type Engine struct {
 	drainingScheds []*drainingScheduler
 	drainSeq       atomic.Uint64
 
+	exitMonitorMu    sync.RWMutex
+	exitMonitor      ExitMonitorSnapshot
+	exitProbeRunning atomic.Bool
+	exitProbeWake    chan struct{}
+
 	stopStats chan struct{}
 	stopOnce  sync.Once
 	statsOnce sync.Once
@@ -252,6 +257,7 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		failoverTickLimit: 3,
 		history:           make([]TrafficPoint, 0, 60),
 		logRing:           NewLogRingBuffer(defaultLogRingCap),
+		exitProbeWake:     make(chan struct{}, 1),
 		stopStats:         make(chan struct{}),
 		config: ClientConfig{
 			RouteMode: RouteRule,
@@ -401,7 +407,10 @@ func (e *Engine) StartServers() error {
 	e.Logf("HTTP proxy listening on %s", e.config.HTTPAddr)
 
 	e.startPortBindings()
-	e.statsOnce.Do(func() { go e.statsLoop() })
+	e.statsOnce.Do(func() {
+		go e.statsLoop()
+		go e.exitMonitorLoop()
+	})
 	return nil
 }
 
@@ -947,6 +956,8 @@ func (e *Engine) SelectNode(idx int) error {
 	if err := e.SaveConfig(); err != nil {
 		e.Logf("SaveConfig warning after lossless node switch: %v", err)
 	}
+	e.clearExitMonitor()
+	e.triggerExitMonitorProbe()
 	if needSysProxy {
 		if serr := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); serr != nil {
 			e.Logf("Failed to enable system proxy: %v", serr)
@@ -2371,6 +2382,8 @@ func (e *Engine) SetChainProxy(cfg ChainProxyConfig) error {
 	if err := e.SaveConfig(); err != nil {
 		return err
 	}
+	e.clearExitMonitor()
+	e.triggerExitMonitorProbe()
 	if cp.Enabled {
 		if closedChain > 0 {
 			e.Logf("[ChainProxy] 已切换链式代理: %s://%s（已断开 %d 条旧家宽连接）", cp.Protocol, cp.Address(), closedChain)
@@ -2862,6 +2875,8 @@ func (e *Engine) ActivateResidentialNode(id string) (frontIdx int, needSwitch bo
 	if err := e.SaveConfig(); err != nil {
 		return frontIdx, needSwitch, err
 	}
+	e.clearExitMonitor()
+	e.triggerExitMonitorProbe()
 	if closedChain > 0 {
 		e.Logf("[ChainProxy] 已切换家宽代理 %s (%s://%s:%d)（已断开 %d 条旧家宽连接）", target.Name, target.Protocol, target.Host, target.Port, closedChain)
 	} else {
@@ -4000,6 +4015,8 @@ func (e *Engine) connectOnce(stopAuto bool) error {
 	}
 
 	e.Logf("Connected via [%s] (RTT=%dms, conns=%d)", st.Mode, st.RTTMs, st.ActiveConns)
+	e.clearExitMonitor()
+	e.triggerExitMonitorProbe()
 
 	if mode != RouteCore && !e.tunSuppressSysProxy.Load() {
 		if err := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); err != nil {
@@ -4034,6 +4051,7 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 	e.state = StateDisconnected
 	e.connectGen++
 	e.failoverBadTicks = 0
+	e.clearExitMonitor()
 	e.switchingNode = -1
 	e.switchingName = ""
 	_, _ = e.sampleActiveTrafficLocked()
@@ -4963,6 +4981,9 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 	}
 	if includeHistory {
 		out["history"] = histCopy
+	}
+	if em := e.ExitMonitorStatus(); em.CheckedAt > 0 || em.IP != "" || em.Country != "" {
+		out["exit_monitor"] = em
 	}
 	if fullCompat || tab == "routes" {
 		out["recent_routes"] = e.RecentRoutes()

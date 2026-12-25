@@ -28,20 +28,22 @@ import (
 )
 
 const (
-	// MaxUDPPayload is the outer UDP payload ceiling (safe for PPPoE 1492 MTU zero fragmentation).
-	MaxUDPPayload = 1360
+	// LegacyMaxUDPPayload is the outer UDP payload ceiling for peers without FlagExtendedMTU.
+	LegacyMaxUDPPayload = 1360
+	// MaxUDPPayload is the negotiated outer UDP payload ceiling (IPv4 1452B / IPv6 1472B, safe for PPPoE 1492 MTU).
+	MaxUDPPayload = 1424
 	// MinUDPPayloadJitter is the minimum outer MTU ceiling used for frame-level length jitter.
-	MinUDPPayloadJitter = 1160
+	MinUDPPayloadJitter = 1220
 	// RTPOverhead = 12B RTP header + 8B masked PktNum + 16B AEAD tag.
 	RTPOverhead = 36
 	// MaxInnerPlaintext is the maximum plaintext size inside one SRTP packet.
-	MaxInnerPlaintext = MaxUDPPayload - RTPOverhead // 1324
+	MaxInnerPlaintext = MaxUDPPayload - RTPOverhead // 1388
 	// FECHeaderLen = 4B groupID + 1B idx + 1B count.
 	FECHeaderLen = 6
 	// MaxFrameArea = MaxInnerPlaintext - FECHeaderLen (when FEC disabled).
-	MaxFrameArea = MaxInnerPlaintext - FECHeaderLen // 1318
+	MaxFrameArea = MaxInnerPlaintext - FECHeaderLen // 1382
 	// MaxFECFrameArea leaves 2B for the original payload length prefix inside XOR parity.
-	MaxFECFrameArea = MaxFrameArea - 2 // 1316
+	MaxFECFrameArea = MaxFrameArea - 2 // 1380
 
 	PTVideoData      uint8 = 96
 	PTAudioCtrl      uint8 = 111
@@ -92,6 +94,7 @@ const (
 	FlagHARQ           uint16 = 0x0080 // Peer supports FrameHARQReq (0x10) on-demand Cauchy-MDS repair top-up
 	FlagSizeProbe      uint16 = 0x0100 // Peer supports FrameSizeProbeReq/Resp/Window (0x11..0x13) drop-window discovery
 	FlagMLKEM768       uint16 = 0x0200 // Peer supports FramePQKeyExchange (0x14) in-band ML-KEM-768 hybrid ratchet
+	FlagExtendedMTU    uint16 = 0x0400 // Peer supports 1424B outer UDP payload (1380B FEC frame area)
 
 	pktBufCap = 1600
 )
@@ -820,7 +823,7 @@ func buildClientBindingReqStealthV2(psk []byte, clientID [8]byte, maxRxMbps, fla
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768 | FlagExtendedMTU
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -893,7 +896,7 @@ func buildClientBindingReqStealth(psk []byte, clientID [8]byte, maxRxMbps, flags
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768 | FlagExtendedMTU
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -966,7 +969,7 @@ func buildClientBindingReqInternal(psk []byte, clientID [8]byte, maxRxMbps, flag
 		return nil, nil, txID, err
 	}
 
-	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768
+	flags |= FlagFlowAcctV2 | FlagCleanKeyPhase | FlagDTLSMimic | FlagSACKOWD | FlagRLCFEC | FlagHARQ | FlagSizeProbe | FlagMLKEM768 | FlagExtendedMTU
 	if IsLowMemMode() {
 		flags |= FlagLowMemSession
 	}
@@ -1204,6 +1207,9 @@ func BuildServerBindingResp(psk []byte, req *ParsedClientReq, clientAddr net.Add
 	}
 	if req.ClientFlags&FlagMLKEM768 != 0 {
 		outFlags |= FlagMLKEM768
+	}
+	if req.ClientFlags&FlagExtendedMTU != 0 {
+		outFlags |= FlagExtendedMTU
 	}
 	if IsLowMemMode() || (serverFlags&FlagLowMemSession != 0) {
 		outFlags |= FlagLowMemSession

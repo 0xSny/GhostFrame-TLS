@@ -382,6 +382,10 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleTunServiceUninstall)
 	case "/api/tun/settings":
 		s.requirePost(w, r, s.handleTunSettings)
+	case "/api/tun/lockdown/enable":
+		s.requirePost(w, r, s.handleTunLockdownEnable)
+	case "/api/tun/lockdown/disable":
+		s.requirePost(w, r, s.handleTunLockdownDisable)
 	case "/api/traffic/stats":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -1920,6 +1924,52 @@ func (s *uiServer) handleTunSettings(w http.ResponseWriter, r *http.Request) {
 	s.setToastSuccess("TUN 网络参数已保存并应用")
 	s.notifyTray()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *uiServer) handleTunLockdownEnable(w http.ResponseWriter, r *http.Request) {
+	if s.tunCtrl == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前版本未启用 TUN 服务控制器")
+		return
+	}
+	var req struct {
+		AppPaths  []string `json:"app_paths"`
+		CallerPID uint32   `json:"caller_pid"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if len(req.AppPaths) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "app_paths is required")
+		return
+	}
+	st, err := s.tunCtrl.EnableLockdown(req.AppPaths, req.CallerPID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if st == nil {
+		st = map[string]any{}
+	}
+	st["ok"] = true
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *uiServer) handleTunLockdownDisable(w http.ResponseWriter, _ *http.Request) {
+	if s.tunCtrl == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前版本未启用 TUN 服务控制器")
+		return
+	}
+	st, err := s.tunCtrl.DisableLockdown()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if st == nil {
+		st = map[string]any{}
+	}
+	st["ok"] = true
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *uiServer) handlePowerWake(w http.ResponseWriter, _ *http.Request) {

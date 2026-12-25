@@ -80,3 +80,58 @@ func TestGetWindowsDefaultInterfaceProbe(t *testing.T) {
 		t.Fatal("sanity check failed")
 	}
 }
+
+func TestWindowsDefaultInterfaceChanged(t *testing.T) {
+	base := WindowsDefaultInterface{
+		IfIndex:    12,
+		IfIndexV6:  12,
+		LUID:       1001,
+		Name:       "Ethernet",
+		GatewayV4:  net.ParseIP("192.168.5.1"),
+		GatewayV6:  net.ParseIP("fe80::1"),
+		DNSServers: []string{"223.5.5.5", "119.29.29.29"},
+		HasV4:      true,
+		HasV6:      true,
+	}
+
+	if windowsDefaultInterfaceChanged(false, WindowsDefaultInterface{}, false, WindowsDefaultInterface{}) {
+		t.Fatal("expected two invalid interfaces to report unchanged")
+	}
+	if !windowsDefaultInterfaceChanged(false, WindowsDefaultInterface{}, true, base) {
+		t.Fatal("expected invalid->valid to report changed")
+	}
+	if !windowsDefaultInterfaceChanged(true, base, false, WindowsDefaultInterface{}) {
+		t.Fatal("expected valid->invalid to report changed")
+	}
+
+	same := base
+	same.GatewayV4 = net.ParseIP("192.168.5.1")
+	same.GatewayV6 = net.ParseIP("fe80::1")
+	same.DNSServers = []string{"223.5.5.5", "119.29.29.29"}
+	if windowsDefaultInterfaceChanged(true, base, true, same) {
+		t.Fatal("expected identical interface to report unchanged")
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(w *WindowsDefaultInterface)
+	}{
+		{"LUID", func(w *WindowsDefaultInterface) { w.LUID = 2002 }},
+		{"IfIndex", func(w *WindowsDefaultInterface) { w.IfIndex = 13 }},
+		{"IfIndexV6", func(w *WindowsDefaultInterface) { w.IfIndexV6 = 14 }},
+		{"HasV4", func(w *WindowsDefaultInterface) { w.HasV4 = false }},
+		{"HasV6", func(w *WindowsDefaultInterface) { w.HasV6 = false }},
+		{"GatewayV4", func(w *WindowsDefaultInterface) { w.GatewayV4 = net.ParseIP("192.168.5.254") }},
+		{"GatewayV6", func(w *WindowsDefaultInterface) { w.GatewayV6 = net.ParseIP("fe80::2") }},
+		{"DNSLen", func(w *WindowsDefaultInterface) { w.DNSServers = []string{"223.5.5.5"} }},
+		{"DNSItem", func(w *WindowsDefaultInterface) { w.DNSServers = []string{"223.5.5.5", "8.8.8.8"} }},
+	}
+	for _, tc := range cases {
+		next := base
+		next.DNSServers = append([]string(nil), base.DNSServers...)
+		tc.mutate(&next)
+		if !windowsDefaultInterfaceChanged(true, base, true, next) {
+			t.Fatalf("expected change in %s to report changed", tc.name)
+		}
+	}
+}

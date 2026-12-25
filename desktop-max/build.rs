@@ -41,8 +41,42 @@ fn main() {
         return;
     }
 
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let mut parts = pkg_ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
+    let maj = parts.next().unwrap_or(0);
+    let min = parts.next().unwrap_or(0);
+    let pat = parts.next().unwrap_or(0);
+    let ver_str = format!("{}.{}.{}.0", maj, min, pat);
+
     let rc_content = format!(
-        "1 ICON \"{}\"\n1 24 \"{}\"\n",
+        "1 ICON \"{}\"\n1 24 \"{}\"\n\
+1 VERSIONINFO\n\
+FILEVERSION {maj},{min},{pat},0\n\
+PRODUCTVERSION {maj},{min},{pat},0\n\
+FILEFLAGSMASK 0x3fL\n\
+FILEFLAGS 0x0L\n\
+FILEOS 0x40004L\n\
+FILETYPE 0x1L\n\
+FILESUBTYPE 0x0L\n\
+BEGIN\n\
+  BLOCK \"StringFileInfo\"\n\
+  BEGIN\n\
+    BLOCK \"040904B0\"\n\
+    BEGIN\n\
+      VALUE \"CompanyName\", \"Kestrel Project\\0\"\n\
+      VALUE \"FileDescription\", \"Kestrel Max Desktop Client\\0\"\n\
+      VALUE \"FileVersion\", \"{ver_str}\\0\"\n\
+      VALUE \"InternalName\", \"kestrel-max\\0\"\n\
+      VALUE \"OriginalFilename\", \"Kestrel-Max.exe\\0\"\n\
+      VALUE \"ProductName\", \"Kestrel Max\\0\"\n\
+      VALUE \"ProductVersion\", \"{ver_str}\\0\"\n\
+    END\n\
+  END\n\
+  BLOCK \"VarFileInfo\"\n\
+  BEGIN\n\
+    VALUE \"Translation\", 0x0409, 1200\n\
+  END\n\
+END\n",
         ico_path.display().to_string().replace('\\', "\\\\"),
         manifest_path.display().to_string().replace('\\', "\\\\")
     );

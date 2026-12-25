@@ -73,6 +73,113 @@ func TestNamedPipeHTTPServerAndClient(t *testing.T) {
 	}
 }
 
+func TestNamedPipeClientRespectsContextTimeoutOverDefault(t *testing.T) {
+	pipe := fmt.Sprintf(`\\.\pipe\KestrelMaxTestTO_%d_%d`, os.Getpid(), time.Now().UnixNano())
+	ln, err := ListenPipe(pipe)
+	if err != nil {
+		t.Fatalf("ListenPipe: %v", err)
+	}
+	defer ln.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(StatusResponse{
+			OK:             true,
+			ServiceVersion: SvcVersion,
+			TunActive:      true,
+		})
+	})
+
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	cli := NewClient(pipe)
+	if cli.httpCli.Timeout != 0 {
+		t.Fatalf("expected httpCli.Timeout == 0 (ctx-controlled), got %v", cli.httpCli.Timeout)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer shortCancel()
+	if _, err := cli.Status(shortCtx); err == nil {
+		t.Fatal("expected short context deadline to expire before 150ms handler")
+	}
+
+	longCtx, longCancel := context.WithTimeout(context.Background(), time.Second)
+	defer longCancel()
+	st, err := cli.Status(longCtx)
+	if err != nil {
+		t.Fatalf("expected long context to succeed: %v", err)
+	}
+	if !st.OK || !st.TunActive {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+}
+
+func TestNamedPipeLockdownEndpoints(t *testing.T) {
+	pipe := fmt.Sprintf(`\\.\pipe\KestrelMaxTestLD_%d_%d`, os.Getpid(), time.Now().UnixNano())
+	ln, err := ListenPipe(pipe)
+	if err != nil {
+		t.Fatalf("ListenPipe: %v", err)
+	}
+	defer ln.Close()
+
+	active := false
+	var apps []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/lockdown/enable", func(w http.ResponseWriter, r *http.Request) {
+		var req LockdownRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		active = true
+		apps = req.AppPaths
+		_ = json.NewEncoder(w).Encode(StatusResponse{
+			OK:                   true,
+			ServiceVersion:       SvcVersion,
+			LockdownActive:       active,
+			LockdownApps:         apps,
+			LockdownDNSBlackhole: true,
+		})
+	})
+	mux.HandleFunc("/lockdown/disable", func(w http.ResponseWriter, r *http.Request) {
+		active = false
+		apps = nil
+		_ = json.NewEncoder(w).Encode(StatusResponse{
+			OK:                   true,
+			ServiceVersion:       SvcVersion,
+			LockdownActive:       false,
+			LockdownDNSBlackhole: false,
+		})
+	})
+
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	cli := NewClient(pipe)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	st, err := cli.EnableLockdown(ctx, LockdownRequest{AppPaths: []string{`C:\Test\app.exe`}})
+	if err != nil {
+		t.Fatalf("EnableLockdown failed: %v", err)
+	}
+	if !st.LockdownActive || !st.LockdownDNSBlackhole || len(st.LockdownApps) != 1 {
+		t.Fatalf("unexpected enable status: %+v", st)
+	}
+
+	st, err = cli.DisableLockdown(ctx)
+	if err != nil {
+		t.Fatalf("DisableLockdown failed: %v", err)
+	}
+	if st.LockdownActive || st.LockdownDNSBlackhole {
+		t.Fatalf("unexpected disable status: %+v", st)
+	}
+}
+
 func TestQueryServiceStateUnprivilegedWhenInstalled(t *testing.T) {
 	st := QueryServiceState()
 	t.Logf("Current KestrelMaxService state: %s", st)

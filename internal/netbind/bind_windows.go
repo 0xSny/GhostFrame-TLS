@@ -326,10 +326,40 @@ func probeWindowsDefaultInterface() (WindowsDefaultInterface, bool) {
 	return adapters[0], true
 }
 
-// RefreshWindowsDefaultInterface immediately re-probes the physical default interface and updates caches.
-func RefreshWindowsDefaultInterface() (WindowsDefaultInterface, bool) {
+func equalDNSLists(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func windowsDefaultInterfaceChanged(prevValid bool, prev WindowsDefaultInterface, nextValid bool, next WindowsDefaultInterface) bool {
+	if prevValid != nextValid {
+		return true
+	}
+	if !nextValid {
+		return false
+	}
+	return prev.LUID != next.LUID ||
+		prev.IfIndex != next.IfIndex ||
+		prev.IfIndexV6 != next.IfIndexV6 ||
+		prev.HasV4 != next.HasV4 ||
+		prev.HasV6 != next.HasV6 ||
+		!prev.GatewayV4.Equal(next.GatewayV4) ||
+		!prev.GatewayV6.Equal(next.GatewayV6) ||
+		!equalDNSLists(prev.DNSServers, next.DNSServers)
+}
+
+func refreshWindowsDefaultInterfaceDetectChange() (WindowsDefaultInterface, bool, bool) {
 	iface, ok := probeWindowsDefaultInterface()
 	winDefaultMu.Lock()
+	prevValid := winDefaultValid
+	prev := winDefaultCached
 	winDefaultCached = iface
 	winDefaultValid = ok
 	winDefaultAt = time.Now()
@@ -337,6 +367,12 @@ func RefreshWindowsDefaultInterface() (WindowsDefaultInterface, bool) {
 	if ok {
 		SetPhysicalDNSFallback(iface.DNSServers)
 	}
+	return iface, ok, windowsDefaultInterfaceChanged(prevValid, prev, ok, iface)
+}
+
+// RefreshWindowsDefaultInterface immediately re-probes the physical default interface and updates caches.
+func RefreshWindowsDefaultInterface() (WindowsDefaultInterface, bool) {
+	iface, ok, _ := refreshWindowsDefaultInterfaceDetectChange()
 	return iface, ok
 }
 
@@ -375,7 +411,10 @@ func onWindowsRouteChanged(callerContext uintptr, row uintptr, notificationType 
 			if routeMonitorGeneration.Load() != gen {
 				return
 			}
-			RefreshWindowsDefaultInterface()
+			_, _, changed := refreshWindowsDefaultInterfaceDetectChange()
+			if !changed {
+				return
+			}
 			ClearDirectDNSCache()
 			notifyWindowsInterfaceChanged()
 		})

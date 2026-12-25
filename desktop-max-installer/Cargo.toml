@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-max-installer"
-version = "4.2.37"
+version = "4.2.38"
 edition = "2021"
 build = "build.rs"
 

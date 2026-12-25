@@ -341,6 +341,12 @@ func (f *fakeTunCtrl) SyncEngineStateStrict() error {
 	}
 	return nil
 }
+func (f *fakeTunCtrl) EnableLockdown(appPaths []string, _ uint32) (map[string]any, error) {
+	return map[string]any{"lockdown_active": true, "lockdown_apps": appPaths}, nil
+}
+func (f *fakeTunCtrl) DisableLockdown() (map[string]any, error) {
+	return map[string]any{"lockdown_active": false}, nil
+}
 func (f *fakeTunCtrl) Close() {}
 
 func TestBlockStunSyncConsistencyAndInactiveToggle(t *testing.T) {

@@ -204,6 +204,7 @@ func main() {
 	guiPath := flag.String("gui", filepath.Join("dist", "Kestrel-Max.exe"), "path to Kestrel-Max.exe")
 	corePath := flag.String("core", filepath.Join("dist", "kestrel-max-core.exe"), "path to kestrel-max-core.exe")
 	svcPath := flag.String("svc", filepath.Join("dist", "kestrel-max-svc.exe"), "path to kestrel-max-svc.exe")
+	wintunPath := flag.String("wintun", filepath.Join("dist", "wintun.dll"), "path to official signed wintun.dll")
 	verFlag := flag.String("version", "", "version string (defaults to VERSION file)")
 	outPath := flag.String("out", filepath.Join("dist", "Kestrel-Max-Setup.exe"), "output setup executable path")
 	flag.Parse()
@@ -226,6 +227,7 @@ func main() {
 		{"Kestrel-Max.exe", *guiPath},
 		{"kestrel-max-core.exe", *corePath},
 		{"kestrel-max-svc.exe", *svcPath},
+		{"wintun.dll", *wintunPath},
 	}
 
 	entries := make([]packageEntry, 0, len(sources))

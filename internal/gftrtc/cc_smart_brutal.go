@@ -2,18 +2,20 @@ package gftrtc
 
 import (
 	mrand "math/rand/v2"
+	"runtime"
 	"sync"
 	"time"
 )
 
 const (
-	ccInitialAutoBps       = 12_000_000.0 / 8.0  // 12 Mbps initial client Auto-Probe floor
-	ccServerInitialAutoBps = 24_000_000.0 / 8.0  // 24 Mbps initial server downlink Auto-Probe floor (faster high-BDP warmup)
-	ccMinRateBps           = 2_000_000.0 / 8.0   // 2 Mbps absolute floor (prevents ~160 KB/s interactive collapse)
-	ccClientMaxAutoBps     = 60_000_000.0 / 8.0  // 60 Mbps client Auto-Probe uplink cap (prevents broadband policing amplification)
-	ccMaxAutoBps           = 600_000_000.0 / 8.0 // 600 Mbps server downlink Auto-Probe sanity cap
-	ccPolicingLossWall     = 0.10                // >10% loss under client Auto-Probe signals physical uplink policing ceiling
-	ccMaxBurstPackets      = 48                  // strictly below Linux fq default flow_limit (100p)
+	ccInitialAutoBps        = 12_000_000.0 / 8.0  // 12 Mbps initial client Auto-Probe floor
+	ccServerInitialAutoBps  = 24_000_000.0 / 8.0  // 24 Mbps initial server downlink Auto-Probe floor (faster high-BDP warmup)
+	ccMinRateBps            = 2_000_000.0 / 8.0   // 2 Mbps absolute floor (prevents ~160 KB/s interactive collapse)
+	ccClientMaxAutoBps      = 60_000_000.0 / 8.0  // 60 Mbps client Auto-Probe uplink cap (prevents broadband policing amplification)
+	ccMaxAutoBps            = 600_000_000.0 / 8.0 // 600 Mbps server downlink Auto-Probe sanity cap
+	ccPolicingLossWall      = 0.10                // >10% loss under client Auto-Probe signals physical uplink policing ceiling
+	ccMaxBurstPackets       = 24                  // server burst cap strictly below Linux fq default flow_limit (100p)
+	ccClientMaxBurstPackets = 48                  // client burst cap avoids Windows/mobile timer-tick clipping
 )
 
 type ccState uint8
@@ -52,6 +54,9 @@ type SmartBrutalCC struct {
 	policerCeilingBps  float64
 	policerBackoffExp  int
 	policerStrikeCount int
+	probeRounds        int
+	cleanCruiseRounds  int
+	cleanProbeStreak   int
 	prevRoundRate      float64
 	prevRoundGoodput   float64
 	prevRoundLoss      float64
@@ -146,6 +151,9 @@ func (c *SmartBrutalCC) resetPolicerStateLocked() {
 	c.policerCeilingBps = 0
 	c.policerBackoffExp = 0
 	c.policerStrikeCount = 0
+	c.probeRounds = 0
+	c.cleanCruiseRounds = 0
+	c.cleanProbeStreak = 0
 	c.prevRoundRate = 0
 	c.prevRoundGoodput = 0
 	c.prevRoundLoss = 0
@@ -320,18 +328,18 @@ func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, mi
 		return
 	}
 
-	// Sustained unbuffered policer detection in SlowStart/Cruise: requires 2 consecutive rounds
-	// with flat goodput and elevated/rising loss so single-round random loss bursts keep compensating.
-	if c.state == ccSlowStart || c.state == ccCruise {
+	// Sustained unbuffered policer detection in SlowStart/Cruise: requires 3 consecutive rounds
+	// with flat goodput and non-decaying elevated/rising loss so transient fq bursts don't lock the ceiling.
+	if !c.policerActive && (c.state == ccSlowStart || c.state == ccCruise) {
 		policerHit := rawGoodput > 0 && c.prevRoundGoodput > 0 &&
 			c.baseRate >= rawGoodput*1.20 &&
 			lossRate >= 0.12 &&
 			rawGoodput <= c.prevRoundGoodput*1.05 &&
 			((lossRate >= c.prevRoundLoss+0.06 && sentRate >= c.prevRoundRate*1.10) ||
-				(lossRate >= 0.15 && c.prevRoundLoss >= 0.12))
+				(lossRate >= 0.15 && c.prevRoundLoss >= 0.12 && lossRate >= c.prevRoundLoss-0.005))
 		if policerHit {
 			c.policerStrikeCount++
-			if c.policerStrikeCount >= 2 {
+			if c.policerStrikeCount >= 3 {
 				ceil := rawGoodput
 				if c.prevRoundGoodput > ceil {
 					ceil = c.prevRoundGoodput
@@ -343,10 +351,12 @@ func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, mi
 				c.policerCeilingBps = ceil
 				c.bEst = ceil
 				c.baseRate = 0.95 * ceil
-				if c.policerBackoffExp < 3 {
+				if c.policerBackoffExp < 2 {
 					c.policerBackoffExp++
 				}
 				c.policerStrikeCount = 0
+				c.cleanCruiseRounds = 0
+				c.cleanProbeStreak = 0
 				c.state = ccCruise
 				c.rttRounds = 0
 				return
@@ -413,11 +423,21 @@ func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, mi
 			c.bEst = deliveryBps
 		}
 		c.baseRate = 0.95 * c.bEst
+		if c.policerActive {
+			if lossRate < 0.03 && (rho <= 1.25 || queueDelta < 10*time.Millisecond) {
+				c.cleanCruiseRounds++
+				if c.cleanCruiseRounds >= 8 {
+					c.policerBackoffExp = 0
+				}
+			} else if lossRate >= 0.08 {
+				c.cleanCruiseRounds = 0
+			}
+		}
 		probeInterval := 8
 		probeGain := 1.15
 		if !c.isClient {
 			probeInterval = 4
-			probeGain = 1.20
+			probeGain = 1.25
 		}
 		if c.policerActive {
 			probeInterval <<= c.policerBackoffExp
@@ -427,6 +447,7 @@ func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, mi
 		}
 		if c.rttRounds >= probeInterval {
 			c.rttRounds = 0
+			c.probeRounds = 0
 			c.state = ccProbeUp
 			if rawGoodput > 0 {
 				c.probeBaseGoodput = rawGoodput
@@ -457,10 +478,13 @@ func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, mi
 			c.policerCeilingBps = ceil
 			c.bEst = ceil
 			c.baseRate = 0.95 * ceil
-			if c.policerBackoffExp < 3 {
+			if c.policerBackoffExp < 2 {
 				c.policerBackoffExp++
 			}
 			c.policerStrikeCount = 0
+			c.cleanCruiseRounds = 0
+			c.cleanProbeStreak = 0
+			c.probeRounds = 0
 			c.state = ccCruise
 			return
 		}
@@ -469,6 +493,9 @@ func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, mi
 			c.policerCeilingBps = 0
 			c.policerBackoffExp = 0
 			c.policerStrikeCount = 0
+			c.cleanCruiseRounds = 0
+			c.cleanProbeStreak = 0
+			c.probeRounds = 0
 			if deliveryBps > c.bEst {
 				if deliveryBps > maxAuto {
 					deliveryBps = maxAuto
@@ -479,7 +506,36 @@ func (c *SmartBrutalCC) OnFeedbackOWD(ackedBytes int, lossRate float64, srtt, mi
 			c.state = ccCruise
 			return
 		}
-		if (rho <= 1.35 || queueDelta < 15*time.Millisecond) && deliveryBps > c.bEst {
+		// 2-RTT propagation-delay grace: keep probing 1 extra RTT so newly sent probed packets
+		// have completed a full round-trip and appear in roundBytes.
+		if c.probeRounds == 0 && (rho <= 1.35 || queueDelta < 15*time.Millisecond) && lossRate < 0.10 {
+			c.probeRounds++
+			return
+		}
+		c.probeRounds = 0
+		if c.policerActive && lossRate < 0.05 && (rho <= 1.35 || queueDelta < 15*time.Millisecond) {
+			c.cleanProbeStreak++
+			if c.policerBackoffExp > 0 {
+				c.policerBackoffExp--
+			}
+			if c.baseRate > c.policerCeilingBps {
+				c.policerCeilingBps = c.baseRate
+			}
+			if c.baseRate > c.bEst {
+				c.bEst = c.baseRate
+				if c.bEst > maxAuto {
+					c.bEst = maxAuto
+				}
+			}
+			if c.cleanProbeStreak >= 2 {
+				c.policerActive = false
+				c.policerCeilingBps = 0
+				c.policerBackoffExp = 0
+				c.policerStrikeCount = 0
+				c.cleanCruiseRounds = 0
+				c.cleanProbeStreak = 0
+			}
+		} else if (rho <= 1.35 || queueDelta < 15*time.Millisecond) && deliveryBps > c.bEst {
 			if deliveryBps > maxAuto {
 				deliveryBps = maxAuto
 			}
@@ -522,9 +578,17 @@ func (c *SmartBrutalCC) effectiveRateLocked() float64 {
 }
 
 func (c *SmartBrutalCC) burstCapLocked(rate float64) float64 {
-	capBytes := rate * (16 * time.Millisecond).Seconds()
+	winDur := 16 * time.Millisecond
+	if !c.isClient && runtime.GOOS != "windows" {
+		winDur = 8 * time.Millisecond
+	}
+	maxPkts := ccMaxBurstPackets
+	if c.isClient {
+		maxPkts = ccClientMaxBurstPackets
+	}
+	capBytes := rate * winDur.Seconds()
 	minCap := float64(MaxUDPPayload * 4)
-	maxCap := float64(MaxUDPPayload * ccMaxBurstPackets)
+	maxCap := float64(MaxUDPPayload * maxPkts)
 	if capBytes < minCap {
 		capBytes = minCap
 	}
@@ -532,6 +596,15 @@ func (c *SmartBrutalCC) burstCapLocked(rate float64) float64 {
 		capBytes = maxCap
 	}
 	return capBytes
+}
+
+// OnLocalWriteBackpressure pauses pacing immediately when the local kernel UDP socket returns
+// backpressure (e.g. ENOBUFS/EAGAIN) without slashing baseRate or activating policer mode.
+func (c *SmartBrutalCC) OnLocalWriteBackpressure(now time.Time) {
+	c.mu.Lock()
+	c.tokenBudget = 0
+	c.lastTokenAt = now
+	c.mu.Unlock()
 }
 
 func (c *SmartBrutalCC) refillFrameSliceLocked(now time.Time) {
@@ -565,8 +638,8 @@ func (c *SmartBrutalCC) refillTokensLocked(now time.Time) {
 	if dt <= 0 {
 		return
 	}
-	if dt > 32*time.Millisecond {
-		dt = 32 * time.Millisecond
+	if dt > 20*time.Millisecond {
+		dt = 20 * time.Millisecond
 	}
 	c.lastTokenAt = now
 	rate := c.effectiveRateLocked()
@@ -577,21 +650,38 @@ func (c *SmartBrutalCC) refillTokensLocked(now time.Time) {
 	}
 }
 
-// FrameBudget returns the randomized inner frame payload ceiling (derived from 1160..1360B outer cap)
-// for the current 60fps micro-burst slice to eliminate static 1360B packet-size histogram spikes.
+// FrameBudget returns the randomized inner frame payload ceiling (derived from MinUDPPayloadJitter..MaxUDPPayload)
+// for the current 60fps micro-burst slice to eliminate static packet-size histogram spikes.
 func (c *SmartBrutalCC) FrameBudget(fecEnabled bool) int {
+	return c.FrameBudgetForMax(fecEnabled, MaxUDPPayload)
+}
+
+// FrameBudgetForMax returns the randomized inner frame payload ceiling bounded by maxOuterCap.
+// When maxOuterCap is below MaxUDPPayload (legacy peer or PMTU clamp), the slice cap folds uniformly
+// into [MinUDPPayloadJitter, maxOuterCap] so packet sizes remain diverse without pinning at maxOuterCap.
+func (c *SmartBrutalCC) FrameBudgetForMax(fecEnabled bool, maxOuterCap int) int {
+	if maxOuterCap <= 0 || maxOuterCap > MaxUDPPayload {
+		maxOuterCap = MaxUDPPayload
+	}
 	c.mu.Lock()
 	outerCap := c.frameOuterCap
 	c.mu.Unlock()
 	if outerCap < MinUDPPayloadJitter || outerCap > MaxUDPPayload {
-		outerCap = MaxUDPPayload
+		outerCap = maxOuterCap
+	}
+	if outerCap > maxOuterCap {
+		if maxOuterCap <= MinUDPPayloadJitter {
+			outerCap = maxOuterCap
+		} else {
+			outerCap = MinUDPPayloadJitter + (outerCap-MinUDPPayloadJitter)%(maxOuterCap-MinUDPPayloadJitter+1)
+		}
 	}
 	budget := outerCap - RTPOverhead - FECHeaderLen
 	if fecEnabled {
 		budget -= 2
 	}
-	if budget < 1116 {
-		budget = 1116
+	if budget < 200 {
+		budget = 200
 	}
 	return budget
 }
@@ -678,8 +768,8 @@ func (c *SmartBrutalCC) CanSend(inFlightBytes int, srtt time.Duration, now time.
 	}
 	need := float64(MaxUDPPayload) - c.tokenBudget
 	w := time.Duration((need / rate) * float64(time.Second))
-	if w < time.Millisecond {
-		w = time.Millisecond
+	if w < 250*time.Microsecond {
+		w = 250 * time.Microsecond
 	} else if w > 12*time.Millisecond {
 		w = 12 * time.Millisecond
 	}
@@ -724,8 +814,8 @@ func (c *SmartBrutalCC) AcquireSendSlot(inFlightBytes, pktBytes int, srtt time.D
 
 	deficit := need - c.tokenBudget
 	w := time.Duration((deficit / rate) * float64(time.Second))
-	if w < time.Millisecond {
-		w = time.Millisecond
+	if w < 250*time.Microsecond {
+		w = 250 * time.Microsecond
 	} else if w > 12*time.Millisecond {
 		w = 12 * time.Millisecond
 	}

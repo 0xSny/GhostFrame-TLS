@@ -3,17 +3,14 @@
 package wintun
 
 import (
-	"bytes"
-	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 	"unsafe"
 )
 
@@ -23,6 +20,9 @@ func TestStructSizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(mibIPForwardRow2{}); got != 104 {
 		t.Fatalf("mibIPForwardRow2 size=%d want 104", got)
+	}
+	if got := unsafe.Sizeof(comVariant{}); got != 24 {
+		t.Fatalf("comVariant size=%d want 24", got)
 	}
 }
 
@@ -42,19 +42,11 @@ func TestNormalizeBypassCIDR(t *testing.T) {
 	}
 }
 
-func TestEmbeddedWintunPayloadHashIfPresent(t *testing.T) {
-	rawZlib, err := os.ReadFile("wintun_amd64.zlib")
+func TestWintunDLLHashIfPresent(t *testing.T) {
+	dllPath := filepath.Join("..", "..", "dist", "wintun.dll")
+	dll, err := os.ReadFile(dllPath)
 	if err != nil {
-		t.Skip("wintun_amd64.zlib not present; run scripts/fetch_wintun.go to verify")
-	}
-	zr, err := zlib.NewReader(bytes.NewReader(rawZlib))
-	if err != nil {
-		t.Fatalf("zlib open: %v", err)
-	}
-	defer zr.Close()
-	dll, err := io.ReadAll(zr)
-	if err != nil {
-		t.Fatalf("zlib read: %v", err)
+		t.Skip("dist/wintun.dll not present; run scripts/fetch_wintun.go -out dist/wintun.dll to verify")
 	}
 	sum := sha256.Sum256(dll)
 	got := hex.EncodeToString(sum[:])
@@ -118,26 +110,33 @@ func TestRemoveDynamicBypassRoutesByDomain(t *testing.T) {
 }
 
 func TestNRPTPolicyLifecycleAndFallback(t *testing.T) {
-	origPS := runNRPTPowerShellFn
+	origApply := applyNRPTWMIFn
+	origRemoveWMI := removeNRPTWMIFn
 	origRefresh := refreshDNSPolicyFn
 	origFlush := flushDNSCacheFn
 	origRemove := removeNRPTPolicyFn
 	defer func() {
-		runNRPTPowerShellFn = origPS
+		applyNRPTWMIFn = origApply
+		removeNRPTWMIFn = origRemoveWMI
 		refreshDNSPolicyFn = origRefresh
 		flushDNSCacheFn = origFlush
 		removeNRPTPolicyFn = origRemove
 	}()
 
-	var scripts []string
-	var psErr error
+	var applied []string
+	var wmiErr error
+	wmiRemoveCalls := 0
 	refreshCount := 0
 	flushCount := 0
 	removeCount := 0
 
-	runNRPTPowerShellFn = func(_ time.Duration, script string) ([]byte, error) {
-		scripts = append(scripts, script)
-		return nil, psErr
+	applyNRPTWMIFn = func(cleanDNS string) error {
+		applied = append(applied, cleanDNS)
+		return wmiErr
+	}
+	removeNRPTWMIFn = func() error {
+		wmiRemoveCalls++
+		return wmiErr
 	}
 	refreshDNSPolicyFn = func() { refreshCount++ }
 	flushDNSCacheFn = func() { flushCount++ }
@@ -145,28 +144,29 @@ func TestNRPTPolicyLifecycleAndFallback(t *testing.T) {
 	if err := applyNRPTPolicy("not-an-ip"); err == nil {
 		t.Fatal("expected error for invalid NRPT DNS server IP")
 	}
-	if len(scripts) != 0 {
-		t.Fatalf("expected PowerShell not invoked for invalid IP, got %d calls", len(scripts))
+	if len(applied) != 0 {
+		t.Fatalf("expected WMI not invoked for invalid IP, got %d calls", len(applied))
 	}
 
 	if err := applyNRPTPolicy("198.18.0.1"); err != nil {
 		t.Fatalf("applyNRPTPolicy(198.18.0.1) failed: %v", err)
 	}
-	if len(scripts) != 1 || !strings.Contains(scripts[0], "Add-DnsClientNrptRule") ||
-		!strings.Contains(scripts[0], "KestrelMaxTun") || !strings.Contains(scripts[0], "198.18.0.1") {
-		t.Fatalf("unexpected applyNRPTPolicy script: %v", scripts)
+	if len(applied) != 1 || applied[0] != "198.18.0.1" {
+		t.Fatalf("unexpected applyNRPTWMIFn calls: %v", applied)
 	}
 
 	removeNRPTPolicy()
-	if len(scripts) != 2 || !strings.Contains(scripts[1], "Remove-DnsClientNrptRule") ||
-		!strings.Contains(scripts[1], "Get-DnsClientNrptPolicy") {
-		t.Fatalf("unexpected removeNRPTPolicy script: %v", scripts)
+	if wmiRemoveCalls != 1 {
+		t.Fatalf("expected removeNRPTWMIFn called once, got %d", wmiRemoveCalls)
+	}
+	if refreshCount != 0 {
+		t.Fatalf("expected no refresh fallback when WMI succeeds, got %d", refreshCount)
 	}
 
-	psErr = errors.New("powershell unavailable")
+	wmiErr = errors.New("wmi unavailable")
 	removeNRPTPolicy()
 	if refreshCount != 1 {
-		t.Fatalf("expected refreshDNSPolicyFn fallback when PowerShell fails, got %d", refreshCount)
+		t.Fatalf("expected refreshDNSPolicyFn fallback when WMI fails, got %d", refreshCount)
 	}
 
 	removeNRPTPolicyFn = func() { removeCount++ }
@@ -178,4 +178,32 @@ func TestNRPTPolicyLifecycleAndFallback(t *testing.T) {
 	if removeCount != 2 || flushCount != 2 {
 		t.Fatalf("expected CleanupStaleNetworkState to remove NRPT and flush DNS, got remove=%d flush=%d", removeCount, flushCount)
 	}
+
+	TeardownAdapterConfigKeepNRPT(nil)
+	if removeCount != 2 || flushCount != 3 {
+		t.Fatalf("expected TeardownAdapterConfigKeepNRPT to skip removeNRPT and flush DNS, got remove=%d flush=%d", removeCount, flushCount)
+	}
+	CleanupStaleRoutesOnly()
+	if removeCount != 2 || flushCount != 4 {
+		t.Fatalf("expected CleanupStaleRoutesOnly to skip removeNRPT and flush DNS, got remove=%d flush=%d", removeCount, flushCount)
+	}
+}
+
+func TestNRPTWMIReadOnlySmoke(t *testing.T) {
+	rules, policies, err := probeNRPTWMIReadOnly()
+	if err != nil {
+		t.Fatalf("probeNRPTWMIReadOnly failed: %v", err)
+	}
+	t.Logf("WMI NRPT read-only probe succeeded: rules=%d policies=%d", rules, policies)
+}
+
+func TestFirewallCOMReadOnlySmoke(t *testing.T) {
+	count, err := probeFirewallCOMReadOnly()
+	if err != nil {
+		t.Fatalf("probeFirewallCOMReadOnly failed: %v", err)
+	}
+	if count < 0 {
+		t.Fatalf("unexpected negative firewall rule count: %d", count)
+	}
+	t.Logf("Firewall COM read-only probe succeeded: rules=%d", count)
 }

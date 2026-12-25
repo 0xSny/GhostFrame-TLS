@@ -10,6 +10,8 @@ type TunController interface {
 	UninstallService() error
 	SetEnabled(enabled bool) error
 	UpdateOptions(mtu int, strictRoute bool, stackMode string, bypassDomains, excludeCIDRs []string) error
+	EnableLockdown(appPaths []string, callerPID uint32) (map[string]any, error)
+	DisableLockdown() (map[string]any, error)
 	SyncEngineState()
 	SyncEngineStateStrict() error
 	Close()

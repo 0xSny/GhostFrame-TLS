@@ -1,4 +1,4 @@
-//go:build windows && !wintun_embed
+//go:build windows
 
 package wintun
 
@@ -28,5 +28,5 @@ func EnsureDLL() (string, error) {
 		}
 		return "", fmt.Errorf("wintun: %s sha256 mismatch", cand)
 	}
-	return "", fmt.Errorf("wintun.dll not found (build with -tags wintun_embed after running scripts/fetch_wintun.go)")
+	return "", fmt.Errorf("wintun.dll not found next to executable or in %s", SecureBinDir())
 }

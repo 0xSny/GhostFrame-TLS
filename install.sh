@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kestrel (Kestrel-RTC) v4.2.36 Installer (Server + Phicomm N1 / OpenWrt / Linux Client)
+# Kestrel (Kestrel-RTC) v4.2.38 Installer (Server + Phicomm N1 / OpenWrt / Linux Client)
 REPO="0xSny/Ghost"
 ROLE="server"
 UNATTENDED=0
@@ -25,7 +25,7 @@ die()  { printf "\033[1;31m[×]\033[0m %s\n" "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-Kestrel (Kestrel-RTC) v4.2.36 Installer
+Kestrel (Kestrel-RTC) v4.2.38 Installer
 
 Usage:
   install.sh [options]
@@ -154,6 +154,14 @@ net.ipv4.udp_wmem_min = 65536
 net.core.netdev_max_backlog = 16384
 EOF
     sysctl --system >/dev/null 2>&1 || true
+    # Best-effort raise fq flow_limit above kernel default 100p to prevent burst tail drops.
+    if command -v tc >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; then
+      local default_iface
+      default_iface="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+      if [[ -n "$default_iface" ]]; then
+        tc qdisc replace dev "$default_iface" root fq flow_limit 1024 limit 20000 2>/dev/null || true
+      fi
+    fi
     ok "Applied BBR + fq and 32MB Kestrel-RTC UDP buffers (/etc/sysctl.d/99-ksl-rtc.conf)"
   fi
 }
@@ -506,7 +514,7 @@ EOF
 
   cat > /etc/systemd/system/kestrel.service <<'EOF'
 [Unit]
-Description=Kestrel (Kestrel-RTC) v4.2.36 Dual-Stack Server
+Description=Kestrel (Kestrel-RTC) v4.2.38 Dual-Stack Server
 After=network-online.target
 Wants=network-online.target
 
@@ -558,7 +566,7 @@ install_client() {
     fi
     cat > /etc/systemd/system/kestrel-core.service <<EOF
 [Unit]
-Description=Kestrel (Kestrel-RTC) v4.2.36 Headless Core Daemon
+Description=Kestrel (Kestrel-RTC) v4.2.38 Headless Core Daemon
 After=network-online.target
 Wants=network-online.target
 

@@ -4,6 +4,8 @@ package tunsvc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +20,8 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"ghostframe/internal/wintun"
 )
 
 var (
@@ -176,6 +180,22 @@ func InstallAndStart(svcExePath string) error {
 	if !strings.EqualFold(srcAbs, dstExe) {
 		if err := copyFileAtomic(srcAbs, dstExe); err != nil {
 			return fmt.Errorf("install service binary: %w", err)
+		}
+	}
+
+	srcDLL := filepath.Join(filepath.Dir(srcAbs), "wintun.dll")
+	dstDLL := filepath.Join(targetDir, "wintun.dll")
+	if !strings.EqualFold(srcDLL, dstDLL) {
+		if raw, derr := os.ReadFile(srcDLL); derr == nil {
+			sum := sha256.Sum256(raw)
+			if !strings.EqualFold(hex.EncodeToString(sum[:]), wintun.ExpectedWintunAMD64SHA256) {
+				return fmt.Errorf("install wintun.dll: sha256 mismatch")
+			}
+			if err := copyFileAtomic(srcDLL, dstDLL); err != nil {
+				return fmt.Errorf("install wintun.dll: %w", err)
+			}
+		} else if _, statErr := os.Stat(dstDLL); statErr != nil {
+			return fmt.Errorf("wintun.dll missing next to kestrel-max-svc.exe")
 		}
 	}
 

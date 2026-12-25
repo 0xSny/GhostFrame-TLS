@@ -3,16 +3,13 @@
 package wintun
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -24,7 +21,6 @@ const (
 	nrptRegPath         = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig\KestrelMaxTun`
 	nrptRuleComment     = "KestrelMaxTun"
 	nrptSyncComment     = "KestrelMaxTunSync"
-	nrptCommandTimeout  = 5 * time.Second
 	rpForce             = 0x1
 	tunIPv4Addr         = "198.18.0.2"
 	tunIPv4DNS          = "198.18.0.1"
@@ -167,14 +163,15 @@ type persistedTunState struct {
 }
 
 var (
-	addRouteFn          = addRoute
-	deleteRouteFn       = deleteRoute
-	saveTunStateFn      = saveTunState
-	applyNRPTPolicyFn   = applyNRPTPolicy
-	removeNRPTPolicyFn  = removeNRPTPolicy
-	refreshDNSPolicyFn  = refreshWindowsDNSPolicy
-	flushDNSCacheFn     = FlushDNSCache
-	runNRPTPowerShellFn = runPowerShellHidden
+	addRouteFn         = addRoute
+	deleteRouteFn      = deleteRoute
+	saveTunStateFn     = saveTunState
+	applyNRPTPolicyFn  = applyNRPTPolicy
+	removeNRPTPolicyFn = removeNRPTPolicy
+	applyNRPTWMIFn     = applyNRPTPolicyWMI
+	removeNRPTWMIFn    = removeNRPTPolicyWMI
+	refreshDNSPolicyFn = refreshWindowsDNSPolicy
+	flushDNSCacheFn    = FlushDNSCache
 )
 
 func stateFilePath() string {
@@ -219,7 +216,18 @@ func FlushDNSCache() {
 
 // CleanupStaleNetworkState idempotently removes any leftover NRPT policy and bypass static routes.
 func CleanupStaleNetworkState() {
-	removeNRPTPolicyFn()
+	cleanupStaleNetworkState(false)
+}
+
+// CleanupStaleRoutesOnly idempotently removes any leftover bypass static routes while keeping NRPT intact.
+func CleanupStaleRoutesOnly() {
+	cleanupStaleNetworkState(true)
+}
+
+func cleanupStaleNetworkState(keepNRPT bool) {
+	if !keepNRPT {
+		removeNRPTPolicyFn()
+	}
 
 	raw, err := os.ReadFile(stateFilePath())
 	if err == nil {
@@ -314,7 +322,18 @@ func ConfigureAdapter(luid uint64, opts NetConfigOptions) (*persistedTunState, e
 
 // TeardownAdapterConfig removes NRPT policies and static bypass routes added during ConfigureAdapter.
 func TeardownAdapterConfig(st *persistedTunState) {
-	removeNRPTPolicyFn()
+	teardownAdapterConfig(st, false)
+}
+
+// TeardownAdapterConfigKeepNRPT removes static bypass routes added during ConfigureAdapter while keeping NRPT intact.
+func TeardownAdapterConfigKeepNRPT(st *persistedTunState) {
+	teardownAdapterConfig(st, true)
+}
+
+func teardownAdapterConfig(st *persistedTunState, keepNRPT bool) {
+	if !keepNRPT {
+		removeNRPTPolicyFn()
+	}
 	if st != nil {
 		st.mu.Lock()
 		st.closed = true
@@ -470,22 +489,6 @@ func setInterfaceDNS(luid uint64, isIPv6 bool, dnsServer string) error {
 	return k.SetStringValue("NameServer", dnsServer)
 }
 
-func runPowerShellHidden(timeout time.Duration, script string) ([]byte, error) {
-	if timeout <= 0 {
-		timeout = nrptCommandTimeout
-	}
-	psPath := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	if _, err := os.Stat(psPath); err != nil {
-		psPath = "powershell.exe"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	const createNoWindow = 0x08000000
-	cmd := exec.CommandContext(ctx, psPath, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	return cmd.CombinedOutput()
-}
-
 func refreshWindowsDNSPolicy() {
 	if pRefreshPolicyEx.Find() != nil {
 		return
@@ -510,19 +513,11 @@ func applyNRPTPolicy(dnsServer string) error {
 	// Remove any legacy non-GUID key written by older versions.
 	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nrptRegPath)
 
-	script := fmt.Sprintf(
-		`$ErrorActionPreference='Stop'; `+
-			`Get-DnsClientNrptRule -ErrorAction SilentlyContinue | `+
-			`Where-Object { $_.Comment -eq '%s' -or $_.Comment -eq '%s' -or ($_.Namespace -contains '.' -and $_.NameServers -contains '%s') } | `+
-			`ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }; `+
-			`Add-DnsClientNrptRule -Namespace '.' -NameServers '%s' -Comment '%s' -ErrorAction Stop | Out-Null`,
-		nrptRuleComment, nrptSyncComment, tunIPv4DNS, cleanDNS, nrptRuleComment,
-	)
-	if _, err := runNRPTPowerShellFn(nrptCommandTimeout, script); err == nil {
+	if err := applyNRPTWMIFn(cleanDNS); err == nil {
 		return nil
 	}
 
-	// Fallback if PowerShell/DnsClient module is unavailable.
+	// Fallback if WMI DnsClient provider is unavailable.
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, nrptRegPath, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -546,21 +541,8 @@ func applyNRPTPolicy(dnsServer string) error {
 
 func removeNRPTPolicy() {
 	legacyDeleted := registry.DeleteKey(registry.LOCAL_MACHINE, nrptRegPath) == nil
-
-	script := fmt.Sprintf(
-		`$ErrorActionPreference='SilentlyContinue'; `+
-			`Get-DnsClientNrptRule -ErrorAction SilentlyContinue | `+
-			`Where-Object { $_.Comment -eq '%s' -or $_.Comment -eq '%s' -or ($_.Namespace -contains '.' -and $_.NameServers -contains '%s') } | `+
-			`ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }; `+
-			`$ghost = Get-DnsClientNrptPolicy -ErrorAction SilentlyContinue | Where-Object { $_.Namespace -eq '.' -and $_.NameServers -contains '%s' }; `+
-			`if ($ghost) { `+
-			`$r = Add-DnsClientNrptRule -Namespace '.kestrel-nrpt-sync.invalid' -NameServers '127.0.0.1' -Comment '%s' -PassThru -ErrorAction SilentlyContinue; `+
-			`if ($r) { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction SilentlyContinue } `+
-			`}`,
-		nrptRuleComment, nrptSyncComment, tunIPv4DNS, tunIPv4DNS, nrptSyncComment,
-	)
-	_, psErr := runNRPTPowerShellFn(nrptCommandTimeout, script)
-	if legacyDeleted || psErr != nil {
+	wmiErr := removeNRPTWMIFn()
+	if legacyDeleted || wmiErr != nil {
 		refreshDNSPolicyFn()
 	}
 }
@@ -728,39 +710,10 @@ func EnsureSystemTCPFirewallRule(exePath string) {
 	if strings.TrimSpace(exePath) == "" {
 		return
 	}
-	const createNoWindow = 0x08000000
-	netsh := filepath.Join(os.Getenv("SystemRoot"), "System32", "netsh.exe")
-	if _, err := os.Stat(netsh); err != nil {
-		netsh = "netsh.exe"
-	}
-	// Delete any stale rule first so exePath updates cleanly.
-	del := exec.Command(netsh, "advfirewall", "firewall", "delete", "rule", "name="+fwRuleNameSystemTCP)
-	del.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	_ = del.Run()
-
-	add := exec.Command(
-		netsh, "advfirewall", "firewall", "add", "rule",
-		"name="+fwRuleNameSystemTCP,
-		"dir=in",
-		"action=allow",
-		"protocol=TCP",
-		"localip=198.18.0.2",
-		"remoteip=198.18.0.3",
-		"program="+exePath,
-		"profile=any",
-	)
-	add.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	_ = add.Run()
+	_ = ensureSystemTCPFirewallRuleCOM(exePath)
 }
 
 // RemoveSystemTCPFirewallRule deletes the scoped Mixed/System TCP NAT firewall rule.
 func RemoveSystemTCPFirewallRule() {
-	const createNoWindow = 0x08000000
-	netsh := filepath.Join(os.Getenv("SystemRoot"), "System32", "netsh.exe")
-	if _, err := os.Stat(netsh); err != nil {
-		netsh = "netsh.exe"
-	}
-	del := exec.Command(netsh, "advfirewall", "firewall", "delete", "rule", "name="+fwRuleNameSystemTCP)
-	del.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	_ = del.Run()
+	_ = removeSystemTCPFirewallRuleCOM()
 }

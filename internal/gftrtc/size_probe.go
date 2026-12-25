@@ -320,12 +320,18 @@ func (s *RTCSession) CalibrateSizeWindow(ctx context.Context) (dropLo, dropHi, m
 	}
 
 	// Coarse grid with per-run small jitter and shuffled probe order to avoid static staircase patterns.
-	baseGrid := []uint16{220, 320, 420, 520, 640, 800, 1024, 1200, MaxUDPPayload}
+	ceil := uint16(s.peerMaxWire())
+	baseGrid := []uint16{220, 320, 420, 520, 640, 800, 1024, 1200, LegacyMaxUDPPayload}
+	if ceil > LegacyMaxUDPPayload {
+		baseGrid = append(baseGrid, ceil)
+	} else if ceil < LegacyMaxUDPPayload {
+		baseGrid[len(baseGrid)-1] = ceil
+	}
 	grid := make([]uint16, len(baseGrid))
 	order := make([]int, len(baseGrid))
 	for i, sz := range baseGrid {
 		jit := uint16(0)
-		if sz < MaxUDPPayload-8 {
+		if sz < ceil-8 {
 			jit = uint16(mrand.IntN(8))
 		}
 		grid[i] = sz + jit
@@ -475,6 +481,9 @@ func (s *RTCSession) handleInboundSizeProbeReq(round, targetWire, canaryWire uin
 	sendResp := func(sz uint16) {
 		if sz == 0 {
 			return
+		}
+		if maxW := uint16(s.peerMaxWire()); sz > maxW {
+			sz = maxW
 		}
 		fr := encodeFrameSizeProbeResp(round, sz)
 		plain := make([]byte, FECHeaderLen+len(fr))

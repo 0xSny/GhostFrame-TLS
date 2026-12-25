@@ -327,3 +327,29 @@ func ApplyKernelSysctl(confPath string, runCmd func(string, ...string) ([]byte, 
 	}
 	return nil
 }
+
+// TuneFQFlowLimit best-effort raises the default egress interface's fq flow_limit to 1024p
+// to avoid local burst tail drops under high-BDP Kestrel-RTC pacing.
+func TuneFQFlowLimit(runCmd func(string, ...string) ([]byte, error)) {
+	if runCmd == nil {
+		runCmd = func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		}
+	}
+	out, err := runCmd("ip", "route", "show", "default")
+	if err != nil {
+		return
+	}
+	fields := strings.Fields(string(out))
+	var dev string
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] == "dev" {
+			dev = fields[i+1]
+			break
+		}
+	}
+	if dev == "" {
+		return
+	}
+	_, _ = runCmd("tc", "qdisc", "replace", "dev", dev, "root", "fq", "flow_limit", "1024", "limit", "20000")
+}

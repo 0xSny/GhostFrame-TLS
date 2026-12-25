@@ -797,14 +797,17 @@ pub fn schedule_self_delete(install_dir: &Path) {
         GUI_EXE,
         CORE_EXE,
         SVC_EXE,
+        "wintun.dll",
         UNINSTALL_EXE,
         "Kestrel-Max.exe.tmp",
         "kestrel-max-core.exe.tmp",
         "kestrel-max-svc.exe.tmp",
+        "wintun.dll.tmp",
         "Uninstall.exe.tmp",
         "Kestrel-Max.exe.old",
         "kestrel-max-core.exe.old",
         "kestrel-max-svc.exe.old",
+        "wintun.dll.old",
         "Uninstall.exe.old",
     ];
     let mut cmds = Vec::with_capacity(files.len() + 2);

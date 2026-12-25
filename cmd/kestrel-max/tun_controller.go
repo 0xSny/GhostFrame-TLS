@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ghostframe/internal/client"
@@ -16,33 +17,104 @@ import (
 	"ghostframe/internal/tunsvc"
 )
 
+type tunEngine interface {
+	TunConfig() (enabled bool, mtu int, strictRoute bool, bypassDomains []string)
+	SetTunConfig(enabled bool, mtu int, strictRoute bool, bypassDomains []string) error
+	TunStack() string
+	TunExcludeCIDRs() []string
+	SetTunAdvanced(stackMode string, excludeCIDRs []string) error
+	BlockStunBypass() bool
+	StatusForTab(tab string) map[string]any
+	IsConnected() bool
+	ExternalTunActive() bool
+	SetExternalTunActive(active bool)
+	SetDirectDNSBypass(active bool)
+	SocksListenAddr() string
+	IPv6Enabled() bool
+	NodeHostIPs() []string
+	NodeHostIPv6s() []string
+	Logf(format string, args ...any)
+}
+
+type tunSvcClient interface {
+	Status(ctx context.Context) (tunsvc.StatusResponse, error)
+	Start(ctx context.Context, req tunsvc.StartRequest) (tunsvc.StatusResponse, error)
+	Stop(ctx context.Context) error
+	UpdateUpstream(ctx context.Context, req tunsvc.UpstreamRequest) error
+	UpdateBypass(ctx context.Context, req tunsvc.BypassRequest) error
+	EnableLockdown(ctx context.Context, req tunsvc.LockdownRequest) (tunsvc.StatusResponse, error)
+	DisableLockdown(ctx context.Context) (tunsvc.StatusResponse, error)
+}
+
 type maxTunController struct {
-	mu           sync.Mutex
-	eng          *client.Engine
-	cli          *tunsvc.Client
-	running      bool
-	lastMTU      int
-	lastSR       bool
-	lastV6       bool
-	lastS5       string
-	lastStack    string
-	lastExclude  string
+	syncMu      sync.Mutex
+	stateMu     sync.Mutex
+	syncing     atomic.Bool
+	syncPending atomic.Bool
+
+	eng              tunEngine
+	cli              tunSvcClient
+	querySvcState    func() tunsvc.ServiceInstallState
+	refreshPhysIface func() (netbind.WindowsDefaultInterface, bool)
+	startTimeout     time.Duration
+	statusTimeout    time.Duration
+
+	running           bool
+	lastMTU           int
+	lastSR            bool
+	lastV6            bool
+	lastS5            string
+	lastStack         string
+	lastExclude       string
 	lastPhysLUID      uint64
 	lastPhysGW        string
 	lastErr           string
 	idlePolicySynced  bool
 	lastIdleBlockStun bool
-	stopWD            chan struct{}
-	wdOnce       sync.Once
-	closeOnce    sync.Once
+
+	stopWD    chan struct{}
+	wdOnce    sync.Once
+	closeOnce sync.Once
 }
 
 func newMaxTunController(eng *client.Engine) *maxTunController {
 	return &maxTunController{
-		eng:    eng,
-		cli:    tunsvc.NewClient(tunsvc.PipeName),
-		stopWD: make(chan struct{}),
+		eng:              eng,
+		cli:              tunsvc.NewClient(tunsvc.PipeName),
+		querySvcState:    tunsvc.QueryServiceState,
+		refreshPhysIface: netbind.RefreshWindowsDefaultInterface,
+		startTimeout:     25 * time.Second,
+		statusTimeout:    900 * time.Millisecond,
+		stopWD:           make(chan struct{}),
 	}
+}
+
+func (c *maxTunController) getStatusTimeout() time.Duration {
+	if c.statusTimeout > 0 {
+		return c.statusTimeout
+	}
+	return 900 * time.Millisecond
+}
+
+func (c *maxTunController) getStartTimeout() time.Duration {
+	if c.startTimeout > 0 {
+		return c.startTimeout
+	}
+	return 25 * time.Second
+}
+
+func (c *maxTunController) svcState() tunsvc.ServiceInstallState {
+	if c.querySvcState != nil {
+		return c.querySvcState()
+	}
+	return tunsvc.QueryServiceState()
+}
+
+func (c *maxTunController) physIface() (netbind.WindowsDefaultInterface, bool) {
+	if c.refreshPhysIface != nil {
+		return c.refreshPhysIface()
+	}
+	return netbind.RefreshWindowsDefaultInterface()
 }
 
 func findServiceBinary() string {
@@ -60,38 +132,38 @@ func findServiceBinary() string {
 }
 
 func (c *maxTunController) Status() map[string]any {
-	svcState := tunsvc.QueryServiceState()
+	svcState := c.svcState()
 	enabled, mtu, strict, domains := c.eng.TunConfig()
 	stackMode := c.eng.TunStack()
 	excludeCIDRs := c.eng.TunExcludeCIDRs()
 
 	out := map[string]any{
-		"supported":      true,
-		"service_state":  string(svcState),
-		"service_name":   tunsvc.ServiceName,
-		"tun_enabled":    enabled,
-		"tun_active":     false,
-		"mtu":            mtu,
-		"strict_route":   strict,
-		"stack_mode":     stackMode,
+		"supported":         true,
+		"service_state":     string(svcState),
+		"service_name":      tunsvc.ServiceName,
+		"tun_enabled":       enabled,
+		"tun_active":        false,
+		"mtu":               mtu,
+		"strict_route":      strict,
+		"stack_mode":        stackMode,
 		"bypass_domains":    domains,
 		"exclude_cidrs":     excludeCIDRs,
 		"block_stun_bypass": c.eng.BlockStunBypass(),
 	}
 
-	c.mu.Lock()
+	c.stateMu.Lock()
 	lastErr := c.lastErr
-	c.mu.Unlock()
+	c.stateMu.Unlock()
 
 	if svcState == tunsvc.StateRunning {
-		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), c.getStatusTimeout())
 		st, err := c.cli.Status(ctx)
 		cancel()
 		if err == nil {
-			if !st.TunActive {
-				c.mu.Lock()
+			if !st.TunActive && !c.syncing.Load() {
+				c.stateMu.Lock()
 				c.running = false
-				c.mu.Unlock()
+				c.stateMu.Unlock()
 			}
 			out["tun_active"] = st.TunActive
 			out["adapter_name"] = st.AdapterName
@@ -99,6 +171,9 @@ func (c *maxTunController) Status() map[string]any {
 			out["physical_iface"] = st.PhysicalIface
 			out["physical_gateway"] = st.PhysicalGateway
 			out["effective_stack"] = st.EffectiveStack
+			out["lockdown_active"] = st.LockdownActive
+			out["lockdown_apps"] = st.LockdownApps
+			out["lockdown_dns_blackhole"] = st.LockdownDNSBlackhole
 			out["stats"] = st.Stats
 			if st.TunActive {
 				out["block_stun_bypass"] = st.BlockStunBypass
@@ -149,7 +224,7 @@ func (c *maxTunController) UninstallService() error {
 func (c *maxTunController) SetEnabled(enabled bool) error {
 	_, mtu, strict, domains := c.eng.TunConfig()
 	if enabled {
-		if tunsvc.QueryServiceState() != tunsvc.StateRunning {
+		if c.svcState() != tunsvc.StateRunning {
 			return errors.New("TUN 服务尚未安装或未运行，请先点击「授权安装服务」")
 		}
 	}
@@ -173,23 +248,71 @@ func (c *maxTunController) UpdateOptions(mtu int, strictRoute bool, stackMode st
 	return c.syncInternal(true)
 }
 
+func lockdownStatusMap(st tunsvc.StatusResponse) map[string]any {
+	return map[string]any{
+		"tun_active":             st.TunActive,
+		"lockdown_active":        st.LockdownActive,
+		"lockdown_apps":          st.LockdownApps,
+		"lockdown_dns_blackhole": st.LockdownDNSBlackhole,
+	}
+}
+
+func (c *maxTunController) EnableLockdown(appPaths []string, callerPID uint32) (map[string]any, error) {
+	if c.svcState() != tunsvc.StateRunning {
+		return nil, errors.New("KestrelMaxService 未运行，无法启用 WFP 内核硬锁")
+	}
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := c.cli.EnableLockdown(ctx, tunsvc.LockdownRequest{
+		AppPaths:  appPaths,
+		CallerPID: callerPID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return lockdownStatusMap(st), nil
+}
+
+func (c *maxTunController) DisableLockdown() (map[string]any, error) {
+	if c.svcState() != tunsvc.StateRunning {
+		return nil, errors.New("KestrelMaxService 未运行")
+	}
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := c.cli.DisableLockdown(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return lockdownStatusMap(st), nil
+}
+
 func (c *maxTunController) SyncEngineState() {
-	_ = c.syncInternal(false)
+	if !c.syncMu.TryLock() {
+		c.syncPending.Store(true)
+		return
+	}
+	defer c.syncMu.Unlock()
+	_ = c.syncInternalLocked(false)
+	for c.syncPending.Swap(false) {
+		_ = c.syncInternalLocked(false)
+	}
 }
 
 func (c *maxTunController) SyncEngineStateStrict() error {
 	enabled, _, _, domains := c.eng.TunConfig()
-	svcState := tunsvc.QueryServiceState()
-	c.mu.Lock()
+	svcState := c.svcState()
+	c.stateMu.Lock()
 	wasRunning := c.running
-	c.mu.Unlock()
+	c.stateMu.Unlock()
 
 	if !enabled || svcState != tunsvc.StateRunning {
 		if !wasRunning && !c.eng.ExternalTunActive() {
 			if svcState == tunsvc.StateRunning {
-				c.mu.Lock()
-				c.syncIdleBypassLocked(domains)
-				c.mu.Unlock()
+				c.syncIdleBypass(domains)
 			}
 			return nil
 		}
@@ -197,14 +320,12 @@ func (c *maxTunController) SyncEngineStateStrict() error {
 	}
 
 	if !wasRunning && !c.eng.ExternalTunActive() {
-		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), c.getStatusTimeout())
 		st, err := c.cli.Status(ctx)
 		cancel()
 		if err != nil || !st.TunActive {
 			if err == nil {
-				c.mu.Lock()
-				c.syncIdleBypassLocked(domains)
-				c.mu.Unlock()
+				c.syncIdleBypass(domains)
 			}
 			return nil
 		}
@@ -212,22 +333,27 @@ func (c *maxTunController) SyncEngineStateStrict() error {
 	return c.syncInternal(false)
 }
 
-func (c *maxTunController) syncIdleBypassLocked(domains []string) {
-	if tunsvc.QueryServiceState() != tunsvc.StateRunning {
+func (c *maxTunController) syncIdleBypass(domains []string) {
+	if c.svcState() != tunsvc.StateRunning {
 		return
 	}
 	blockStun := c.eng.BlockStunBypass()
-	if c.idlePolicySynced && c.lastIdleBlockStun == blockStun {
+	c.stateMu.Lock()
+	alreadySynced := c.idlePolicySynced && c.lastIdleBlockStun == blockStun
+	c.stateMu.Unlock()
+	if alreadySynced {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), c.getStatusTimeout())
 	_ = c.cli.UpdateBypass(ctx, tunsvc.BypassRequest{
 		BypassDomains:   domains,
 		BlockStunBypass: blockStun,
 	})
 	cancel()
+	c.stateMu.Lock()
 	c.idlePolicySynced = true
 	c.lastIdleBlockStun = blockStun
+	c.stateMu.Unlock()
 }
 
 func (c *maxTunController) StartWatchdog() {
@@ -236,12 +362,84 @@ func (c *maxTunController) StartWatchdog() {
 	})
 }
 
+type watchdogState struct {
+	backoff          time.Duration
+	nextRetryAt      time.Time
+	statusFailStreak int
+}
+
+func (c *maxTunController) watchdogStep(now time.Time, ws *watchdogState) {
+	const maxBackoff = 20 * time.Second
+	if ws.backoff <= 0 {
+		ws.backoff = 5 * time.Second
+	}
+
+	enabled, _, _, _ := c.eng.TunConfig()
+	stOverview := c.eng.StatusForTab("overview")
+	routeMode, _ := stOverview["route_mode"].(string)
+	wantActive := enabled && c.eng.IsConnected() && routeMode != string(client.RouteCore) && routeMode != string(client.RouteDirect)
+	if !wantActive {
+		ws.backoff = 5 * time.Second
+		ws.nextRetryAt = time.Time{}
+		ws.statusFailStreak = 0
+		return
+	}
+
+	if c.syncing.Load() {
+		return
+	}
+
+	svcState := c.svcState()
+	if svcState != tunsvc.StateRunning {
+		c.stateMu.Lock()
+		c.running = false
+		c.stateMu.Unlock()
+		if c.eng.ExternalTunActive() {
+			c.eng.SetExternalTunActive(false)
+		}
+		ws.statusFailStreak = 0
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), c.getStatusTimeout())
+	st, err := c.cli.Status(ctx)
+	cancel()
+	if err == nil && st.TunActive {
+		ws.backoff = 5 * time.Second
+		ws.nextRetryAt = time.Time{}
+		ws.statusFailStreak = 0
+		return
+	}
+
+	if err != nil {
+		ws.statusFailStreak++
+		if ws.statusFailStreak < 2 {
+			return
+		}
+	} else {
+		ws.statusFailStreak = 0
+	}
+
+	if !ws.nextRetryAt.IsZero() && now.Before(ws.nextRetryAt) {
+		return
+	}
+	if serr := c.syncInternal(true); serr != nil {
+		ws.nextRetryAt = now.Add(ws.backoff)
+		ws.backoff *= 2
+		if ws.backoff > maxBackoff {
+			ws.backoff = maxBackoff
+		}
+	} else {
+		ws.backoff = 5 * time.Second
+		ws.nextRetryAt = time.Time{}
+		ws.statusFailStreak = 0
+	}
+}
+
 func (c *maxTunController) watchdogLoop() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	var nextRetryAt time.Time
-	backoff := 5 * time.Second
-	const maxBackoff = 20 * time.Second
+	ws := watchdogState{backoff: 5 * time.Second}
 
 	for {
 		select {
@@ -249,57 +447,7 @@ func (c *maxTunController) watchdogLoop() {
 			return
 		case <-ticker.C:
 		}
-
-		enabled, _, _, _ := c.eng.TunConfig()
-		stOverview := c.eng.StatusForTab("overview")
-		routeMode, _ := stOverview["route_mode"].(string)
-		wantActive := enabled && c.eng.IsConnected() && routeMode != string(client.RouteCore) && routeMode != string(client.RouteDirect)
-		if !wantActive {
-			backoff = 5 * time.Second
-			nextRetryAt = time.Time{}
-			continue
-		}
-
-		svcState := tunsvc.QueryServiceState()
-		if svcState != tunsvc.StateRunning {
-			c.mu.Lock()
-			c.running = false
-			c.mu.Unlock()
-			if c.eng.ExternalTunActive() {
-				c.eng.SetExternalTunActive(false)
-			}
-			continue
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
-		st, err := c.cli.Status(ctx)
-		cancel()
-		if err == nil && st.TunActive {
-			backoff = 5 * time.Second
-			nextRetryAt = time.Time{}
-			continue
-		}
-
-		c.mu.Lock()
-		c.running = false
-		c.mu.Unlock()
-		if c.eng.ExternalTunActive() {
-			c.eng.SetExternalTunActive(false)
-		}
-
-		if !nextRetryAt.IsZero() && time.Now().Before(nextRetryAt) {
-			continue
-		}
-		if serr := c.syncInternal(true); serr != nil {
-			nextRetryAt = time.Now().Add(backoff)
-			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-		} else {
-			backoff = 5 * time.Second
-			nextRetryAt = time.Time{}
-		}
+		c.watchdogStep(time.Now(), &ws)
 	}
 }
 
@@ -312,25 +460,44 @@ func (c *maxTunController) Close() {
 }
 
 func (c *maxTunController) setErr(msg string) {
-	c.mu.Lock()
+	c.stateMu.Lock()
 	c.lastErr = msg
-	c.mu.Unlock()
+	c.stateMu.Unlock()
 }
 
 func (c *maxTunController) stopLockedWrapper() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.running || tunsvc.QueryServiceState() == tunsvc.StateRunning {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	c.stateMu.Lock()
+	wasRunning := c.running
+	c.stateMu.Unlock()
+	if wasRunning || c.svcState() == tunsvc.StateRunning {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = c.cli.Stop(ctx)
 		cancel()
 	}
+	c.stateMu.Lock()
 	c.running = false
+	c.stateMu.Unlock()
 }
 
 func (c *maxTunController) syncInternal(forceRestart bool) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	err := c.syncInternalLocked(forceRestart)
+	for c.syncPending.Swap(false) {
+		_ = c.syncInternalLocked(false)
+	}
+	return err
+}
+
+func isTunNotActiveErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "tun not active")
+}
+
+func (c *maxTunController) syncInternalLocked(forceRestart bool) error {
+	c.syncing.Store(true)
+	defer c.syncing.Store(false)
 
 	enabled, mtu, strict, domains := c.eng.TunConfig()
 	stackMode := c.eng.TunStack()
@@ -342,21 +509,26 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 	wantActive := enabled && connected && routeMode != string(client.RouteCore) && routeMode != string(client.RouteDirect)
 
 	if !wantActive {
-		if c.running {
+		c.stateMu.Lock()
+		wasRunning := c.running
+		c.stateMu.Unlock()
+		if wasRunning {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = c.cli.Stop(ctx)
 			cancel()
+			c.stateMu.Lock()
 			c.running = false
+			c.stateMu.Unlock()
 		}
 		c.eng.SetExternalTunActive(false)
-		c.syncIdleBypassLocked(domains)
+		c.syncIdleBypass(domains)
 		return nil
 	}
 
-	if tunsvc.QueryServiceState() != tunsvc.StateRunning {
+	if c.svcState() != tunsvc.StateRunning {
 		c.eng.SetExternalTunActive(false)
 		err := errors.New("KestrelMaxService 未运行")
-		c.lastErr = err.Error()
+		c.setErr(err.Error())
 		return err
 	}
 
@@ -364,7 +536,7 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 	if !tunsvc.ValidateLoopbackAddr(socksAddr) {
 		c.eng.SetExternalTunActive(false)
 		err := errors.New("本地 SOCKS5 监听地址未就绪: " + socksAddr)
-		c.lastErr = err.Error()
+		c.setErr(err.Error())
 		return err
 	}
 	ipv6On := c.eng.IPv6Enabled()
@@ -375,7 +547,7 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 
 	var curPhysLUID uint64
 	var curPhysGW string
-	if phys, pok := netbind.RefreshWindowsDefaultInterface(); pok {
+	if phys, pok := c.physIface(); pok {
 		curPhysLUID = phys.LUID
 		if phys.GatewayV4 != nil {
 			curPhysGW = phys.GatewayV4.String()
@@ -384,12 +556,18 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 		}
 	}
 
-	// Hot-update if already running and only upstream/IPv6/bypass changed (physical interface unchanged).
-	if c.running && !forceRestart &&
+	c.stateMu.Lock()
+	canHotUpdate := c.running && !forceRestart &&
 		c.lastMTU == mtu && c.lastSR == strict && c.lastStack == stackMode && c.lastExclude == excludeKey &&
-		c.lastPhysLUID == curPhysLUID && c.lastPhysGW == curPhysGW {
-		hotOK := true
-		if c.lastS5 != socksAddr || c.lastV6 != ipv6On {
+		c.lastPhysLUID == curPhysLUID && c.lastPhysGW == curPhysGW
+	prevS5 := c.lastS5
+	prevV6 := c.lastV6
+	c.stateMu.Unlock()
+
+	// Hot-update if already running and only upstream/IPv6/bypass changed (physical interface unchanged).
+	if canHotUpdate {
+		var hotErr error
+		if prevS5 != socksAddr || prevV6 != ipv6On {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			uerr := c.cli.UpdateUpstream(ctx, tunsvc.UpstreamRequest{
 				SocksAddr:  socksAddr,
@@ -397,13 +575,15 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 			})
 			cancel()
 			if uerr != nil {
-				hotOK = false
+				hotErr = uerr
 			} else {
+				c.stateMu.Lock()
 				c.lastS5 = socksAddr
 				c.lastV6 = ipv6On
+				c.stateMu.Unlock()
 			}
 		}
-		if hotOK {
+		if hotErr == nil {
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 			berr := c.cli.UpdateBypass(ctx2, tunsvc.BypassRequest{
 				BypassIPs:       bypassIPs,
@@ -413,19 +593,39 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 			cancel2()
 			if berr == nil {
 				c.eng.SetExternalTunActive(true)
+				c.stateMu.Lock()
 				c.lastErr = ""
 				c.idlePolicySynced = true
 				c.lastIdleBlockStun = blockStun
+				c.stateMu.Unlock()
 				return nil
 			}
+			hotErr = berr
 		}
+
+		// Only tear down and restart when the service confirms TUN is no longer active.
+		shouldRestart := isTunNotActiveErr(hotErr)
+		if !shouldRestart {
+			rctx, rcancel := context.WithTimeout(context.Background(), c.getStatusTimeout())
+			rst, rerr := c.cli.Status(rctx)
+			rcancel()
+			if rerr == nil && !rst.TunActive {
+				shouldRestart = true
+			}
+		}
+		if !shouldRestart {
+			c.setErr(hotErr.Error())
+			return hotErr
+		}
+		c.stateMu.Lock()
 		c.running = false
+		c.stateMu.Unlock()
 	}
 
 	// Enable direct DNS bypass BEFORE creating TUN routes so Engine never routes direct DNS through Wintun.
 	c.eng.SetDirectDNSBypass(true)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), c.getStartTimeout())
 	resp, err := c.cli.Start(ctx, tunsvc.StartRequest{
 		SocksAddr:         socksAddr,
 		MTU:               mtu,
@@ -440,13 +640,28 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 	})
 	cancel()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			rctx, rcancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			rst, rerr := c.cli.Status(rctx)
+			rcancel()
+			if rerr == nil && rst.TunActive {
+				resp = rst
+				err = nil
+				c.eng.Logf("[TUN] Start timed out on IPC, reconciled active Wintun (%s)", rst.AdapterIP)
+			}
+		}
+	}
+	if err != nil {
+		c.stateMu.Lock()
 		c.running = false
 		c.lastErr = err.Error()
+		c.stateMu.Unlock()
 		c.eng.SetExternalTunActive(false)
 		c.eng.Logf("[TUN] Start failed: %v", err)
 		return err
 	}
 
+	c.stateMu.Lock()
 	c.running = resp.TunActive
 	c.lastMTU = mtu
 	c.lastSR = strict
@@ -459,8 +674,11 @@ func (c *maxTunController) syncInternal(forceRestart bool) error {
 	c.lastErr = strings.TrimSpace(resp.LastError)
 	c.idlePolicySynced = true
 	c.lastIdleBlockStun = blockStun
-	c.eng.SetExternalTunActive(c.running)
-	if c.running {
+	running := c.running
+	c.stateMu.Unlock()
+
+	c.eng.SetExternalTunActive(running)
+	if running {
 		c.eng.Logf("[TUN] Wintun active (%s, stack=%s, MTU=%d, strict=%v, phys=%s)", resp.AdapterIP, resp.EffectiveStack, mtu, strict, resp.PhysicalIface)
 	}
 	return nil

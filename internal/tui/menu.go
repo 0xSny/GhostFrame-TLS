@@ -689,6 +689,7 @@ func (c *Controller) handleSelfCheckMenu(sc *bufio.Scanner, cfg *server.Config) 
 		if err := ApplyKernelSysctl(SysctlConfPath, nil); err != nil {
 			c.warnMsg(err.Error())
 		} else {
+			TuneFQFlowLimit(nil)
 			c.okMsg("BBR + fq 与 32MB Kestrel-RTC UDP 缓冲调优已持久化生效！")
 		}
 	}

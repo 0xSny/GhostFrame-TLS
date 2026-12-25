@@ -10,6 +10,10 @@ const (
 	replayWindowWords = replayWindowBits / 64 // 128
 	MaxSACKBlocks     = 32
 	ackDelayMax       = 6 * time.Millisecond
+	ackMinThresh      = 2
+	ackWarmupPkts     = 32
+	ackRateWindowDur  = 50 * time.Millisecond
+	ackRateIdleReset  = 500 * time.Millisecond
 	lossWinBuckets    = 20
 	lossBucketDur     = 100 * time.Millisecond // 20 * 100ms = 2s sliding loss window
 	minRTTWindowDur   = 10 * time.Second       // 3 buckets = 30s sliding minRTT window
@@ -23,14 +27,39 @@ type SACKBlock struct {
 
 // ReplayWindow provides 8192-packet anti-replay validation and 32-interval SACK synthesis.
 type ReplayWindow struct {
-	mu            sync.Mutex
-	init          bool
-	largest       uint64
-	largestTime   time.Time
-	words         [replayWindowWords]uint64
-	unackedCount  int
-	oldestUnacked time.Time
-	ackPending    bool
+	mu             sync.Mutex
+	init           bool
+	largest        uint64
+	largestTime    time.Time
+	words          [replayWindowWords]uint64
+	unackedCount   int
+	oldestUnacked  time.Time
+	ackPending     bool
+	totalCommitted uint64
+	inOrderRun     int
+	rateWinStart   time.Time
+	rateWinPkts    int
+	estPps         float64
+}
+
+func (w *ReplayWindow) ackThresholdLocked() int {
+	if w.totalCommitted < ackWarmupPkts || w.inOrderRun < 4 {
+		return ackMinThresh
+	}
+	switch {
+	case w.estPps >= 16000:
+		return 24
+	case w.estPps >= 8000:
+		return 16
+	case w.estPps >= 4000:
+		return 12
+	case w.estPps >= 1500:
+		return 8
+	case w.estPps >= 500:
+		return 4
+	default:
+		return ackMinThresh
+	}
 }
 
 // rtcpReplayWindow provides a lightweight 64-packet sliding anti-replay window for RTCPMimic packets.
@@ -119,16 +148,48 @@ func (w *ReplayWindow) Commit(pktNum uint64, ackEliciting bool, now time.Time) (
 		w.largest = pktNum
 		w.largestTime = now
 		w.words[0] = 1
+		w.inOrderRun = 1
 	} else if pktNum > w.largest {
+		if pktNum != w.largest+1 {
+			w.inOrderRun = 0
+		} else {
+			w.inOrderRun++
+		}
 		shift := pktNum - w.largest
 		w.shiftLeftLocked(shift)
 		w.largest = pktNum
 		w.largestTime = now
 		w.words[0] |= 1
 	} else {
+		w.inOrderRun = 0
 		delta := w.largest - pktNum
 		if delta < replayWindowBits {
 			w.words[delta>>6] |= uint64(1) << (delta & 63)
+		}
+	}
+
+	w.totalCommitted++
+	if w.rateWinStart.IsZero() {
+		w.rateWinStart = now
+		w.rateWinPkts = 1
+	} else {
+		elapsed := now.Sub(w.rateWinStart)
+		if elapsed >= ackRateIdleReset {
+			w.estPps = 0
+			w.rateWinStart = now
+			w.rateWinPkts = 1
+		} else {
+			w.rateWinPkts++
+			if elapsed >= ackRateWindowDur {
+				sample := float64(w.rateWinPkts) / elapsed.Seconds()
+				if w.estPps == 0 {
+					w.estPps = sample
+				} else {
+					w.estPps = 0.7*w.estPps + 0.3*sample
+				}
+				w.rateWinStart = now
+				w.rateWinPkts = 0
+			}
 		}
 	}
 
@@ -138,7 +199,7 @@ func (w *ReplayWindow) Commit(pktNum uint64, ackEliciting bool, now time.Time) (
 		}
 		w.ackPending = true
 		w.unackedCount++
-		if w.unackedCount >= 2 {
+		if w.unackedCount >= w.ackThresholdLocked() {
 			return true
 		}
 	}
@@ -165,14 +226,14 @@ func (w *ReplayWindow) shiftLeftLocked(shift uint64) {
 	}
 }
 
-// NeedsDelayedACK reports whether >= 6ms elapsed since oldest unacked ack-eliciting packet.
+// NeedsDelayedACK reports whether the adaptive SACK packet threshold or >= 6ms delay was reached.
 func (w *ReplayWindow) NeedsDelayedACK(now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.ackPending || !w.init {
 		return false
 	}
-	return w.unackedCount >= 2 || now.Sub(w.oldestUnacked) >= ackDelayMax
+	return w.unackedCount >= w.ackThresholdLocked() || now.Sub(w.oldestUnacked) >= ackDelayMax
 }
 
 // BuildSACK builds up to 32 (Gap, Len) blocks describing received packets in the window.

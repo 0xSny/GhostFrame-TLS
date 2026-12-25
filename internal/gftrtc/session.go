@@ -344,6 +344,7 @@ type RTCSession struct {
 	sizeProbeEnabled atomic.Bool
 	pqEnabled        atomic.Bool
 	pqUpgraded       atomic.Bool
+	extendedMTU      atomic.Bool
 	peerSessMax      atomic.Int64
 	hasPeerSessWin   atomic.Bool
 	txQueuedBytes    atomic.Int64
@@ -491,10 +492,48 @@ func (s *RTCSession) applyPeerHandshakeFlags(peerFlags uint16) {
 	if peerFlags&FlagMLKEM768 != 0 {
 		s.pqEnabled.Store(true)
 	}
+	if peerFlags&FlagExtendedMTU != 0 {
+		s.extendedMTU.Store(true)
+	}
 	if peerFlags&FlagLowMemSession != 0 {
 		s.peerSessMax.Store(LowMemSessionMaxWindow)
 		s.hasPeerSessWin.Store(true)
 	}
+}
+
+func (s *RTCSession) peerMaxWire() int {
+	if s.extendedMTU.Load() {
+		return MaxUDPPayload
+	}
+	return LegacyMaxUDPPayload
+}
+
+func (s *RTCSession) effectiveMaxWire() int {
+	pw := s.peerMaxWire()
+	if sw := s.sizeShaper.effectiveMaxWire(); sw < pw {
+		return sw
+	}
+	return pw
+}
+
+func (s *RTCSession) effectiveMaxFrameArea(fecEnabled bool) int {
+	area := s.effectiveMaxWire() - RTPOverhead - FECHeaderLen
+	if fecEnabled {
+		area -= 2
+	}
+	if area < 200 {
+		area = 200
+	}
+	return area
+}
+
+func (s *RTCSession) effectiveUDPFragBodyCap() int {
+	// Outer = RTPOverhead(36) + FECHeaderLen(6) + FEC len prefix(2) + FrameUDPDatagram hdr(9) + body.
+	c := s.effectiveMaxWire() - RTPOverhead - FECHeaderLen - 2 - 9
+	if c < 200 {
+		c = 200
+	}
+	return c
 }
 
 func (s *RTCSession) startLoops() {
@@ -1128,7 +1167,7 @@ func (s *RTCSession) flushTxBatch(bw *udpBatchWriter, pc net.PacketConn, raddr n
 		}
 		return
 	}
-	sent, _ := bw.writeBatch(pc, raddr, items)
+	sent, werr := bw.writeBatch(pc, raddr, items)
 	if sent > 0 {
 		now := time.Now()
 		nowNs := now.UnixNano()
@@ -1152,6 +1191,21 @@ func (s *RTCSession) flushTxBatch(bw *udpBatchWriter, pc net.PacketConn, raddr n
 		if hasClientData {
 			s.lastDataTxNs.Store(nowNs)
 			s.unackedTxSinceNs.CompareAndSwap(0, nowNs)
+		}
+	}
+	if sent < len(items) {
+		var unsent []ReliableFrame
+		for i := sent; i < len(items); i++ {
+			if len(items[i].reliable) > 0 {
+				unsent = append(unsent, items[i].reliable...)
+			}
+		}
+		if len(unsent) > 0 {
+			s.appendLostFrames(unsent)
+			s.kickSend()
+		}
+		if werr != nil {
+			s.cc.OnLocalWriteBackpressure(time.Now())
 		}
 	}
 	for i := range items {
@@ -1218,7 +1272,7 @@ func (s *RTCSession) sendSACKNow() {
 	_, _, _ = s.sealAndWrite(plain[:FECHeaderLen+len(frame)], PTAudioCtrl, true)
 }
 
-func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frames [][]byte, reliable []ReliableFrame, pt uint8, hasStreamData bool, hasUDPData bool, hasRetransmit bool) {
+func (s *RTCSession) popRetransmitOrPending(budget, maxFrameArea, peerMaxFrameArea int, udpFastOnly bool) (frames [][]byte, reliable []ReliableFrame, pt uint8, hasStreamData bool, hasUDPData bool, hasRetransmit bool) {
 	s.qMu.Lock()
 	defer s.qMu.Unlock()
 
@@ -1230,8 +1284,8 @@ func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frame
 		for len(s.retransmitQ) > 0 {
 			rf := s.retransmitQ[0]
 			if used+len(rf.Bytes) > budget {
-				if used == 0 && len(rf.Bytes) <= MaxFrameArea {
-					// Frame slightly exceeds jittered budget: let it use physical MaxFrameArea without dropping.
+				if used == 0 && len(rf.Bytes) <= peerMaxFrameArea {
+					// Frame slightly exceeds jittered budget: let it use peerMaxFrameArea without dropping.
 				} else {
 					break
 				}
@@ -1254,7 +1308,13 @@ func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frame
 			break
 		}
 		if used+len(u) > budget {
-			if used == 0 && len(u) <= MaxFrameArea {
+			if used == 0 && len(u) > maxFrameArea {
+				// Stale oversized UDP frame queued before a PMTU shrink: drop instead of stalling udpQ.
+				s.udpQ[0] = nil
+				s.udpQ = s.udpQ[1:]
+				continue
+			}
+			if used == 0 && len(u) <= maxFrameArea {
 			} else {
 				break
 			}
@@ -1273,7 +1333,7 @@ func (s *RTCSession) popRetransmitOrPending(budget int, udpFastOnly bool) (frame
 	for len(s.ctrlQ) > 0 {
 		cf := s.ctrlQ[0]
 		if used+len(cf) > budget {
-			if used == 0 && len(cf) <= MaxFrameArea {
+			if used == 0 && len(cf) <= peerMaxFrameArea {
 			} else {
 				break
 			}
@@ -1475,13 +1535,33 @@ func (s *RTCSession) sendLoop() {
 			lossRate := s.loss.LossRate()
 			udpActive := s.interactiveUDPActive(now)
 			fecEnabled := SelectFECCountForTraffic(lossRate, udpActive) > 0
-			budget := s.sizeShaper.AdjustFrameBudget(s.cc.FrameBudget(fecEnabled), fecEnabled)
+			maxWire := s.effectiveMaxWire()
+			peerMaxFrameArea := s.peerMaxWire() - RTPOverhead - FECHeaderLen
+			maxFrameArea := s.effectiveMaxFrameArea(false)
+			budget := s.sizeShaper.AdjustFrameBudget(s.cc.FrameBudgetForMax(fecEnabled, maxWire), fecEnabled)
 
-			frames, reliable, pt, hasStreamData, hasUDPData, hasRetransmit := s.popRetransmitOrPending(budget, udpFastOnly)
+			sackDue := s.replay.NeedsDelayedACK(now)
+			var pendingSACK []byte
+			popBudget := budget
+			if sackDue {
+				if sf, ok := s.buildSACKFrame(now); ok {
+					pendingSACK = sf
+					if popBudget-len(sf) >= 200 {
+						popBudget -= len(sf)
+					}
+				}
+			}
+
+			frames, reliable, pt, hasStreamData, hasUDPData, hasRetransmit := s.popRetransmitOrPending(popBudget, maxFrameArea, peerMaxFrameArea, udpFastOnly)
 			if hasStreamData {
 				s.winCond.Broadcast()
 			}
 			if len(frames) == 0 {
+				if len(pendingSACK) > 0 {
+					var sackPlain [FECHeaderLen + 176]byte
+					copy(sackPlain[FECHeaderLen:], pendingSACK)
+					appendToBatch(sackPlain[:FECHeaderLen+len(pendingSACK)], PTAudioCtrl, true, nil, false, false, now)
+				}
 				if batchLen == 0 {
 					parked = true
 				}
@@ -1503,17 +1583,22 @@ func (s *RTCSession) sendLoop() {
 				used += len(fr)
 			}
 
-			// Opportunistically piggyback pending SACK when room permits
-			if s.replay.NeedsDelayedACK(now) || s.ackPendingCheck() {
-				if sf, ok := s.buildSACKFrame(now); ok {
-					if used+len(sf) <= len(area) {
-						copy(area[used:], sf)
-						used += len(sf)
-					} else {
-						var sackPlain [FECHeaderLen + 176]byte
-						copy(sackPlain[FECHeaderLen:], sf)
-						appendToBatch(sackPlain[:FECHeaderLen+len(sf)], PTAudioCtrl, true, nil, false, false, now)
-					}
+			// Piggyback due SACK inside the reserved space (keeping it FEC-protected), or fall back
+			// to standalone only if oversized frames exceeded budget. When not due, opportunistically
+			// piggyback only when plenty of tail room remains.
+			if len(pendingSACK) > 0 {
+				if used+len(pendingSACK) <= len(area) {
+					copy(area[used:], pendingSACK)
+					used += len(pendingSACK)
+				} else {
+					var sackPlain [FECHeaderLen + 176]byte
+					copy(sackPlain[FECHeaderLen:], pendingSACK)
+					appendToBatch(sackPlain[:FECHeaderLen+len(pendingSACK)], PTAudioCtrl, true, nil, false, false, now)
+				}
+			} else if s.ackPendingCheck() && len(area)-used >= 160 {
+				if sf, ok := s.buildSACKFrame(now); ok && used+len(sf) <= len(area) {
+					copy(area[used:], sf)
+					used += len(sf)
 				}
 			}
 
@@ -1538,10 +1623,7 @@ func (s *RTCSession) sendLoop() {
 			// middlebox drop range [dropLo, dropHi], lift it past dropHi inside AEAD plaintext.
 			if padNeed := s.sizeShaper.PadUpNeeded(used, fecEnabled); padNeed > 0 {
 				needCap := used + 3 + padNeed
-				limitCap := MaxFrameArea
-				if fecEnabled {
-					limitCap = MaxFECFrameArea
-				}
+				limitCap := s.effectiveMaxFrameArea(fecEnabled)
 				if needCap <= limitCap {
 					if needCap > len(area) {
 						area = (*frameAreaPtr)[:needCap]
@@ -2814,7 +2896,7 @@ func (s *RTCSession) OpenStream(target string, first []byte) (*RTCStream, error)
 	s.mu.Unlock()
 	s.streamCount.Add(1)
 
-	maxInOpen := maxStreamChunk - (8 + len(ab))
+	maxInOpen := s.effectiveMaxFrameArea(true) - (8 + len(ab))
 	if maxInOpen < 0 {
 		maxInOpen = 0
 	}
@@ -2894,18 +2976,19 @@ func (s *RTCSession) sendUDPPacket(id uint16, target string, data []byte) error 
 	copy(body, ab)
 	copy(body[len(ab):], data)
 
-	if bodyLen > maxUDPFrags*udpFragBodyCap || bodyLen > 16*1024 {
+	fragCap := s.effectiveUDPFragBodyCap()
+	if bodyLen > maxUDPFrags*fragCap || bodyLen > 16*1024 {
 		return s.sendUDPOnStream(id, body, len(data))
 	}
 
 	msgID := uint16(s.nextMsgID.Add(1))
-	totalFrags := (bodyLen + udpFragBodyCap - 1) / udpFragBodyCap
+	totalFrags := (bodyLen + fragCap - 1) / fragCap
 	if totalFrags <= 0 {
 		totalFrags = 1
 	}
 	for i := 0; i < totalFrags; i++ {
-		start := i * udpFragBodyCap
-		end := start + udpFragBodyCap
+		start := i * fragCap
+		end := start + fragCap
 		if end > bodyLen {
 			end = bodyLen
 		}
@@ -3314,7 +3397,8 @@ func (s *RTCSession) fail(err error) {
 			if st.aborted == nil {
 				st.aborted = ErrSessionClosed
 			}
-			st.sendQ = nil
+			st.sendBuf = nil
+			st.sendBufOff = 0
 			st.finQueued = false
 			st.rcond.Broadcast()
 			st.wcond.Broadcast()

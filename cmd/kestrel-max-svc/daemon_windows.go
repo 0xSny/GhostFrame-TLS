@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -23,38 +25,56 @@ import (
 	"ghostframe/internal/wintun"
 )
 
+type lockdownController interface {
+	Enable(appPaths []string, tunLUID uint64, allowIPv6 bool) ([]string, error)
+	UpdateTunLUID(tunLUID uint64, allowIPv6 bool) error
+	Disable()
+}
+
 type activeTunRuntime struct {
-	adapter         *wintun.Adapter
-	session         *wintun.Session
-	bridge          *tunstack.Bridge
-	stopPump        chan struct{}
-	teardown        func()
-	addByp          func([]string)
-	cleanStunRoutes func() int
+	adapter          *wintun.Adapter
+	session          *wintun.Session
+	bridge           *tunstack.Bridge
+	stopPump         chan struct{}
+	teardown         func()
+	teardownKeepNRPT func()
+	addByp           func([]string)
+	cleanStunRoutes  func() int
 }
 
 type serviceDaemon struct {
-	opMu      sync.Mutex
-	mu        sync.Mutex
-	rt        *activeTunRuntime
-	cfg       tunsvc.StartRequest
-	physIf    string
-	physGW    string
-	fwRuleExe string
-	lastErr   string
-	closed    atomic.Bool
+	opMu                 sync.Mutex
+	mu                   sync.Mutex
+	rt                   *activeTunRuntime
+	cfg                  tunsvc.StartRequest
+	physIf               string
+	physGW               string
+	fwRuleExe            string
+	lastErr              string
+	lockdown             lockdownController
+	lockdownActive       bool
+	lockdownApps         []string
+	lockdownCallerPID    uint32
+	lockdownDNSBlackhole bool
+	closed               atomic.Bool
 
 	pipeLn  *tunsvc.PipeListener
 	httpSrv *http.Server
 }
 
-var flushDNSCacheFn = wintun.FlushDNSCache
+var (
+	flushDNSCacheFn       = wintun.FlushDNSCache
+	cleanupStaleNetworkFn = wintun.CleanupStaleNetworkState
+	cleanupStaleRoutesFn  = wintun.CleanupStaleRoutesOnly
+	isAnyAppRunningFn     = isAnyExecutableRunning
+)
 
 func newServiceDaemon() *serviceDaemon {
 	d := &serviceDaemon{
 		cfg: tunsvc.StartRequest{
 			BlockStunBypass: true,
 		},
+		lockdown: wintun.NewLockdownManager(),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", d.wrapAuth(d.handleHealth))
@@ -63,6 +83,8 @@ func newServiceDaemon() *serviceDaemon {
 	mux.HandleFunc("/stop", d.wrapAuth(d.handleStop))
 	mux.HandleFunc("/upstream", d.wrapAuth(d.handleUpstream))
 	mux.HandleFunc("/routes/bypass", d.wrapAuth(d.handleBypass))
+	mux.HandleFunc("/lockdown/enable", d.wrapAuth(d.handleLockdownEnable))
+	mux.HandleFunc("/lockdown/disable", d.wrapAuth(d.handleLockdownDisable))
 	d.httpSrv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -112,6 +134,7 @@ func (d *serviceDaemon) shutdown() {
 	if !d.closed.CompareAndSwap(false, true) {
 		return
 	}
+	d.disableLockdown()
 	d.stopTUN()
 	netbind.StopWindowsRouteMonitor()
 	if d.httpSrv != nil {
@@ -142,23 +165,29 @@ func (d *serviceDaemon) snapshotStatus() tunsvc.StatusResponse {
 	physIf := d.physIf
 	physGW := d.physGW
 	lastErr := d.lastErr
+	ldActive := d.lockdownActive
+	ldApps := append([]string(nil), d.lockdownApps...)
+	ldBlackhole := d.lockdownDNSBlackhole
 	d.mu.Unlock()
 
 	resp := tunsvc.StatusResponse{
-		OK:              true,
-		ServiceVersion:  tunsvc.SvcVersion,
-		TunActive:       rt != nil,
-		AdapterName:     tunsvc.AdapterName,
-		AdapterIP:       "198.18.0.2/15",
-		MTU:             cfg.MTU,
-		StrictRoute:     cfg.StrictRoute,
-		EnableIPv6:      cfg.EnableIPv6,
-		BlockStunBypass: cfg.BlockStunBypass,
-		StackMode:       cfg.StackMode,
-		PhysicalIface:   physIf,
-		PhysicalGateway: physGW,
-		SocksAddr:       cfg.SocksAddr,
-		LastError:       lastErr,
+		OK:                   true,
+		ServiceVersion:       tunsvc.SvcVersion,
+		TunActive:            rt != nil,
+		AdapterName:          tunsvc.AdapterName,
+		AdapterIP:            "198.18.0.2/15",
+		MTU:                  cfg.MTU,
+		StrictRoute:          cfg.StrictRoute,
+		EnableIPv6:           cfg.EnableIPv6,
+		BlockStunBypass:      cfg.BlockStunBypass,
+		StackMode:            cfg.StackMode,
+		PhysicalIface:        physIf,
+		PhysicalGateway:      physGW,
+		SocksAddr:            cfg.SocksAddr,
+		LastError:            lastErr,
+		LockdownActive:       ldActive,
+		LockdownApps:         ldApps,
+		LockdownDNSBlackhole: ldBlackhole,
 	}
 	if resp.MTU <= 0 {
 		resp.MTU = 1500
@@ -246,6 +275,12 @@ func (d *serviceDaemon) handleUpstream(w http.ResponseWriter, r *http.Request) {
 	if req.EnableIPv6 != nil {
 		d.cfg.EnableIPv6 = *req.EnableIPv6
 	}
+	ldActive := d.lockdownActive
+	allowV6 := d.cfg.EnableIPv6
+	var tunLUID uint64
+	if rt.adapter != nil {
+		tunLUID = rt.adapter.LUID()
+	}
 	d.mu.Unlock()
 	if rt.bridge != nil {
 		if req.SocksAddr != "" {
@@ -255,7 +290,83 @@ func (d *serviceDaemon) handleUpstream(w http.ResponseWriter, r *http.Request) {
 			rt.bridge.SetIPv6(*req.EnableIPv6)
 		}
 	}
+	if req.EnableIPv6 != nil && ldActive && d.lockdown != nil && tunLUID != 0 {
+		_ = d.lockdown.UpdateTunLUID(tunLUID, allowV6)
+	}
 	writeSvcJSON(w, http.StatusOK, d.snapshotStatus())
+}
+
+func (d *serviceDaemon) handleLockdownEnable(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeSvcErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req tunsvc.LockdownRequest
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeSvcErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	if d.lockdown == nil {
+		writeSvcErr(w, http.StatusInternalServerError, "wfp lockdown manager unavailable")
+		return
+	}
+
+	d.mu.Lock()
+	rt := d.rt
+	allowV6 := d.cfg.EnableIPv6
+	strict := d.cfg.StrictRoute
+	d.mu.Unlock()
+
+	var tunLUID uint64
+	if rt != nil && rt.adapter != nil {
+		tunLUID = rt.adapter.LUID()
+	}
+	applied, err := d.lockdown.Enable(req.AppPaths, tunLUID, allowV6)
+	if err != nil {
+		writeSvcErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	d.mu.Lock()
+	d.lockdownActive = true
+	d.lockdownApps = applied
+	d.lockdownCallerPID = req.CallerPID
+	if rt != nil && strict {
+		d.lockdownDNSBlackhole = true
+	}
+	d.mu.Unlock()
+	writeSvcJSON(w, http.StatusOK, d.snapshotStatus())
+}
+
+func (d *serviceDaemon) handleLockdownDisable(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeSvcErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	d.disableLockdown()
+	writeSvcJSON(w, http.StatusOK, d.snapshotStatus())
+}
+
+func (d *serviceDaemon) disableLockdown() {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	if d.lockdown != nil {
+		d.lockdown.Disable()
+	}
+	d.mu.Lock()
+	hadBlackhole := d.lockdownDNSBlackhole
+	rtNil := d.rt == nil
+	d.lockdownActive = false
+	d.lockdownApps = nil
+	d.lockdownCallerPID = 0
+	d.lockdownDNSBlackhole = false
+	d.mu.Unlock()
+
+	if hadBlackhole && rtNil {
+		cleanupStaleNetworkFn()
+	}
 }
 
 func (d *serviceDaemon) handleBypass(w http.ResponseWriter, r *http.Request) {
@@ -309,7 +420,33 @@ func (d *serviceDaemon) startTUN(req tunsvc.StartRequest) error {
 }
 
 func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
-	d.stopTUNLocked()
+	d.mu.Lock()
+	ldActive := d.lockdownActive
+	d.mu.Unlock()
+
+	d.stopTUNLockedWithOptions(req.StrictRoute || ldActive)
+
+	cleanupOnFail := func(teardownFull, teardownKeep func()) {
+		d.mu.Lock()
+		stillLocked := d.lockdownActive
+		d.mu.Unlock()
+		if stillLocked {
+			if teardownKeep != nil {
+				teardownKeep()
+			} else {
+				cleanupStaleRoutesFn()
+			}
+			if d.lockdown != nil {
+				_ = d.lockdown.UpdateTunLUID(0, false)
+			}
+			return
+		}
+		if teardownFull != nil {
+			teardownFull()
+		} else {
+			cleanupStaleNetworkFn()
+		}
+	}
 
 	if req.StackMode == "" {
 		req.StackMode = "mixed"
@@ -325,6 +462,9 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 		time.Sleep(400 * time.Millisecond)
 	}
 	if !ok || phys.LUID == 0 {
+		if req.StrictRoute || ldActive {
+			cleanupOnFail(nil, nil)
+		}
 		err := errors.New("物理出口网卡尚未就绪（无默认网关）")
 		d.setLastErr(err.Error())
 		return err
@@ -340,12 +480,18 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 
 	adapter, err := wintun.CreateAdapter(tunsvc.AdapterName, tunsvc.TunnelType)
 	if err != nil {
+		if req.StrictRoute || ldActive {
+			cleanupOnFail(nil, nil)
+		}
 		d.setLastErr(err.Error())
 		return err
 	}
 	sess, err := adapter.StartSession()
 	if err != nil {
 		adapter.Close()
+		if req.StrictRoute || ldActive {
+			cleanupOnFail(nil, nil)
+		}
 		d.setLastErr(err.Error())
 		return err
 	}
@@ -368,7 +514,7 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 	if err != nil {
 		sess.Close()
 		adapter.Close()
-		wintun.CleanupStaleNetworkState()
+		cleanupOnFail(nil, nil)
 		d.setLastErr(err.Error())
 		return err
 	}
@@ -399,7 +545,10 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 	if err != nil {
 		sess.Close()
 		adapter.Close()
-		wintun.TeardownAdapterConfig(netState)
+		cleanupOnFail(
+			func() { wintun.TeardownAdapterConfig(netState) },
+			func() { wintun.TeardownAdapterConfigKeepNRPT(netState) },
+		)
 		d.setLastErr(err.Error())
 		return err
 	}
@@ -424,19 +573,28 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 
 	d.mu.Lock()
 	d.rt = &activeTunRuntime{
-		adapter:         adapter,
-		session:         sess,
-		bridge:          bridge,
-		stopPump:        stopPump,
-		teardown:        func() { wintun.TeardownAdapterConfig(netState) },
-		addByp:          func(cidrs []string) { wintun.AddBypassRoutes(netState, cidrs) },
-		cleanStunRoutes: func() int { return wintun.RemoveDynamicBypassRoutesByDomain(netState, tunstack.IsStunBypassDomain) },
+		adapter:          adapter,
+		session:          sess,
+		bridge:           bridge,
+		stopPump:         stopPump,
+		teardown:         func() { wintun.TeardownAdapterConfig(netState) },
+		teardownKeepNRPT: func() { wintun.TeardownAdapterConfigKeepNRPT(netState) },
+		addByp:           func(cidrs []string) { wintun.AddBypassRoutes(netState, cidrs) },
+		cleanStunRoutes:  func() int { return wintun.RemoveDynamicBypassRoutesByDomain(netState, tunstack.IsStunBypassDomain) },
 	}
 	d.cfg = req
 	d.physIf = physName
 	d.physGW = physGW
 	d.lastErr = ""
+	if d.lockdownActive && req.StrictRoute {
+		d.lockdownDNSBlackhole = true
+	}
+	stillLocked := d.lockdownActive
 	d.mu.Unlock()
+
+	if stillLocked && d.lockdown != nil {
+		_ = d.lockdown.UpdateTunLUID(adapter.LUID(), req.EnableIPv6)
+	}
 	return nil
 }
 
@@ -453,19 +611,51 @@ func (d *serviceDaemon) stopTUN() {
 }
 
 func (d *serviceDaemon) stopTUNLocked() {
+	d.stopTUNLockedWithOptions(false)
+}
+
+func (d *serviceDaemon) stopTUNLockedWithOptions(keepNRPT bool) {
 	d.mu.Lock()
 	rt := d.rt
 	d.rt = nil
+	ldActive := d.lockdownActive
+	if ldActive {
+		d.lockdownDNSBlackhole = true
+	}
 	d.mu.Unlock()
+
+	effectiveKeepNRPT := keepNRPT || ldActive
 	if rt == nil {
-		wintun.CleanupStaleNetworkState()
+		if effectiveKeepNRPT {
+			cleanupStaleRoutesFn()
+		} else {
+			cleanupStaleNetworkFn()
+		}
+		if ldActive && d.lockdown != nil {
+			_ = d.lockdown.UpdateTunLUID(0, false)
+		}
 		return
 	}
-	close(rt.stopPump)
-	rt.session.Close()
-	rt.bridge.Close()
-	rt.adapter.Close()
-	rt.teardown()
+	if rt.stopPump != nil {
+		close(rt.stopPump)
+	}
+	if rt.session != nil {
+		rt.session.Close()
+	}
+	if rt.bridge != nil {
+		rt.bridge.Close()
+	}
+	if rt.adapter != nil {
+		rt.adapter.Close()
+	}
+	if effectiveKeepNRPT && rt.teardownKeepNRPT != nil {
+		rt.teardownKeepNRPT()
+	} else if rt.teardown != nil {
+		rt.teardown()
+	}
+	if ldActive && d.lockdown != nil {
+		_ = d.lockdown.UpdateTunLUID(0, false)
+	}
 }
 
 func (d *serviceDaemon) watchdogLoop() {
@@ -483,7 +673,18 @@ func (d *serviceDaemon) watchdogLoop() {
 		rt := d.rt
 		pid := d.cfg.CallerPID
 		socks := d.cfg.SocksAddr
+		ldActive := d.lockdownActive
+		ldPID := d.lockdownCallerPID
+		ldApps := append([]string(nil), d.lockdownApps...)
 		d.mu.Unlock()
+
+		// Only release lockdown if the guard caller exited AND none of the protected apps remain alive.
+		if ldActive && ldPID != 0 && !isProcessAlive(ldPID) {
+			if !isAnyAppRunningFn(ldApps) {
+				d.disableLockdown()
+			}
+		}
+
 		if rt == nil {
 			failStreak = 0
 			lastSocksProbe = time.Time{}
@@ -545,6 +746,48 @@ func isProcessAlive(pid uint32) bool {
 	}
 	const stillActive = 259
 	return code == stillActive
+}
+
+func isAnyExecutableRunning(appPaths []string) bool {
+	if len(appPaths) == 0 {
+		return false
+	}
+	targets := make(map[string]struct{}, len(appPaths))
+	for _, p := range appPaths {
+		targets[strings.ToLower(strings.TrimSpace(p))] = struct{}{}
+	}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(snap)
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return false
+	}
+	var pathBuf [1024]uint16
+	for {
+		if entry.ProcessID != 0 {
+			h, oerr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
+			if oerr == nil {
+				size := uint32(len(pathBuf))
+				qerr := windows.QueryFullProcessImageName(h, 0, &pathBuf[0], &size)
+				_ = windows.CloseHandle(h)
+				if qerr == nil && size > 0 {
+					img := strings.ToLower(windows.UTF16ToString(pathBuf[:size]))
+					if _, match := targets[img]; match {
+						return true
+					}
+				}
+			}
+		}
+		if err := windows.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	return false
 }
 
 type windowsSvcHandler struct {
