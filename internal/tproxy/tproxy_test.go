@@ -164,17 +164,96 @@ func TestBuildNFTablesScriptOrderingAndSafety(t *testing.T) {
 		t.Fatalf("unexpected rule precedence in mangle_prerouting: mark=%d mgmt=%d cn=%d tproxy=%d", posMark, posMgmt, posCN, posTProxy)
 	}
 
-	// Verify dns_output bypasses @lan_bypass_v4 and local IPv6 ranges (so host DNS / probe agents aren't trapped) before :7853 redirect.
+	// Verify dns_output only bypasses local/loopback/multicast/broadcast (NOT private/CGNAT/link-local upstreams) before :7853 redirect.
 	idxDNSOut := strings.Index(script, "chain dns_output")
 	if idxDNSOut < 0 {
 		t.Fatalf("missing chain dns_output in nftables script")
 	}
-	dnsOutSection := script[idxDNSOut:]
-	posDNSLan := strings.Index(dnsOutSection, "ip daddr @lan_bypass_v4 return")
-	posDNSV6 := strings.Index(dnsOutSection, "ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return")
+	idxDNSOutEnd := strings.Index(script[idxDNSOut:], "  }")
+	dnsOutSection := script[idxDNSOut : idxDNSOut+idxDNSOutEnd]
+	if strings.Contains(dnsOutSection, "ip daddr @lan_bypass_v4 return") {
+		t.Fatalf("dns_output must not bypass @lan_bypass_v4 (private/CGNAT upstream DNS would leak)")
+	}
+	posDNSLocal := strings.Index(dnsOutSection, "fib daddr type local return")
+	posDNSV4 := strings.Index(dnsOutSection, "ip daddr { 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255/32 } return")
+	posDNSV6 := strings.Index(dnsOutSection, "ip6 daddr { ::1/128, ff00::/8 } return")
 	posDNSRedir := strings.Index(dnsOutSection, "redirect to :7853")
-	if !(posDNSLan >= 0 && posDNSV6 > posDNSLan && posDNSRedir > posDNSV6) {
-		t.Fatalf("unexpected rule order in dns_output: lan=%d v6=%d redir=%d", posDNSLan, posDNSV6, posDNSRedir)
+	if !(posDNSLocal >= 0 && posDNSV4 > posDNSLocal && posDNSV6 > posDNSV4 && posDNSRedir > posDNSV6) {
+		t.Fatalf("unexpected rule order in dns_output: local=%d v4=%d v6=%d redir=%d", posDNSLocal, posDNSV4, posDNSV6, posDNSRedir)
+	}
+
+	// Verify CN public DNS sets and forward/output DoH/DoT/DoQ guard chains are mounted.
+	for _, needle := range []string{
+		"set cn_dns_v4",
+		"set cn_dns_v6",
+		"223.5.5.5",
+		"2400:3200::1",
+		"chain forward_dns_guard",
+		"chain output_dns_guard",
+		"ip daddr @cn_dns_v4 tcp dport { 443, 853, 784 } reject with tcp reset",
+		"ip daddr @cn_dns_v4 udp dport { 443, 853, 784 } reject with icmp port-unreachable",
+		"ip6 daddr @cn_dns_v6 tcp dport { 443, 853, 784 } reject with tcp reset",
+		"ip6 daddr @cn_dns_v6 udp dport { 443, 853, 784 } reject with icmpv6 port-unreachable",
+		"ip daddr @cn_ipv4 tcp dport 853 reject with tcp reset",
+		"ip daddr @cn_ipv4 udp dport 853 reject with icmp port-unreachable",
+		"ip6 daddr { ::1/128, fe80::/10, fc00::/7, ff00::/8 } return",
+	} {
+		if !strings.Contains(script, needle) {
+			t.Fatalf("expected nftables script to contain %q", needle)
+		}
+	}
+	// Verify @cn_dns_v4 / @cn_ipv4:853 return rules precede @cn_ipv4 return in mangle_prerouting.
+	posCNDNSRet := strings.Index(preSection, "ip daddr @cn_dns_v4 meta l4proto { tcp, udp } th dport { 443, 853, 784 } return")
+	posCN853Ret := strings.Index(preSection, "ip daddr @cn_ipv4 meta l4proto { tcp, udp } th dport 853 return")
+	if !(posCNDNSRet >= 0 && posCN853Ret > posCNDNSRet && posCN > posCN853Ret) {
+		t.Fatalf("unexpected CN DoH/DoT return order in mangle_prerouting: cndns=%d cn853=%d cn=%d", posCNDNSRet, posCN853Ret, posCN)
+	}
+}
+
+func TestBuildNFTablesScriptGlobalModeAndRedirUDPGuard(t *testing.T) {
+	globalScript := BuildNFTablesScript(FirewallSpec{
+		Mode:         ModeGlobal,
+		DeviceMode:   DeviceAll,
+		TCPPort:      10880,
+		UDPPort:      10881,
+		DNSPort:      7853,
+		PreferTProxy: true,
+		FilterAAAA:   true,
+	})
+	idxPre := strings.Index(globalScript, "chain mangle_prerouting")
+	if idxPre < 0 {
+		t.Fatal("missing mangle_prerouting in ModeGlobal script")
+	}
+	pre := globalScript[idxPre:]
+	posCNDNS := strings.Index(pre, "ip daddr @cn_dns_v4 meta l4proto { tcp, udp } th dport { 443, 853, 784 } return")
+	posTProxy := strings.Index(pre, "tproxy ip to 127.0.0.1:10880")
+	if !(posCNDNS >= 0 && posTProxy > posCNDNS) {
+		t.Fatalf("ModeGlobal must bypass @cn_dns_v4 into forward_dns_guard before TPROXY: cndns=%d tproxy=%d", posCNDNS, posTProxy)
+	}
+
+	// Verify !PreferTProxy ModeRule rejects overseas UDP 443/853/784 after @cn_ipv4 return.
+	redirScript := BuildNFTablesScript(FirewallSpec{
+		Mode:         ModeRule,
+		DeviceMode:   DeviceAll,
+		TCPPort:      10880,
+		UDPPort:      10881,
+		DNSPort:      7853,
+		PreferTProxy: false,
+		EnableIPv6:   true,
+		FilterAAAA:   false,
+	})
+	idxFwd := strings.Index(redirScript, "chain forward_dns_guard")
+	if idxFwd < 0 {
+		t.Fatal("missing forward_dns_guard in REDIRECT fallback script")
+	}
+	idxFwdEnd := strings.Index(redirScript[idxFwd:], "  }")
+	fwd := redirScript[idxFwd : idxFwd+idxFwdEnd]
+	posCN := strings.Index(fwd, "ip daddr @cn_ipv4 return")
+	posCN6 := strings.Index(fwd, "ip6 daddr @cn_ipv6 return")
+	posRejectV4 := strings.Index(fwd, "meta nfproto ipv4 udp dport { 443, 853, 784 } reject with icmp port-unreachable")
+	posRejectV6 := strings.Index(fwd, "meta nfproto ipv6 udp dport { 443, 853, 784 } reject with icmpv6 port-unreachable")
+	if !(posCN >= 0 && posCN6 > posCN && posRejectV4 > posCN6 && posRejectV6 > posRejectV4) {
+		t.Fatalf("unexpected REDIRECT fallback UDP guard ordering: cn=%d cn6=%d rej4=%d rej6=%d", posCN, posCN6, posRejectV4, posRejectV6)
 	}
 }
 

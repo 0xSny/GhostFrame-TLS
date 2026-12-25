@@ -11,6 +11,24 @@ import (
 
 const DefaultCNIPv4OverridePath = "/etc/kbox/cn_ipv4.txt"
 
+var cnPublicDNSIPv4 = []string{
+	"223.5.5.5", "223.6.6.6",
+	"1.12.12.12", "120.53.53.53",
+	"119.29.29.29", "119.28.28.28",
+	"114.114.114.114", "114.114.115.115",
+	"180.76.76.76",
+	"101.226.4.6", "218.30.118.6", "123.125.81.6", "140.207.198.6",
+	"101.198.198.198", "101.198.199.200",
+	"1.2.4.8", "210.2.4.8",
+	"117.50.10.10", "117.50.20.20",
+}
+
+var cnPublicDNSIPv6 = []string{
+	"2400:3200::1", "2400:3200:baba::1",
+	"2402:4e00::", "2402:4e00:1::",
+	"2400:da00::6666",
+}
+
 // EffectiveCNIPv4CIDRs returns external override CIDRs from overridePath (defaulting to
 // /etc/kbox/cn_ipv4.txt or legacy /etc/0ghost/cn_ipv4.txt if present and non-empty), or the embedded complete APNIC table.
 func EffectiveCNIPv4CIDRs(overridePath string) []string {
@@ -128,6 +146,20 @@ func BuildNFTablesScript(spec FirewallSpec) string {
 		}
 		b.WriteString("  }\n")
 	}
+
+	// 2b. Domestic public DNS resolvers (used to block DoH/DoT/DoQ bypasses in both Rule and Global modes).
+	b.WriteString("  set cn_dns_v4 {\n")
+	b.WriteString("    type ipv4_addr\n")
+	b.WriteString("    elements = { ")
+	b.WriteString(strings.Join(cnPublicDNSIPv4, ", "))
+	b.WriteString(" }\n")
+	b.WriteString("  }\n")
+	b.WriteString("  set cn_dns_v6 {\n")
+	b.WriteString("    type ipv6_addr\n")
+	b.WriteString("    elements = { ")
+	b.WriteString(strings.Join(cnPublicDNSIPv6, ", "))
+	b.WriteString(" }\n")
+	b.WriteString("  }\n")
 
 	// 3. Mainland China IPv4 kernel-level direct bypass set (@cn_ipv4) and optional @cn_ipv6.
 	cnCIDRs := EffectiveCNIPv4CIDRs(spec.CNIPv4OverridePath)
@@ -250,11 +282,9 @@ func BuildNFTablesScript(spec FirewallSpec) string {
 	b.WriteString("  chain dns_output {\n")
 	b.WriteString("    type nat hook output priority dstnat - 10; policy accept;\n")
 	b.WriteString(fmt.Sprintf("    meta mark %s return\n", markHex))
-	b.WriteString("    ip daddr @lan_bypass_v4 return\n")
-	b.WriteString("    ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return\n")
-	if ipv6Enabled {
-		b.WriteString("    ip6 daddr @lan_bypass_v6 return\n")
-	}
+	b.WriteString("    fib daddr type local return\n")
+	b.WriteString("    ip daddr { 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255/32 } return\n")
+	b.WriteString("    ip6 daddr { ::1/128, ff00::/8 } return\n")
 	if len(vpsIPs) > 0 {
 		b.WriteString("    ip daddr @vps_bypass_v4 return\n")
 	}
@@ -288,6 +318,14 @@ func BuildNFTablesScript(spec FirewallSpec) string {
 			b.WriteString(devMatchRule)
 		}
 		b.WriteString("    meta l4proto { tcp, udp } th dport 53 return\n")
+		b.WriteString("    ip daddr @cn_dns_v4 meta l4proto { tcp, udp } th dport { 443, 853, 784 } return\n")
+		b.WriteString("    ip daddr @cn_ipv4 meta l4proto { tcp, udp } th dport 853 return\n")
+		if ipv6Enabled {
+			b.WriteString("    ip6 daddr @cn_dns_v6 meta l4proto { tcp, udp } th dport { 443, 853, 784 } return\n")
+			if len(cnCIDRsV6) > 0 {
+				b.WriteString("    ip6 daddr @cn_ipv6 meta l4proto { tcp, udp } th dport 853 return\n")
+			}
+		}
 		if spec.Mode == ModeRule {
 			b.WriteString("    ip daddr @cn_ipv4 return\n")
 			if ipv6Enabled && len(cnCIDRsV6) > 0 {
@@ -325,6 +363,14 @@ func BuildNFTablesScript(spec FirewallSpec) string {
 			b.WriteString(devMatchRule)
 		}
 		b.WriteString("    tcp dport 53 return\n")
+		b.WriteString("    ip daddr @cn_dns_v4 tcp dport { 443, 853, 784 } return\n")
+		b.WriteString("    ip daddr @cn_ipv4 tcp dport 853 return\n")
+		if ipv6Enabled {
+			b.WriteString("    ip6 daddr @cn_dns_v6 tcp dport { 443, 853, 784 } return\n")
+			if len(cnCIDRsV6) > 0 {
+				b.WriteString("    ip6 daddr @cn_ipv6 tcp dport 853 return\n")
+			}
+		}
 		if spec.Mode == ModeRule {
 			b.WriteString("    ip daddr @cn_ipv4 return\n")
 			if ipv6Enabled && len(cnCIDRsV6) > 0 {
@@ -356,6 +402,14 @@ func BuildNFTablesScript(spec FirewallSpec) string {
 			b.WriteString("    ip6 daddr @vps_bypass_v6 return\n")
 		}
 		b.WriteString("    meta l4proto { tcp, udp } th dport 53 return\n")
+		b.WriteString("    ip daddr @cn_dns_v4 meta l4proto { tcp, udp } th dport { 443, 853, 784 } return\n")
+		b.WriteString("    ip daddr @cn_ipv4 meta l4proto { tcp, udp } th dport 853 return\n")
+		if ipv6Enabled {
+			b.WriteString("    ip6 daddr @cn_dns_v6 meta l4proto { tcp, udp } th dport { 443, 853, 784 } return\n")
+			if len(cnCIDRsV6) > 0 {
+				b.WriteString("    ip6 daddr @cn_ipv6 meta l4proto { tcp, udp } th dport 853 return\n")
+			}
+		}
 		if spec.Mode == ModeRule {
 			b.WriteString("    ip daddr @cn_ipv4 return\n")
 			if ipv6Enabled && len(cnCIDRsV6) > 0 {
@@ -366,12 +420,60 @@ func BuildNFTablesScript(spec FirewallSpec) string {
 		b.WriteString("  }\n")
 	}
 
+	// 7b. Reject domestic DoH/DoT/DoQ bypasses (and overseas UDP 443/853/784 in REDIRECT fallback).
+	writeDNSGuardBody := func(includeDevFilter, isForward bool) {
+		b.WriteString(fmt.Sprintf("    meta mark %s return\n", markHex))
+		b.WriteString("    ip daddr @lan_bypass_v4 return\n")
+		b.WriteString("    ip6 daddr { ::1/128, fe80::/10, fc00::/7, ff00::/8 } return\n")
+		if len(vpsIPs) > 0 {
+			b.WriteString("    ip daddr @vps_bypass_v4 return\n")
+		}
+		if ipv6Enabled && len(vpsIP6s) > 0 {
+			b.WriteString("    ip6 daddr @vps_bypass_v6 return\n")
+		}
+		if includeDevFilter && devMatchRule != "" {
+			b.WriteString(devMatchRule)
+		}
+		b.WriteString("    ip daddr @cn_dns_v4 tcp dport { 443, 853, 784 } reject with tcp reset\n")
+		b.WriteString("    ip daddr @cn_dns_v4 udp dport { 443, 853, 784 } reject with icmp port-unreachable\n")
+		b.WriteString("    ip6 daddr @cn_dns_v6 tcp dport { 443, 853, 784 } reject with tcp reset\n")
+		b.WriteString("    ip6 daddr @cn_dns_v6 udp dport { 443, 853, 784 } reject with icmpv6 port-unreachable\n")
+		b.WriteString("    ip daddr @cn_ipv4 tcp dport 853 reject with tcp reset\n")
+		b.WriteString("    ip daddr @cn_ipv4 udp dport 853 reject with icmp port-unreachable\n")
+		if ipv6Enabled && len(cnCIDRsV6) > 0 {
+			b.WriteString("    ip6 daddr @cn_ipv6 tcp dport 853 reject with tcp reset\n")
+			b.WriteString("    ip6 daddr @cn_ipv6 udp dport 853 reject with icmpv6 port-unreachable\n")
+		}
+		if isForward && !spec.PreferTProxy {
+			if spec.Mode == ModeRule {
+				b.WriteString("    ip daddr @cn_ipv4 return\n")
+				if ipv6Enabled && len(cnCIDRsV6) > 0 {
+					b.WriteString("    ip6 daddr @cn_ipv6 return\n")
+				}
+			}
+			b.WriteString("    meta nfproto ipv4 udp dport { 443, 853, 784 } reject with icmp port-unreachable\n")
+			if ipv6Enabled {
+				b.WriteString("    meta nfproto ipv6 udp dport { 443, 853, 784 } reject with icmpv6 port-unreachable\n")
+			}
+		}
+	}
+
+	b.WriteString("  chain forward_dns_guard {\n")
+	b.WriteString("    type filter hook forward priority filter - 10; policy accept;\n")
+	writeDNSGuardBody(true, true)
+	b.WriteString("  }\n")
+
+	b.WriteString("  chain output_dns_guard {\n")
+	b.WriteString("    type filter hook output priority filter - 10; policy accept;\n")
+	writeDNSGuardBody(false, false)
+	b.WriteString("  }\n")
+
 	// 8. IPv6 leak guard in forward hook when IPv6 transparent proxy is disabled.
 	if !ipv6Enabled {
 		b.WriteString("  chain forward_v6_guard {\n")
 		b.WriteString("    type filter hook forward priority filter - 5; policy accept;\n")
 		b.WriteString(fmt.Sprintf("    meta mark %s return\n", markHex))
-		b.WriteString("    meta nfproto ipv6 ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return\n")
+		b.WriteString("    meta nfproto ipv6 ip6 daddr { ::1/128, fe80::/10, fc00::/7, ff00::/8 } return\n")
 		if hasDevFilter {
 			if spec.DeviceMode == DeviceOnly {
 				b.WriteString("    ip saddr != @device_filter_v4 return\n")

@@ -136,9 +136,20 @@ func TestCompleteAPNICAndDomesticCloudGeoIP(t *testing.T) {
 		"surfshark.com:443",
 		"mullvad.net:443",
 		"cloudflareclient.com:443",
+		"browserleaks.org:443",
+		"whoer.com:443",
+		"whrq.net:443",
+		"surfsharkdns.com:443",
+		"skk.moe:443",
+		"dnsleak.com:443",
+		"dnscheck.tools:443",
+		"dns.google:443",
+		"one.one.one.one:443",
 		"dns.alidns.com:443",
 		"doh.pub:443",
 		"sm2.doh.pub:443",
+		"dot.360.cn:443",
+		"dns.rubyfish.cn:443",
 	}
 	for _, d := range mustProxy {
 		if act := r.Decide(RouteRule, d); act != ActionProxy {

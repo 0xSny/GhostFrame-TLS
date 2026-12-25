@@ -266,18 +266,75 @@ type RTCStream struct {
 	lastSentMaxSeq   uint32
 
 	// Transmit / flow control state
-	nextSendSeq uint32
-	txWireBytes uint64
-	peerMaxSeq  uint32
-	sendBuf     []byte
-	sendBufOff  int
-	finQueued   bool
-	wClosed     bool
-	resetSent   bool
-	aborted     error
-	writeDone   atomic.Bool
-	closeOnce   sync.Once
-	closed      atomic.Bool
+	nextSendSeq  uint32
+	txWireBytes  uint64
+	peerMaxSeq   uint32
+	sessWinLimit uint64
+	sendBuf      []byte
+	sendBufOff   int
+	finQueued    bool
+	wClosed      bool
+	resetSent    bool
+	aborted      error
+	writeDone    atomic.Bool
+	closeOnce    sync.Once
+	closed       atomic.Bool
+
+	// Scheduling state (guarded exclusively by sess.qMu)
+	schedBytes uint64
+	schedEpoch uint64
+}
+
+func minStreamSessBudget() int64 {
+	if IsLowMemMode() {
+		return 1024 * 1024 // 4x LowMem peer FrameStreamWin step (256KB)
+	}
+	return 2 * 1024 * 1024 // 4x max peer FrameStreamWin step (512KB)
+}
+
+func computeStreamSessBudget(remSessWin int64, activeStreams int) int64 {
+	minB := minStreamSessBudget()
+	if remSessWin < 0 {
+		remSessWin = 0
+	}
+	var b int64
+	if activeStreams <= 1 {
+		b = remSessWin
+	} else {
+		b = remSessWin / 4
+	}
+	if b < minB {
+		return minB
+	}
+	return b
+}
+
+func (s *RTCStream) decayedSchedBytesLocked(curEpoch uint64) uint64 {
+	if curEpoch > s.schedEpoch {
+		diff := curEpoch - s.schedEpoch
+		if diff >= 60 {
+			s.schedBytes = 0
+		} else {
+			s.schedBytes >>= diff
+		}
+		s.schedEpoch = curEpoch
+	}
+	return s.schedBytes
+}
+
+func (s *RTCStream) refreshSessBudget(remSessWin int64, activeStreams int) {
+	add := uint64(computeStreamSessBudget(remSessWin, activeStreams))
+	var hasPending bool
+	s.mu.Lock()
+	if newLimit := s.txWireBytes + add; newLimit > s.sessWinLimit {
+		s.sessWinLimit = newLimit
+	}
+	hasPending = s.aborted == nil && (s.sendBufLenLocked() > 0 || s.finQueued)
+	s.wcond.Broadcast()
+	s.mu.Unlock()
+	if hasPending && s.sess != nil {
+		s.sess.markStreamSendable(s)
+	}
 }
 
 func (s *RTCStream) sendBufLenLocked() int {
@@ -293,6 +350,18 @@ func (s *RTCStream) maxSendBufBytesLocked() int {
 	if avail > maxWin {
 		avail = maxWin
 	}
+	if s.sess != nil && s.sess.isSessWinTight() {
+		var capB int64
+		if s.sessWinLimit > s.txWireBytes {
+			capB = int64(s.sessWinLimit - s.txWireBytes)
+		}
+		if minB := minStreamSessBudget(); capB < minB {
+			capB = minB
+		}
+		if avail > capB {
+			avail = capB
+		}
+	}
 	return int(avail)
 }
 
@@ -301,6 +370,11 @@ func newRTCStream(sess *RTCSession, id uint32, target string) *RTCStream {
 	initChunks := uint32((initWin + streamWinChunkEstimate - 1) / streamWinChunkEstimate)
 	if initChunks < 512 {
 		initChunks = 512
+	}
+	initSessBudget := int64(EffectiveMaxStreamWindow())
+	if sess != nil {
+		rem := sess.peerSessMax.Load() - sess.txStreamBytes.Load()
+		initSessBudget = computeStreamSessBudget(rem, sess.NumStreams()+1)
 	}
 	st := &RTCStream{
 		sess:           sess,
@@ -312,6 +386,7 @@ func newRTCStream(sess *RTCSession, id uint32, target string) *RTCStream {
 		lastWinCheck:   time.Now().UnixNano(),
 		lastSentMaxSeq: initChunks,
 		peerMaxSeq:     initChunks,
+		sessWinLimit:   uint64(initSessBudget),
 	}
 	st.rcond = sync.NewCond(&st.mu)
 	st.wcond = sync.NewCond(&st.mu)
@@ -517,11 +592,23 @@ func (s *RTCStream) deliverRSTFinal(finalWireBytes uint64) {
 func (s *RTCStream) updatePeerMaxSeq(maxAllowed uint32) {
 	var hasPending bool
 	var bumped bool
+	var add uint64
+	if s.sess != nil {
+		rem := s.sess.peerSessMax.Load() - s.sess.txStreamBytes.Load()
+		add = uint64(computeStreamSessBudget(rem, s.sess.NumStreams()))
+	} else {
+		add = uint64(minStreamSessBudget())
+	}
 	s.mu.Lock()
 	if maxAllowed > s.peerMaxSeq {
 		s.peerMaxSeq = maxAllowed
 		bumped = true
-		hasPending = s.sendBufLenLocked() > 0 || s.finQueued
+		if newLimit := s.txWireBytes + add; newLimit > s.sessWinLimit {
+			s.sessWinLimit = newLimit
+		}
+	}
+	if bumped {
+		hasPending = s.aborted == nil && (s.sendBufLenLocked() > 0 || s.finQueued)
 		s.wcond.Broadcast()
 	}
 	s.mu.Unlock()
@@ -741,6 +828,11 @@ func (s *RTCStream) popSendFrame(maxLen int, allowData bool) (frame []byte, data
 		if s.nextSendSeq >= s.peerMaxSeq {
 			return nil, 0, false, false, false
 		}
+		guardActive := s.sess != nil && s.sess.isSessWinTight()
+		if guardActive && s.txWireBytes >= s.sessWinLimit {
+			s.sess.sessStarvePaused.Store(true)
+			return nil, 0, false, false, false
+		}
 		avail := maxLen - streamDataHdrLen
 		if avail <= 0 || (queued > avail && avail < minStreamSplitChunk) {
 			return nil, 0, false, true, false
@@ -773,7 +865,11 @@ func (s *RTCStream) popSendFrame(maxLen int, allowData bool) (frame []byte, data
 		if rem == 0 || rem < s.maxSendBufBytesLocked() {
 			s.wcond.Broadcast()
 		}
-		more = (rem > 0 && s.nextSendSeq < s.peerMaxSeq) || (rem == 0 && s.finQueued)
+		hasBudget := !guardActive || s.txWireBytes < s.sessWinLimit
+		if !hasBudget && rem > 0 {
+			s.sess.sessStarvePaused.Store(true)
+		}
+		more = (rem > 0 && s.nextSendSeq < s.peerMaxSeq && hasBudget) || (rem == 0 && s.finQueued)
 		return fr, n, seq < 6, more, true
 	}
 	if s.finQueued {

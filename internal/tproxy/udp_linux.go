@@ -347,6 +347,15 @@ func (s *UDPServer) getOrCreateSession(tup udpTuple, firstPayload []byte) *udpNa
 	if act == client.ActionReject {
 		return nil
 	}
+	if tup.dstPort == 443 && act == client.ActionProxy && (s.engine == nil || !s.engine.AllowHTTP3()) {
+		if vn, isQUIC := gft.BuildQUICVersionNegotiation(firstPayload); isQUIC {
+			if replyFD, err := openTransparentReplySocket(tup); err == nil {
+				_ = unix.Sendto(replyFD, vn, 0, tup.replySockaddr())
+				_ = unix.Close(replyFD)
+			}
+			return nil
+		}
+	}
 
 	replyFD, err := openTransparentReplySocket(tup)
 	if err != nil {

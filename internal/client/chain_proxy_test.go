@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,12 +10,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math/big"
 	"net"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -252,6 +255,61 @@ func TestChainProxyUDPAntiLeakAndSOCKS5Reply(t *testing.T) {
 	}
 	if eng.IsUDPBlockedByChainProxy() {
 		t.Fatal("expected IsUDPBlockedByChainProxy=false when block_udp=false")
+	}
+}
+
+func TestChainProxyDNSUsesChainDoHAndBlocksVPSFallback(t *testing.T) {
+	t.Setenv("KSL_NO_SYSPROXY", "1")
+	eng, err := NewEngine(filepath.Join(t.TempDir(), "cfg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if err := eng.SetChainProxy(ChainProxyConfig{
+		Enabled:  true,
+		Protocol: "socks5",
+		Host:     "203.0.113.10",
+		Port:     10808,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var chainDoHCalls atomic.Int32
+	var returnErr atomic.Bool
+	eng.chainDoHMu.Lock()
+	eng.chainDoHForwardFn = func(ctx context.Context, query []byte, cfg ChainProxyConfig) ([]byte, error) {
+		chainDoHCalls.Add(1)
+		if returnErr.Load() {
+			return nil, errors.New("chain doh unreachable")
+		}
+		txID := binary.BigEndian.Uint16(query[:2])
+		return buildMockAResponse(txID, "unknown-overseas.test", net.ParseIP("104.18.20.30")), nil
+	}
+	eng.chainDoHMu.Unlock()
+
+	q, err := BuildDNSQuery(0x1357, "unknown-overseas.test", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := eng.ForwardRawDNSThroughTunnel(context.Background(), q)
+	if err != nil {
+		t.Fatalf("expected ChainProxy DoH response, got err=%v", err)
+	}
+	if binary.BigEndian.Uint16(resp[:2]) != 0x1357 || chainDoHCalls.Load() != 1 {
+		t.Fatalf("unexpected ChainProxy DoH result: tx=%x calls=%d", resp[:2], chainDoHCalls.Load())
+	}
+
+	// probeUnknownDomainSmart must route through ForwardRawDNSThroughTunnel (chainDoHForwardFn), not raw VPS UDP.
+	ent := eng.probeUnknownDomainSmart("unknown-overseas.test")
+	if ent.act != ActionProxy || ent.reason != "proxy:geoip-overseas" || chainDoHCalls.Load() != 2 {
+		t.Fatalf("expected probeUnknownDomainSmart via chain DoH, got act=%v reason=%q calls=%d", ent.act, ent.reason, chainDoHCalls.Load())
+	}
+
+	// With default ShouldBlockUDP()=true, chain DoH failure MUST return error rather than falling back to VPS UDP.
+	returnErr.Store(true)
+	if _, err := eng.ForwardRawDNSThroughTunnel(context.Background(), q); err == nil || err.Error() != "chain doh unreachable" {
+		t.Fatalf("expected strict chain doh error without VPS UDP fallback, got %v", err)
 	}
 }
 

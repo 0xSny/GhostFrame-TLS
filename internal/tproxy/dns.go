@@ -123,6 +123,7 @@ func (s *SplitDNSServer) Start() error {
 	if err != nil {
 		return err
 	}
+	enableUDPPktInfo(uc)
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		_ = uc.Close()
@@ -169,9 +170,10 @@ func (s *SplitDNSServer) Counters() (uint64, uint64, uint64, uint64) {
 
 func (s *SplitDNSServer) serveUDP(uc *net.UDPConn) {
 	buf := make([]byte, 4096)
+	oob := make([]byte, 256)
 	sem := make(chan struct{}, 128)
 	for {
-		n, raddr, err := uc.ReadFromUDP(buf)
+		n, oobn, _, raddr, err := uc.ReadMsgUDP(buf, oob)
 		if err != nil {
 			select {
 			case <-s.closed:
@@ -187,13 +189,19 @@ func (s *SplitDNSServer) serveUDP(uc *net.UDPConn) {
 		}
 		req := make([]byte, n)
 		copy(req, buf[:n])
-		go func(pkt []byte, peer *net.UDPAddr) {
+		replyOOB := extractReplyPktInfoOOB(oob[:oobn])
+		go func(pkt []byte, ctrl []byte, peer *net.UDPAddr) {
 			defer func() { <-sem }()
 			resp := s.HandlePacket(pkt)
 			if len(resp) > 0 {
+				if len(ctrl) > 0 {
+					if _, _, werr := uc.WriteMsgUDP(resp, ctrl, peer); werr == nil {
+						return
+					}
+				}
 				_, _ = uc.WriteToUDP(resp, peer)
 			}
-		}(req, raddr)
+		}(req, replyOOB, raddr)
 	}
 }
 
@@ -215,27 +223,31 @@ func (s *SplitDNSServer) serveTCP(ln net.Listener) {
 
 func (s *SplitDNSServer) handleTCPConn(c net.Conn) {
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
-		return
+	for i := 0; i < 16; i++ {
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		var lenBuf [2]byte
+		if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+			return
+		}
+		qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if qLen < 12 || qLen > 4096 {
+			return
+		}
+		req := make([]byte, qLen)
+		if _, err := io.ReadFull(c, req); err != nil {
+			return
+		}
+		resp := s.HandlePacket(req)
+		if len(resp) == 0 {
+			return
+		}
+		out := make([]byte, 2+len(resp))
+		binary.BigEndian.PutUint16(out[:2], uint16(len(resp)))
+		copy(out[2:], resp)
+		if _, err := c.Write(out); err != nil {
+			return
+		}
 	}
-	qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if qLen < 12 || qLen > 4096 {
-		return
-	}
-	req := make([]byte, qLen)
-	if _, err := io.ReadFull(c, req); err != nil {
-		return
-	}
-	resp := s.HandlePacket(req)
-	if len(resp) == 0 {
-		return
-	}
-	out := make([]byte, 2+len(resp))
-	binary.BigEndian.PutUint16(out[:2], uint16(len(resp)))
-	copy(out[2:], resp)
-	_, _ = c.Write(out)
 }
 
 // HandlePacket routes a single wire DNS query packet according to RuleSet & GatewayMode.
@@ -246,8 +258,13 @@ func (s *SplitDNSServer) HandlePacket(req []byte) []byte {
 	}
 	s.queries.Add(1)
 
-	if s.filterAAAA.Load() && qtype == 28 {
-		return buildRCodeResponse(req, qEnd, 0) // NOERROR empty AAAA
+	if isBlockedDNSLeakDomain(qname) {
+		s.rejectHits.Add(1)
+		return buildRCodeResponse(req, qEnd, 3) // NXDOMAIN
+	}
+
+	if s.filterAAAA.Load() && (qtype == 28 || qtype == 65 || qtype == 64) {
+		return buildRCodeResponse(req, qEnd, 0) // NOERROR empty AAAA/HTTPS/SVCB
 	}
 
 	gwMode := ModeRule
@@ -348,6 +365,23 @@ func (s *SplitDNSServer) queryDirectConcurrent(ctx context.Context, req []byte, 
 				errCh <- errors.New("short dns reply")
 				return
 			}
+			if buf[0] != req[0] || buf[1] != req[1] {
+				errCh <- errors.New("dns txid mismatch")
+				return
+			}
+			v4, v6, _, _ := client.ParseDNSResponse(buf[:n])
+			for _, ip := range v4 {
+				if netbind.IsFakeIP(ip) {
+					errCh <- errors.New("dns fake-ip reply ignored")
+					return
+				}
+			}
+			for _, ip := range v6 {
+				if netbind.IsFakeIP(ip) {
+					errCh <- errors.New("dns fake-ip reply ignored")
+					return
+				}
+			}
 			out := make([]byte, n)
 			copy(out, buf[:n])
 			resCh <- out
@@ -355,17 +389,31 @@ func (s *SplitDNSServer) queryDirectConcurrent(ctx context.Context, req []byte, 
 	}
 
 	var lastErr error
+	var fallbackResp []byte
 	pending := len(servers)
 	for pending > 0 {
 		select {
 		case <-ctx.Done():
+			if len(fallbackResp) >= 12 {
+				return fallbackResp, nil
+			}
 			return nil, ctx.Err()
 		case resp := <-resCh:
-			return resp, nil
+			rcode := resp[3] & 0x0F
+			if rcode == 0 || rcode == 3 {
+				return resp, nil
+			}
+			if len(fallbackResp) == 0 {
+				fallbackResp = resp
+			}
+			pending--
 		case err := <-errCh:
 			lastErr = err
 			pending--
 		}
+	}
+	if len(fallbackResp) >= 12 {
+		return fallbackResp, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all direct DNS queries failed")
@@ -534,12 +582,39 @@ func processDNSTTLs(resp []byte, elapsedSec uint32, rewrite bool) (uint32, bool)
 	return minTTL, hasRR
 }
 
+var blockedDNSLeakDomains = []string{
+	"_dns.resolver.arpa",
+	"resolver.arpa",
+	"use-application-dns.net",
+	"dns.alidns.com",
+	"doh.pub",
+	"sm2.doh.pub",
+	"dot.pub",
+	"dns.pub",
+	"doh.360.cn",
+	"dot.360.cn",
+	"dns.rubyfish.cn",
+}
+
+func isBlockedDNSLeakDomain(qname string) bool {
+	if qname == "" {
+		return false
+	}
+	for _, d := range blockedDNSLeakDomains {
+		if qname == d || strings.HasSuffix(qname, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLocalDomain(qname string) bool {
 	return qname == "localhost" ||
 		strings.HasSuffix(qname, ".local") ||
 		strings.HasSuffix(qname, ".lan") ||
 		strings.HasSuffix(qname, ".home.arpa") ||
-		strings.HasSuffix(qname, ".internal")
+		strings.HasSuffix(qname, ".internal") ||
+		strings.HasSuffix(qname, ".localdomain")
 }
 
 func parseDNSQuestion(msg []byte) (qname string, qtype uint16, qEnd int, ok bool) {

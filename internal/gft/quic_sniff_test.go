@@ -147,3 +147,58 @@ func TestExtractQUICInitialSNI(t *testing.T) {
 		t.Fatalf("expected non-QUIC payload to fail, got (%q, %v)", sni, ok)
 	}
 }
+
+func TestBuildQUICVersionNegotiation(t *testing.T) {
+	dcid := []byte{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
+	scid := []byte{0x11, 0x22, 0x33, 0x44}
+
+	makeInitial := func(ver uint32, first byte, length int) []byte {
+		pkt := make([]byte, length)
+		pkt[0] = first
+		binary.BigEndian.PutUint32(pkt[1:5], ver)
+		pkt[5] = byte(len(dcid))
+		copy(pkt[6:], dcid)
+		pkt[6+len(dcid)] = byte(len(scid))
+		copy(pkt[7+len(dcid):], scid)
+		return pkt
+	}
+
+	// QUIC v1 Initial (>= 1200B)
+	vn1, ok := BuildQUICVersionNegotiation(makeInitial(quicVersion1, 0xc0, 1200))
+	if !ok {
+		t.Fatal("expected QUIC v1 Initial to produce Version Negotiation")
+	}
+	if vn1[0]&0x80 == 0 || binary.BigEndian.Uint32(vn1[1:5]) != 0 {
+		t.Fatalf("invalid VN header: first=0x%02x ver=0x%08x", vn1[0], binary.BigEndian.Uint32(vn1[1:5]))
+	}
+	if int(vn1[5]) != len(scid) || string(vn1[6:6+len(scid)]) != string(scid) {
+		t.Fatal("VN DCID must mirror client SCID")
+	}
+	dOff := 6 + len(scid)
+	if int(vn1[dOff]) != len(dcid) || string(vn1[dOff+1:dOff+1+len(dcid)]) != string(dcid) {
+		t.Fatal("VN SCID must mirror client DCID")
+	}
+	supVer := binary.BigEndian.Uint32(vn1[dOff+1+len(dcid):])
+	if supVer != 0x0a0a0a0a {
+		t.Fatalf("expected GREASE version 0x0a0a0a0a, got 0x%08x", supVer)
+	}
+
+	// QUIC v2 Initial (packet type 0x01 -> 0xd0)
+	if _, ok := BuildQUICVersionNegotiation(makeInitial(quicVersion2, 0xd0, 1250)); !ok {
+		t.Fatal("expected QUIC v2 Initial to produce Version Negotiation")
+	}
+
+	// Reject <1200B, short header, wrong packet type, and version 0.
+	if _, ok := BuildQUICVersionNegotiation(makeInitial(quicVersion1, 0xc0, 1199)); ok {
+		t.Fatal("expected short <1200B datagram to be rejected")
+	}
+	if _, ok := BuildQUICVersionNegotiation(makeInitial(quicVersion1, 0x40, 1200)); ok {
+		t.Fatal("expected QUIC short header to be rejected")
+	}
+	if _, ok := BuildQUICVersionNegotiation(makeInitial(quicVersion1, 0xd0, 1200)); ok {
+		t.Fatal("expected QUIC v1 non-Initial packet type to be rejected")
+	}
+	if _, ok := BuildQUICVersionNegotiation(makeInitial(0, 0xc0, 1200)); ok {
+		t.Fatal("expected Version 0 packet to be rejected")
+	}
+}

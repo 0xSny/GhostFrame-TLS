@@ -320,15 +320,19 @@ type RTCSession struct {
 	globalLimiter       atomic.Pointer[GlobalRateLimiter]
 	sizeShaper          sizeShaper
 	sizeCalib           *sizeCalibrator
+	sizeTriggerCh       chan struct{}
+	lastSizeCalibAt     atomic.Int64
 	lastSizeProbeRespNs atomic.Int64
 
-	qMu         sync.Mutex
-	retransmitQ []ReliableFrame
-	ctrlQ       [][]byte
-	udpQ        [][]byte
-	sendRR      []*RTCStream
-	sendRRIdx   int
-	inSendRR    map[uint32]bool
+	qMu          sync.Mutex
+	retransmitQ  []ReliableFrame
+	ctrlQ        [][]byte
+	udpQ         [][]byte
+	sendRR       []*RTCStream
+	sendRRIdx    int
+	inSendRR     map[uint32]bool
+	schedEpoch   uint64
+	schedDecayAt time.Time
 
 	trafficMu      sync.Mutex
 	trafficBuckets [30]trafficBucket
@@ -347,6 +351,7 @@ type RTCSession struct {
 	extendedMTU      atomic.Bool
 	peerSessMax      atomic.Int64
 	hasPeerSessWin   atomic.Bool
+	sessStarvePaused atomic.Bool
 	txQueuedBytes    atomic.Int64
 	txStreamBytes    atomic.Int64
 	rxBufferedBytes  atomic.Int64
@@ -438,6 +443,7 @@ func newRTCSession(isClient bool, ssrc uint32, clientID [8]byte, host string, re
 		fecDec:           NewFECDecoder(),
 		cc:               NewSmartBrutalCCForRole(targetMbps, isClient),
 		sizeCalib:        newSizeCalibrator(),
+		sizeTriggerCh:    make(chan struct{}, 1),
 		inSendRR:         make(map[uint32]bool),
 		streams:          make(map[uint32]*RTCStream),
 		pendingStreams:   make(map[uint32]*RTCStream),
@@ -547,6 +553,12 @@ func (s *RTCSession) startLoops() {
 		s.startPQUpgrade()
 	}
 	if s.isClient && s.sizeProbeEnabled.Load() {
+		s.loss.SetSizeAnomalyCallback(func() {
+			select {
+			case s.sizeTriggerCh <- struct{}{}:
+			default:
+			}
+		})
 		go s.sizeCalibrationLoop()
 	}
 }
@@ -565,6 +577,36 @@ func (s *RTCSession) RemotePort() int { return int(s.remotePort.Load()) }
 
 // NumStreams returns the number of currently active streams.
 func (s *RTCSession) NumStreams() int { return int(s.streamCount.Load()) }
+
+func (s *RTCSession) isSessWinTight() bool {
+	if s.NumStreams() < 2 {
+		return false
+	}
+	rem := s.peerSessMax.Load() - s.txStreamBytes.Load()
+	return rem <= EffectiveSessionMaxWindow()/2
+}
+
+func (s *RTCSession) wakeStarvePausedStreams() {
+	s.mu.Lock()
+	if len(s.streams) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	list := make([]*RTCStream, 0, len(s.streams))
+	for _, st := range s.streams {
+		list = append(list, st)
+	}
+	s.mu.Unlock()
+	for _, st := range list {
+		st.mu.Lock()
+		hasPending := st.aborted == nil && (st.sendBufLenLocked() > 0 || st.finQueued)
+		st.wcond.Broadcast()
+		st.mu.Unlock()
+		if hasPending {
+			s.markStreamSendable(st)
+		}
+	}
+}
 
 // Done returns a channel closed when the session terminates.
 func (s *RTCSession) Done() <-chan struct{} { return s.done }
@@ -928,10 +970,24 @@ func (s *RTCSession) removeStreamWithAcct(id uint32, baseSeq uint32, extraSeqs [
 }
 
 func (s *RTCSession) removeStreamFromMaps(id uint32) {
+	var sole *RTCStream
 	s.mu.Lock()
 	delete(s.streams, id)
 	delete(s.pendingStreams, id)
+	if len(s.streams) == 1 {
+		for _, st := range s.streams {
+			sole = st
+		}
+	}
 	s.mu.Unlock()
+	if sole != nil {
+		select {
+		case <-s.done:
+		default:
+			rem := s.peerSessMax.Load() - s.txStreamBytes.Load()
+			go sole.refreshSessBudget(rem, 1)
+		}
+	}
 }
 
 func (s *RTCSession) pruneStreamRetransmits(streamID uint32) {
@@ -1344,30 +1400,103 @@ func (s *RTCSession) popRetransmitOrPending(budget, maxFrameArea, peerMaxFrameAr
 		used += len(cf)
 	}
 
-	// 4. Round-robin pull from active streams for fair zero-starvation bandwidth sharing
+	// 4. Decayed-bytes fair scheduling across active streams:
+	// Short/interactive streams naturally preempt bulk transfers, while bytes sent
+	// decay by half every RTT so long-lived streams never starve.
 	if !udpFastOnly && len(s.sendRR) > 0 {
-		visited := 0
-		for visited < len(s.sendRR) && used < budget {
-			if s.sendRRIdx >= len(s.sendRR) {
+		now := time.Now()
+		halfLife := 80 * time.Millisecond
+		if rtt := time.Duration(s.rttNs.Load()); rtt > 0 {
+			halfLife = rtt
+			if halfLife < 25*time.Millisecond {
+				halfLife = 25 * time.Millisecond
+			} else if halfLife > 250*time.Millisecond {
+				halfLife = 250 * time.Millisecond
+			}
+		}
+		if s.schedDecayAt.IsZero() {
+			s.schedDecayAt = now
+		} else if elapsed := now.Sub(s.schedDecayAt); elapsed >= halfLife {
+			steps := uint64(elapsed / halfLife)
+			s.schedEpoch += steps
+			s.schedDecayAt = s.schedDecayAt.Add(time.Duration(steps) * halfLife)
+		}
+
+		var skippedMask uint64
+		var skippedBig []bool
+		for used < budget && len(s.sendRR) > 0 {
+			n := len(s.sendRR)
+			if s.sendRRIdx >= n {
 				s.sendRRIdx = 0
 			}
-			st := s.sendRR[s.sendRRIdx]
+			bestIdx := -1
+			var bestBytes uint64
+			for off := 0; off < n; off++ {
+				idx := s.sendRRIdx + off
+				if idx >= n {
+					idx -= n
+				}
+				if idx < 64 {
+					if (skippedMask & (uint64(1) << idx)) != 0 {
+						continue
+					}
+				} else if skippedBig != nil && idx-64 < len(skippedBig) && skippedBig[idx-64] {
+					continue
+				}
+				sb := s.sendRR[idx].decayedSchedBytesLocked(s.schedEpoch)
+				if bestIdx < 0 || sb < bestBytes {
+					bestIdx = idx
+					bestBytes = sb
+					if sb == 0 {
+						break
+					}
+				}
+			}
+			if bestIdx < 0 {
+				break
+			}
+			st := s.sendRR[bestIdx]
 			allowData := s.txStreamBytes.Load() < s.peerSessMax.Load()
 			fr, dataLen, needPad, more, ok := st.popSendFrame(budget-used, allowData)
 			if !more {
 				delete(s.inSendRR, st.id)
 				last := len(s.sendRR) - 1
-				s.sendRR[s.sendRRIdx] = s.sendRR[last]
+				s.sendRR[bestIdx] = s.sendRR[last]
 				s.sendRR[last] = nil
 				s.sendRR = s.sendRR[:last]
-				// Don't increment sendRRIdx; new element shifted into s.sendRRIdx
+				// Sync skipped bit of moved element from last into bestIdx.
+				if bestIdx != last {
+					lastSkipped := false
+					if last < 64 {
+						lastSkipped = (skippedMask & (uint64(1) << last)) != 0
+						skippedMask &^= uint64(1) << last
+					} else if skippedBig != nil && last-64 < len(skippedBig) {
+						lastSkipped = skippedBig[last-64]
+						skippedBig[last-64] = false
+					}
+					if bestIdx < 64 {
+						if lastSkipped {
+							skippedMask |= uint64(1) << bestIdx
+						} else {
+							skippedMask &^= uint64(1) << bestIdx
+						}
+					} else if skippedBig != nil && bestIdx-64 < len(skippedBig) {
+						skippedBig[bestIdx-64] = lastSkipped
+					}
+				}
+				if s.sendRRIdx >= len(s.sendRR) {
+					s.sendRRIdx = 0
+				}
 			} else {
-				s.sendRRIdx++
-				visited++
+				s.sendRRIdx = bestIdx + 1
+				if s.sendRRIdx >= len(s.sendRR) {
+					s.sendRRIdx = 0
+				}
 			}
 			if ok {
 				if dataLen > 0 {
 					s.txStreamBytes.Add(int64(dataLen))
+					st.schedBytes += uint64(dataLen)
 				}
 				frames = append(frames, fr)
 				reliable = append(reliable, ReliableFrame{Bytes: fr})
@@ -1390,10 +1519,18 @@ func (s *RTCSession) popRetransmitOrPending(budget, maxFrameArea, peerMaxFrameAr
 			} else if !more {
 				continue
 			} else if !allowData {
-				// Stream blocked on session window; continue scanning other streams for FIN-only frames.
+				// Stream blocked on session window; skip it and continue scanning for FIN-only frames.
+				if bestIdx < 64 {
+					skippedMask |= uint64(1) << bestIdx
+				} else {
+					if skippedBig == nil {
+						skippedBig = make([]bool, len(s.sendRR)-64)
+					}
+					skippedBig[bestIdx-64] = true
+				}
 				continue
 			} else {
-				// Couldn't fit inside remaining space -> stop pulling streams into this packet
+				// Couldn't fit inside remaining space -> stop pulling streams into this packet.
 				break
 			}
 		}
@@ -2508,6 +2645,13 @@ func (s *RTCSession) dispatchFramesFrom(b []byte, now time.Time, fromAddr net.Ad
 				}
 				s.hasPeerSessWin.Store(true)
 				s.winCond.Broadcast()
+				if !s.isSessWinTight() && s.sessStarvePaused.Swap(false) {
+					select {
+					case <-s.done:
+					default:
+						go s.wakeStarvePausedStreams()
+					}
+				}
 				s.kickSend()
 			}
 

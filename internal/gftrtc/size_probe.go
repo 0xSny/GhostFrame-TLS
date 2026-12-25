@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
+	"math/bits"
 	mrand "math/rand/v2"
 	"net"
 	"sync"
@@ -12,12 +14,198 @@ import (
 )
 
 const (
-	sizeProbeCanaryWire  uint16 = 128
-	sizeProbeMinWire     uint16 = 96
-	sizeProbeMaxCooldown        = 5 * time.Minute
-	sizeProbeStartupWait        = 3 * time.Second
-	sizeProbeEdgePrec           = 4
+	sizeProbeCanaryWire          uint16 = 128
+	sizeProbeMinWire             uint16 = 96
+	sizeProbeMaxCooldown                = 5 * time.Minute
+	sizeProbeEdgePrec                   = 4
+	sizeBucketStep                      = 32
+	sizeBucketCount                     = 64 // covers 0..2047B
+	sizeAnomalyMinBucket                = 3  // ignore <96B tiny control packets
+	sizeAnomalyMinRounds                = 3
+	sizeAnomalyMinLost                  = 6
+	sizeAnomalyMinOtherAck              = 6
+	sizeAnomalyLogThresh                = -16.11809565 // ln(1e-7)
+	sizeProbeTriggerCooldown            = 90 * time.Second
+	sizeProbeActiveRecheckMin           = 10 * time.Minute
+	sizeProbeActiveRecheckJitter        = 5 * time.Minute
 )
+
+type sizeBucketState struct {
+	consecLost uint16
+	lostRounds uint16
+	otherAcked uint32
+	otherLost  uint32
+}
+
+type sizeTailState struct {
+	consecLost uint16
+	lostRounds uint16
+	shortAcked uint32
+	shortLost  uint32
+}
+
+// sizeAnomalyDetector passively tracks 32B packet-length buckets from SACK/loss feedback
+// and fires when a specific size bucket or PMTU tail experiences statistically significant loss.
+type sizeAnomalyDetector struct {
+	buckets [sizeBucketCount]sizeBucketState
+	tail    [sizeBucketCount]sizeTailState
+
+	roundAck  [sizeBucketCount]uint16
+	roundLost [sizeBucketCount]uint16
+	ackMask   uint64
+	lostMask  uint64
+	lastAckAt time.Time
+}
+
+func sizeBucketIndex(wireBytes int) int {
+	if wireBytes <= 0 {
+		return 0
+	}
+	b := wireBytes / sizeBucketStep
+	if b >= sizeBucketCount {
+		return sizeBucketCount - 1
+	}
+	return b
+}
+
+func (d *sizeAnomalyDetector) ObserveAck(wireBytes int, now time.Time) {
+	b := sizeBucketIndex(wireBytes)
+	if d.roundAck[b] < 65535 {
+		d.roundAck[b]++
+	}
+	d.ackMask |= uint64(1) << b
+	d.lastAckAt = now
+}
+
+func (d *sizeAnomalyDetector) ObserveLost(wireBytes int) {
+	b := sizeBucketIndex(wireBytes)
+	if d.roundLost[b] < 65535 {
+		d.roundLost[b]++
+	}
+	d.lostMask |= uint64(1) << b
+}
+
+func (d *sizeAnomalyDetector) CommitRound(now time.Time) bool {
+	if d.ackMask == 0 && d.lostMask == 0 {
+		return false
+	}
+
+	totalAck := 0
+	for m := d.ackMask; m != 0; m &= m - 1 {
+		b := bits.TrailingZeros64(m)
+		totalAck += int(d.roundAck[b])
+		d.buckets[b] = sizeBucketState{}
+		// A packet of bucket b arrived, so no bucket <= b is a PMTU ceiling.
+		for j := 0; j <= b; j++ {
+			d.tail[j] = sizeTailState{}
+		}
+	}
+
+	totalLost := 0
+	for m := d.lostMask; m != 0; m &= m - 1 {
+		b := bits.TrailingZeros64(m)
+		totalLost += int(d.roundLost[b])
+	}
+
+	triggered := false
+	recentAck := totalAck > 0 || (!d.lastAckAt.IsZero() && now.Sub(d.lastAckAt) <= 2*time.Second)
+	if d.lostMask != 0 && recentAck {
+		// 1. Per-bucket interior drop-window anomaly check.
+		for m := d.lostMask; m != 0; m &= m - 1 {
+			b := bits.TrailingZeros64(m)
+			if b < sizeAnomalyMinBucket || d.roundAck[b] > 0 {
+				continue
+			}
+			lostB := int(d.roundLost[b])
+			oAck := totalAck
+			oLost := totalLost - lostB
+			if oLost < 0 {
+				oLost = 0
+			}
+			st := &d.buckets[b]
+			if uint32(st.consecLost)+uint32(lostB) > 65535 {
+				st.consecLost = 65535
+			} else {
+				st.consecLost += uint16(lostB)
+			}
+			if st.lostRounds < 65535 {
+				st.lostRounds++
+			}
+			st.otherAcked += uint32(oAck)
+			st.otherLost += uint32(oLost)
+
+			if st.lostRounds >= sizeAnomalyMinRounds && st.consecLost >= sizeAnomalyMinLost && st.otherAcked >= sizeAnomalyMinOtherAck {
+				pBase := float64(st.otherLost+1) / float64(st.otherAcked+st.otherLost+2)
+				if pBase < 1e-4 {
+					pBase = 1e-4
+				} else if pBase > 0.85 {
+					pBase = 0.85
+				}
+				if float64(st.consecLost)*math.Log(pBase) < sizeAnomalyLogThresh {
+					triggered = true
+					*st = sizeBucketState{}
+				}
+			}
+		}
+
+		// 2. PMTU tail truncation check: all packets >= k*32 lost while shorter packets arrive.
+		hiLost := 0
+		hiAck := 0
+		for k := sizeBucketCount - 1; k >= sizeAnomalyMinBucket; k-- {
+			hiAck += int(d.roundAck[k])
+			if hiAck > 0 {
+				break
+			}
+			hiLost += int(d.roundLost[k])
+			if hiLost > 0 && totalAck > 0 {
+				shortLost := totalLost - hiLost
+				if shortLost < 0 {
+					shortLost = 0
+				}
+				ts := &d.tail[k]
+				if uint32(ts.consecLost)+uint32(hiLost) > 65535 {
+					ts.consecLost = 65535
+				} else {
+					ts.consecLost += uint16(hiLost)
+				}
+				if ts.lostRounds < 65535 {
+					ts.lostRounds++
+				}
+				ts.shortAcked += uint32(totalAck)
+				ts.shortLost += uint32(shortLost)
+
+				if ts.lostRounds >= sizeAnomalyMinRounds && ts.consecLost >= sizeAnomalyMinLost && ts.shortAcked >= sizeAnomalyMinOtherAck {
+					pShort := float64(ts.shortLost+1) / float64(ts.shortAcked+ts.shortLost+2)
+					if pShort < 1e-4 {
+						pShort = 1e-4
+					} else if pShort > 0.85 {
+						pShort = 0.85
+					}
+					if float64(ts.consecLost)*math.Log(pShort) < sizeAnomalyLogThresh {
+						triggered = true
+						clear(d.tail[:])
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Clear only touched slots for O(popcount) zero-allocation cleanup.
+	for m := d.ackMask; m != 0; m &= m - 1 {
+		d.roundAck[bits.TrailingZeros64(m)] = 0
+	}
+	for m := d.lostMask; m != 0; m &= m - 1 {
+		d.roundLost[bits.TrailingZeros64(m)] = 0
+	}
+	d.ackMask = 0
+	d.lostMask = 0
+	return triggered
+}
+
+func (d *sizeAnomalyDetector) Reset() {
+	*d = sizeAnomalyDetector{}
+}
 
 // sizeShaper stores the active UDP payload drop-window [dropLo, dropHi] and PMTU cap (maxWire)
 // in a single atomic uint64 for zero-lock hot-path checks in sendLoop.
@@ -497,19 +685,61 @@ func (s *RTCSession) handleInboundSizeProbeReq(round, targetWire, canaryWire uin
 }
 
 func (s *RTCSession) sizeCalibrationLoop() {
-	wait := sizeProbeStartupWait
+	var recheckTimer *time.Timer
+	var recheckCh <-chan time.Time
+	resetRecheck := func() {
+		dropLo, _, maxWire := s.sizeShaper.Window()
+		if dropLo == 0 && maxWire == 0 {
+			if recheckTimer != nil {
+				if !recheckTimer.Stop() {
+					select {
+					case <-recheckTimer.C:
+					default:
+					}
+				}
+			}
+			recheckCh = nil
+			return
+		}
+		wait := sizeProbeActiveRecheckMin + time.Duration(mrand.Int64N(int64(sizeProbeActiveRecheckJitter)))
+		if recheckTimer == nil {
+			recheckTimer = time.NewTimer(wait)
+		} else {
+			if !recheckTimer.Stop() {
+				select {
+				case <-recheckTimer.C:
+				default:
+				}
+			}
+			recheckTimer.Reset(wait)
+		}
+		recheckCh = recheckTimer.C
+	}
+	defer func() {
+		if recheckTimer != nil {
+			recheckTimer.Stop()
+		}
+	}()
+
+	resetRecheck()
 	for {
-		timer := time.NewTimer(wait)
 		select {
 		case <-s.done:
-			timer.Stop()
 			return
-		case <-timer.C:
+		case <-s.sizeTriggerCh:
+			nowNs := time.Now().UnixNano()
+			lastNs := s.lastSizeCalibAt.Load()
+			if lastNs > 0 && time.Duration(nowNs-lastNs) < sizeProbeTriggerCooldown {
+				continue
+			}
+			s.lastSizeCalibAt.Store(nowNs)
+		case <-recheckCh:
+			s.lastSizeCalibAt.Store(time.Now().UnixNano())
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		_, _, _, _ = s.CalibrateSizeWindow(ctx)
 		cancel()
-		// Re-check every 4..6 minutes with random jitter.
-		wait = 4*time.Minute + time.Duration(mrand.IntN(120))*time.Second
+		s.loss.ResetSizeAnomaly()
+		resetRecheck()
 	}
 }

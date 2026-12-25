@@ -385,6 +385,28 @@ type LossTracker struct {
 	cachedLossRate float64
 	totalAckedPkts uint64
 	totalLostPkts  uint64
+
+	sizeAnomaly   *sizeAnomalyDetector
+	onSizeAnomaly func()
+}
+
+// SetSizeAnomalyCallback enables passive packet-length anomaly detection on SACK/loss feedback.
+func (lt *LossTracker) SetSizeAnomalyCallback(fn func()) {
+	lt.mu.Lock()
+	if fn != nil && lt.sizeAnomaly == nil {
+		lt.sizeAnomaly = &sizeAnomalyDetector{}
+	}
+	lt.onSizeAnomaly = fn
+	lt.mu.Unlock()
+}
+
+// ResetSizeAnomaly clears accumulated passive packet-length anomaly buckets.
+func (lt *LossTracker) ResetSizeAnomaly() {
+	lt.mu.Lock()
+	if lt.sizeAnomaly != nil {
+		lt.sizeAnomaly.Reset()
+	}
+	lt.mu.Unlock()
 }
 
 // NewLossTracker creates a sender-side packet/RTT/loss tracker.
@@ -615,6 +637,9 @@ func (lt *LossTracker) ResetRTT() {
 	lt.lastPTOAt = time.Time{}
 	lt.cachedLossRate = 0
 	lt.lossWin = [lossWinBuckets]lossBucket{}
+	if lt.sizeAnomaly != nil {
+		lt.sizeAnomaly.Reset()
+	}
 	lt.mu.Unlock()
 }
 
@@ -698,319 +723,362 @@ func (lt *LossTracker) OnSACK(largestAcked uint64, ackDelayUs uint32, blocks []S
 // OnSACKWithOWD processes a received SACK or SACKOWD frame. When hasRecvTS is true,
 // recvTsUs is the peer's monotonic arrival timestamp (microseconds) for largestAcked.
 func (lt *LossTracker) OnSACKWithOWD(largestAcked uint64, ackDelayUs uint32, recvTsUs int64, hasRecvTS bool, blocks []SACKBlock, now time.Time) SACKResult {
-	lt.mu.Lock()
-	defer lt.mu.Unlock()
+	var anomalyCB func()
+	var triggered bool
+	res := func() SACKResult {
+		lt.mu.Lock()
+		defer lt.mu.Unlock()
 
-	var res SACKResult
-	lt.ptoBackoff = 0
+		var res SACKResult
+		lt.ptoBackoff = 0
 
-	if largestAcked > lt.largestAcked {
-		lt.largestAcked = largestAcked
-		if p, ok := lt.sent[largestAcked]; ok {
-			raw := now.Sub(p.sentAt)
-			delay := time.Duration(ackDelayUs) * time.Microsecond
-			if delay > 0 && delay < raw && delay < 50*time.Millisecond {
-				raw -= delay
-			}
-			if raw < time.Millisecond {
-				raw = time.Millisecond
-			}
-			lt.updateRTTLocked(raw, now)
-			if hasRecvTS && !lt.epochStart.IsZero() {
-				sentTsUs := p.sentAt.Sub(lt.epochStart).Microseconds()
-				lt.updateOWDLocked(recvTsUs-sentTsUs, now)
-			}
-			lt.largestAckSent = p.sentAt
-			res.HasRTT = true
-			res.RTTSample = raw
-		}
-	}
-
-	ackOne := func(pn uint64) {
-		if p, ok := lt.sent[pn]; ok {
-			delete(lt.sent, pn)
-			for _, f := range p.frames {
-				if f.OriginPN != 0 && f.OriginPN != pn {
-					if orig, exists := lt.retired[f.OriginPN]; exists {
-						orig.pendingOrig--
-						if orig.pendingOrig <= 0 {
-							delete(lt.retired, f.OriginPN)
-						}
-					}
+		if largestAcked > lt.largestAcked {
+			lt.largestAcked = largestAcked
+			if p, ok := lt.sent[largestAcked]; ok {
+				raw := now.Sub(p.sentAt)
+				delay := time.Duration(ackDelayUs) * time.Microsecond
+				if delay > 0 && delay < raw && delay < 50*time.Millisecond {
+					raw -= delay
 				}
-			}
-			lt.inFlightBytes -= p.wireBytes
-			if lt.inFlightBytes < 0 {
-				lt.inFlightBytes = 0
-			}
-			res.AckedBytes += p.wireBytes
-			res.AckedPkts++
-			return
-		}
-		if p, ok := lt.retired[pn]; ok {
-			delete(lt.retired, pn)
-			res.AckedBytes += p.wireBytes
-			res.AckedPkts++
-		}
-	}
-
-	if len(blocks) == 0 {
-		ackOne(largestAcked)
-	} else {
-		var rawRanges [MaxSACKBlocks][2]uint64
-		nRaw := 0
-		var activeRanges [MaxSACKBlocks][2]uint64
-		nActive := 0
-		var activeSpan uint64
-		oldest := lt.oldestPN
-		hasActive := len(lt.sent) > 0 && oldest > 0
-		hasRetired := len(lt.retired) > 0
-
-		cursor := int64(largestAcked) + 1
-		limitBlocks := len(blocks)
-		if limitBlocks > MaxSACKBlocks {
-			limitBlocks = MaxSACKBlocks
-		}
-		for i := 0; i < limitBlocks; i++ {
-			blk := blocks[i]
-			end := cursor - 1 - int64(blk.Gap)
-			if end < 1 {
-				break
-			}
-			start := end - int64(blk.Len) + 1
-			if start < 1 {
-				start = 1
-			}
-			if end >= start {
-				sU, eU := uint64(start), uint64(end)
-				rawRanges[nRaw] = [2]uint64{sU, eU}
-				nRaw++
-				if hasActive && eU >= oldest {
-					cs := sU
-					if cs < oldest {
-						cs = oldest
-					}
-					activeRanges[nActive] = [2]uint64{cs, eU}
-					nActive++
-					activeSpan += eU - cs + 1
-				} else if !hasRetired && hasActive && eU < oldest {
-					break
+				if raw < time.Millisecond {
+					raw = time.Millisecond
 				}
-			}
-			cursor = start
-		}
-
-		if nActive > 0 {
-			if activeSpan <= uint64(len(lt.sent))*2 {
-				for i := 0; i < nActive; i++ {
-					cs, ce := activeRanges[i][0], activeRanges[i][1]
-					for pn := ce; pn >= cs; pn-- {
-						ackOne(pn)
-						if pn == 1 {
-							break
-						}
-					}
+				lt.updateRTTLocked(raw, now)
+				if hasRecvTS && !lt.epochStart.IsZero() {
+					sentTsUs := p.sentAt.Sub(lt.epochStart).Microseconds()
+					lt.updateOWDLocked(recvTsUs-sentTsUs, now)
 				}
-			} else {
-				aSlice := activeRanges[:nActive]
-				for pn := range lt.sent {
-					if pnInRanges(pn, aSlice) {
-						ackOne(pn)
-					}
-				}
+				lt.largestAckSent = p.sentAt
+				res.HasRTT = true
+				res.RTTSample = raw
 			}
 		}
 
-		if hasRetired && nRaw > 0 {
-			rSlice := rawRanges[:nRaw]
-			for pn := range lt.retired {
-				if pnInRanges(pn, rSlice) {
-					ackOne(pn)
-				}
-			}
-		}
-	}
-	lt.advanceOldestPNLocked()
-
-	// Detect RACK time threshold & >=8 packet threshold losses among remaining active packets.
-	minRTT := lt.srtt
-	pPeriod := now.UnixNano() / int64(minRTTWindowDur)
-	cutoff := pPeriod - 2
-	for i := range lt.minRTTBuckets {
-		if lt.minRTTBuckets[i].period >= cutoff && lt.minRTTBuckets[i].minVal > 0 {
-			if lt.minRTTBuckets[i].minVal < minRTT {
-				minRTT = lt.minRTTBuckets[i].minVal
-			}
-		}
-	}
-	rackThresh := (lt.srtt * 5) / 4
-	if minAlt := minRTT + 15*time.Millisecond; minAlt > rackThresh {
-		rackThresh = minAlt
-	}
-
-	originAgeLimit := lt.srtt
-	if originAgeLimit < 500*time.Millisecond {
-		originAgeLimit = 500 * time.Millisecond
-	}
-	originAgeLimit *= 2
-
-	if len(lt.retired) > 0 {
-		for pn, p := range lt.retired {
-			if now.Sub(p.retiredAt) >= originAgeLimit {
-				delete(lt.retired, pn)
-			}
-		}
-	}
-
-	var lostCount uint32
-	if lt.oldestPN > 0 && lt.oldestPN < lt.largestAcked {
-		handleMaybeLost := func(pn uint64, p *inFlightPkt) {
-			if pn+8 <= lt.largestAcked || now.Sub(p.sentAt) >= rackThresh {
+		ackOne := func(pn uint64) {
+			if p, ok := lt.sent[pn]; ok {
 				delete(lt.sent, pn)
+				for _, f := range p.frames {
+					if f.OriginPN != 0 && f.OriginPN != pn {
+						if orig, exists := lt.retired[f.OriginPN]; exists {
+							orig.pendingOrig--
+							if orig.pendingOrig <= 0 {
+								delete(lt.retired, f.OriginPN)
+							}
+						}
+					}
+				}
 				lt.inFlightBytes -= p.wireBytes
 				if lt.inFlightBytes < 0 {
 					lt.inFlightBytes = 0
 				}
-				lostCount++
-				res.LostFrames = appendLostFrames(res.LostFrames, pn, p.frames)
+				res.AckedBytes += p.wireBytes
+				res.AckedPkts++
+				if lt.sizeAnomaly != nil {
+					lt.sizeAnomaly.ObserveAck(p.wireBytes, now)
+				}
+				return
 			}
-		}
-		if lt.largestAcked-lt.oldestPN <= uint64(len(lt.sent))*2 {
-			for pn := lt.oldestPN; pn < lt.largestAcked; pn++ {
-				if p, ok := lt.sent[pn]; ok {
-					handleMaybeLost(pn, p)
+			if p, ok := lt.retired[pn]; ok {
+				delete(lt.retired, pn)
+				res.AckedBytes += p.wireBytes
+				res.AckedPkts++
+				if lt.sizeAnomaly != nil {
+					lt.sizeAnomaly.ObserveAck(p.wireBytes, now)
 				}
 			}
+		}
+
+		if len(blocks) == 0 {
+			ackOne(largestAcked)
 		} else {
-			for pn, p := range lt.sent {
-				if pn < lt.largestAcked {
-					handleMaybeLost(pn, p)
+			var rawRanges [MaxSACKBlocks][2]uint64
+			nRaw := 0
+			var activeRanges [MaxSACKBlocks][2]uint64
+			nActive := 0
+			var activeSpan uint64
+			oldest := lt.oldestPN
+			hasActive := len(lt.sent) > 0 && oldest > 0
+			hasRetired := len(lt.retired) > 0
+
+			cursor := int64(largestAcked) + 1
+			limitBlocks := len(blocks)
+			if limitBlocks > MaxSACKBlocks {
+				limitBlocks = MaxSACKBlocks
+			}
+			for i := 0; i < limitBlocks; i++ {
+				blk := blocks[i]
+				end := cursor - 1 - int64(blk.Gap)
+				if end < 1 {
+					break
+				}
+				start := end - int64(blk.Len) + 1
+				if start < 1 {
+					start = 1
+				}
+				if end >= start {
+					sU, eU := uint64(start), uint64(end)
+					rawRanges[nRaw] = [2]uint64{sU, eU}
+					nRaw++
+					if hasActive && eU >= oldest {
+						cs := sU
+						if cs < oldest {
+							cs = oldest
+						}
+						activeRanges[nActive] = [2]uint64{cs, eU}
+						nActive++
+						activeSpan += eU - cs + 1
+					} else if !hasRetired && hasActive && eU < oldest {
+						break
+					}
+				}
+				cursor = start
+			}
+
+			if nActive > 0 {
+				if activeSpan <= uint64(len(lt.sent))*2 {
+					for i := 0; i < nActive; i++ {
+						cs, ce := activeRanges[i][0], activeRanges[i][1]
+						for pn := ce; pn >= cs; pn-- {
+							ackOne(pn)
+							if pn == 1 {
+								break
+							}
+						}
+					}
+				} else {
+					aSlice := activeRanges[:nActive]
+					for pn := range lt.sent {
+						if pnInRanges(pn, aSlice) {
+							ackOne(pn)
+						}
+					}
+				}
+			}
+
+			if hasRetired && nRaw > 0 {
+				rSlice := rawRanges[:nRaw]
+				for pn := range lt.retired {
+					if pnInRanges(pn, rSlice) {
+						ackOne(pn)
+					}
 				}
 			}
 		}
 		lt.advanceOldestPNLocked()
-	}
 
-	lt.recordOutcomeLocked(now, uint32(res.AckedPkts), lostCount)
-	res.SRTT = lt.srtt
-	res.MinRTT = minRTT
-	res.HasOWD = lt.hasOWD
-	res.OWDQueue = lt.sowdQueue
-	res.LossRate = lt.cachedLossRate
+		// Detect RACK time threshold & >=8 packet threshold losses among remaining active packets.
+		minRTT := lt.srtt
+		pPeriod := now.UnixNano() / int64(minRTTWindowDur)
+		cutoff := pPeriod - 2
+		for i := range lt.minRTTBuckets {
+			if lt.minRTTBuckets[i].period >= cutoff && lt.minRTTBuckets[i].minVal > 0 {
+				if lt.minRTTBuckets[i].minVal < minRTT {
+					minRTT = lt.minRTTBuckets[i].minVal
+				}
+			}
+		}
+		rackThresh := (lt.srtt * 5) / 4
+		if minAlt := minRTT + 15*time.Millisecond; minAlt > rackThresh {
+			rackThresh = minAlt
+		}
+
+		originAgeLimit := lt.srtt
+		if originAgeLimit < 500*time.Millisecond {
+			originAgeLimit = 500 * time.Millisecond
+		}
+		originAgeLimit *= 2
+
+		if len(lt.retired) > 0 {
+			for pn, p := range lt.retired {
+				if now.Sub(p.retiredAt) >= originAgeLimit {
+					delete(lt.retired, pn)
+				}
+			}
+		}
+
+		var lostCount uint32
+		if lt.oldestPN > 0 && lt.oldestPN < lt.largestAcked {
+			handleMaybeLost := func(pn uint64, p *inFlightPkt) {
+				if pn+8 <= lt.largestAcked || now.Sub(p.sentAt) >= rackThresh {
+					delete(lt.sent, pn)
+					lt.inFlightBytes -= p.wireBytes
+					if lt.inFlightBytes < 0 {
+						lt.inFlightBytes = 0
+					}
+					lostCount++
+					if lt.sizeAnomaly != nil {
+						lt.sizeAnomaly.ObserveLost(p.wireBytes)
+					}
+					res.LostFrames = appendLostFrames(res.LostFrames, pn, p.frames)
+				}
+			}
+			if lt.largestAcked-lt.oldestPN <= uint64(len(lt.sent))*2 {
+				for pn := lt.oldestPN; pn < lt.largestAcked; pn++ {
+					if p, ok := lt.sent[pn]; ok {
+						handleMaybeLost(pn, p)
+					}
+				}
+			} else {
+				for pn, p := range lt.sent {
+					if pn < lt.largestAcked {
+						handleMaybeLost(pn, p)
+					}
+				}
+			}
+			lt.advanceOldestPNLocked()
+		}
+
+		lt.recordOutcomeLocked(now, uint32(res.AckedPkts), lostCount)
+		if lt.sizeAnomaly != nil && lt.sizeAnomaly.CommitRound(now) {
+			triggered = true
+			anomalyCB = lt.onSizeAnomaly
+		}
+		res.SRTT = lt.srtt
+		res.MinRTT = minRTT
+		res.HasOWD = lt.hasOWD
+		res.OWDQueue = lt.sowdQueue
+		res.LossRate = lt.cachedLossRate
+		return res
+	}()
+	if triggered && anomalyCB != nil {
+		anomalyCB()
+	}
 	return res
 }
 
 // PollTimeouts inspects in-flight packets for RACK/RTO expiration and returns reliable frames
 // requiring immediate retransmission under fresh PacketNumbers.
 func (lt *LossTracker) PollTimeouts(now time.Time) (lostFrames []ReliableFrame, ptoCount int, lossRate float64, srtt, minRTT time.Duration) {
-	lt.mu.Lock()
-	defer lt.mu.Unlock()
+	var anomalyCB func()
+	var triggered bool
+	lostFrames, ptoCount, lossRate, srtt, minRTT = func() ([]ReliableFrame, int, float64, time.Duration, time.Duration) {
+		lt.mu.Lock()
+		defer lt.mu.Unlock()
 
-	minRTT = lt.srtt
-	pPeriod := now.UnixNano() / int64(minRTTWindowDur)
-	cutoff := pPeriod - 2
-	for i := range lt.minRTTBuckets {
-		if lt.minRTTBuckets[i].period >= cutoff && lt.minRTTBuckets[i].minVal > 0 {
-			if lt.minRTTBuckets[i].minVal < minRTT {
-				minRTT = lt.minRTTBuckets[i].minVal
-			}
-		}
-	}
-
-	rackThresh := (lt.srtt * 5) / 4
-	if minAlt := minRTT + 15*time.Millisecond; minAlt > rackThresh {
-		rackThresh = minAlt
-	}
-
-	varVar := 4 * lt.rttVar
-	if varVar < 20*time.Millisecond {
-		varVar = 20 * time.Millisecond
-	}
-	baseRTO := lt.srtt + varVar
-	if !lt.hasAck {
-		if baseRTO < 500*time.Millisecond {
-			baseRTO = 500 * time.Millisecond
-		}
-	} else if baseRTO < 180*time.Millisecond {
-		baseRTO = 180 * time.Millisecond
-	}
-	if baseRTO > 2*time.Second {
-		baseRTO = 2 * time.Second
-	}
-	shift := lt.ptoBackoff
-	if shift > 3 {
-		shift = 3
-	}
-	rto := baseRTO << shift
-	if rto > 4*time.Second {
-		rto = 4 * time.Second
-	}
-
-	originAgeLimit := lt.srtt
-	if originAgeLimit < 500*time.Millisecond {
-		originAgeLimit = 500 * time.Millisecond
-	}
-	originAgeLimit *= 2
-
-	var lostCount uint32
-	var hitPTO bool
-	if len(lt.retired) > 0 {
-		for pn, p := range lt.retired {
-			if now.Sub(p.retiredAt) >= originAgeLimit {
-				delete(lt.retired, pn)
-				lostCount++
-			}
-		}
-	}
-	for pn, p := range lt.sent {
-		elapsed := now.Sub(p.sentAt)
-		rackExpired := pn < lt.largestAcked && elapsed >= rackThresh
-		rtoExpired := elapsed >= rto
-		if rackExpired {
-			delete(lt.sent, pn)
-			lt.inFlightBytes -= p.wireBytes
-			if lt.inFlightBytes < 0 {
-				lt.inFlightBytes = 0
-			}
-			lostCount++
-			lostFrames = appendLostFrames(lostFrames, pn, p.frames)
-		} else if rtoExpired {
-			delete(lt.sent, pn)
-			lt.inFlightBytes -= p.wireBytes
-			if lt.inFlightBytes < 0 {
-				lt.inFlightBytes = 0
-			}
-			if len(p.frames) > 0 {
-				// Retire in-flight credit and move pn to retired map briefly for late SACK RTT
-				// calibration or until retransmitted packet SACKs resolve OriginPN / age exceeds 2*max(SRTT,500ms).
-				p.retired = true
-				p.retiredAt = now
-				hitPTO = true
-				pending := 0
-				for _, f := range p.frames {
-					if f.OriginPN == 0 {
-						f.OriginPN = pn
-						pending++
-					}
-					lostFrames = append(lostFrames, f)
+		var lf []ReliableFrame
+		mr := lt.srtt
+		pPeriod := now.UnixNano() / int64(minRTTWindowDur)
+		cutoff := pPeriod - 2
+		for i := range lt.minRTTBuckets {
+			if lt.minRTTBuckets[i].period >= cutoff && lt.minRTTBuckets[i].minVal > 0 {
+				if lt.minRTTBuckets[i].minVal < mr {
+					mr = lt.minRTTBuckets[i].minVal
 				}
-				p.pendingOrig = pending
-				p.frames = nil
-				lt.retired[pn] = p
-			} else {
-				// Pure unreliable UDP packet expired: reclaim credit and record loss without inflating PTO backoff.
-				lostCount++
 			}
 		}
-	}
-	lt.advanceOldestPNLocked()
 
-	if hitPTO && now.Sub(lt.lastPTOAt) >= rto/2 {
-		lt.ptoBackoff++
-		lt.lastPTOAt = now
+		rackThresh := (lt.srtt * 5) / 4
+		if minAlt := mr + 15*time.Millisecond; minAlt > rackThresh {
+			rackThresh = minAlt
+		}
+
+		varVar := 4 * lt.rttVar
+		if varVar < 20*time.Millisecond {
+			varVar = 20 * time.Millisecond
+		}
+		baseRTO := lt.srtt + varVar
+		if !lt.hasAck {
+			if baseRTO < 500*time.Millisecond {
+				baseRTO = 500 * time.Millisecond
+			}
+		} else if baseRTO < 180*time.Millisecond {
+			baseRTO = 180 * time.Millisecond
+		}
+		if baseRTO > 2*time.Second {
+			baseRTO = 2 * time.Second
+		}
+		shift := lt.ptoBackoff
+		if shift > 3 {
+			shift = 3
+		}
+		rto := baseRTO << shift
+		if rto > 4*time.Second {
+			rto = 4 * time.Second
+		}
+
+		originAgeLimit := lt.srtt
+		if originAgeLimit < 500*time.Millisecond {
+			originAgeLimit = 500 * time.Millisecond
+		}
+		originAgeLimit *= 2
+
+		var lostCount uint32
+		var hitPTO bool
+		if len(lt.retired) > 0 {
+			for pn, p := range lt.retired {
+				if now.Sub(p.retiredAt) >= originAgeLimit {
+					delete(lt.retired, pn)
+					lostCount++
+					if lt.hasAck && lt.sizeAnomaly != nil {
+						lt.sizeAnomaly.ObserveLost(p.wireBytes)
+					}
+				}
+			}
+		}
+		for pn, p := range lt.sent {
+			elapsed := now.Sub(p.sentAt)
+			rackExpired := pn < lt.largestAcked && elapsed >= rackThresh
+			rtoExpired := elapsed >= rto
+			if rackExpired {
+				delete(lt.sent, pn)
+				lt.inFlightBytes -= p.wireBytes
+				if lt.inFlightBytes < 0 {
+					lt.inFlightBytes = 0
+				}
+				lostCount++
+				if lt.hasAck && lt.sizeAnomaly != nil {
+					lt.sizeAnomaly.ObserveLost(p.wireBytes)
+				}
+				lf = appendLostFrames(lf, pn, p.frames)
+			} else if rtoExpired {
+				delete(lt.sent, pn)
+				lt.inFlightBytes -= p.wireBytes
+				if lt.inFlightBytes < 0 {
+					lt.inFlightBytes = 0
+				}
+				if len(p.frames) > 0 {
+					// Retire in-flight credit and move pn to retired map briefly for late SACK RTT
+					// calibration or until retransmitted packet SACKs resolve OriginPN / age exceeds 2*max(SRTT,500ms).
+					p.retired = true
+					p.retiredAt = now
+					hitPTO = true
+					pending := 0
+					for _, f := range p.frames {
+						if f.OriginPN == 0 {
+							f.OriginPN = pn
+							pending++
+						}
+						lf = append(lf, f)
+					}
+					p.pendingOrig = pending
+					p.frames = nil
+					lt.retired[pn] = p
+				} else {
+					// Pure unreliable UDP packet expired: reclaim credit and record loss without inflating PTO backoff.
+					lostCount++
+					if lt.hasAck && lt.sizeAnomaly != nil {
+						lt.sizeAnomaly.ObserveLost(p.wireBytes)
+					}
+				}
+			}
+		}
+		lt.advanceOldestPNLocked()
+
+		if hitPTO && now.Sub(lt.lastPTOAt) >= rto/2 {
+			lt.ptoBackoff++
+			lt.lastPTOAt = now
+		}
+		if lostCount > 0 && (lt.hasAck || lt.ptoBackoff >= 2) {
+			lt.recordOutcomeLocked(now, 0, lostCount)
+		}
+		if lt.hasAck && lt.sizeAnomaly != nil && lt.sizeAnomaly.CommitRound(now) {
+			triggered = true
+			anomalyCB = lt.onSizeAnomaly
+		}
+		return lf, lt.ptoBackoff, lt.cachedLossRate, lt.srtt, mr
+	}()
+	if triggered && anomalyCB != nil {
+		anomalyCB()
 	}
-	if lostCount > 0 && (lt.hasAck || lt.ptoBackoff >= 2) {
-		lt.recordOutcomeLocked(now, 0, lostCount)
-	}
-	return lostFrames, lt.ptoBackoff, lt.cachedLossRate, lt.srtt, minRTT
+	return lostFrames, ptoCount, lossRate, srtt, minRTT
 }

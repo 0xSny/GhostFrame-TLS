@@ -607,20 +607,55 @@ func (e *Engine) probeUnknownDomainSmart(hostLower string) smartRouteEntry {
 	e.mu.RUnlock()
 
 	if tunnelFn == nil {
-		if state != StateConnected || sched == nil || e.tunnelDNS == nil {
-			ent := smartRouteEntry{
-				host:   hostLower,
-				act:    ActionProxy,
-				reason: "proxy:tunnel-offline",
-				netGen: startGen,
+		if e.activeChainProxy().Enabled {
+			tunnelDNS := e.tunnelDNS
+			tunnelFn = func(ctx context.Context, host string) ([]net.IP, error) {
+				if ip := net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]")); ip != nil {
+					if v4 := ip.To4(); v4 != nil {
+						return []net.IP{v4}, nil
+					}
+					return nil, nil
+				}
+				if tunnelDNS != nil {
+					if v4, _, ok := tunnelDNS.LookupCached(host); ok {
+						return v4, nil
+					}
+				}
+				var idBuf [2]byte
+				_, _ = rand.Read(idBuf[:])
+				queryA, qerr := BuildDNSQuery(binary.BigEndian.Uint16(idBuf[:]), host, 1)
+				if qerr != nil {
+					return nil, qerr
+				}
+				resp, rerr := e.ForwardRawDNSThroughTunnel(ctx, queryA)
+				if rerr != nil {
+					return nil, rerr
+				}
+				v4, v6, minTTL, okParse := ParseDNSResponse(resp)
+				if !okParse || (len(v4) == 0 && len(v6) == 0) {
+					return nil, errors.New("dns: empty chain doh answer")
+				}
+				if tunnelDNS != nil {
+					tunnelDNS.storeCached(host, v4, v6, minTTL)
+				}
+				return v4, nil
 			}
-			call.res = ent
-			return ent
-		}
-		tunnelDNS := e.tunnelDNS
-		tunnelFn = func(ctx context.Context, host string) ([]net.IP, error) {
-			v4, _, err := tunnelDNS.ResolveThroughTunnel(ctx, sched, host)
-			return v4, err
+		} else {
+			if state != StateConnected || sched == nil || e.tunnelDNS == nil {
+				ent := smartRouteEntry{
+					host:   hostLower,
+					act:    ActionProxy,
+					reason: "proxy:tunnel-offline",
+					netGen: startGen,
+				}
+				call.res = ent
+				return ent
+			}
+			tunnelDNS := e.tunnelDNS
+			tunnelFn = func(ctx context.Context, host string) ([]net.IP, error) {
+				v4, _, err := tunnelDNS.ResolveThroughTunnel(ctx, sched, host)
+				return v4, err
+			}
 		}
 	}
 

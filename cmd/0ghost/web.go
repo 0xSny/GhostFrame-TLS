@@ -16,6 +16,7 @@ import (
 
 	"ghostframe/internal/client"
 	"ghostframe/internal/gft"
+	"ghostframe/internal/netbind"
 	"ghostframe/internal/tproxy"
 )
 
@@ -43,12 +44,12 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 		cfg := s.getGatewayConfig()
 		pwdSet := strings.TrimSpace(cfg.WebPassword) != ""
 		writeJSON(w, http.StatusOK, map[string]any{
-			"auth_required":      true,
+			"auth_required":       true,
 			"password_configured": pwdSet,
-			"bootstrap_active":   !pwdSet,
-			"authenticated":      s.isAuthorizedRequest(r, cfg.WebPassword),
-			"allow_lan_web":      cfg.AllowLANWeb,
-			"web_addr":           cfg.WebAddr,
+			"bootstrap_active":    !pwdSet,
+			"authenticated":       s.isAuthorizedRequest(r, cfg.WebPassword),
+			"allow_lan_web":       cfg.AllowLANWeb,
+			"web_addr":            cfg.WebAddr,
 		})
 	})
 
@@ -171,6 +172,7 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			if !s.engine.IsConnected() {
 				_ = s.engine.Connect()
 			}
+			s.clearDNSCache()
 			s.SyncFirewall()
 		}(req.Index)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -247,6 +249,7 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.clearDNSCache()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chain_proxy": s.engine.ChainProxy()})
 	}))
 
@@ -408,8 +411,10 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 		}
 		_ = s.engine.SetEnableIPv6(cfg.EnableIPv6)
 		_ = s.engine.SetRouteMode(mapGatewayToRouteMode(cfg.GatewayMode))
+		effDNS := s.effectiveDirectDNS(cfg)
+		netbind.SetPhysicalDNSFallback(effDNS)
 		if dnsSrv != nil {
-			dnsSrv.UpdateConfig(s.effectiveDirectDNS(cfg), !cfg.EnableIPv6)
+			dnsSrv.UpdateConfig(effDNS, !cfg.EnableIPv6)
 			if ipv6Changed {
 				dnsSrv.ClearCache()
 			}
@@ -501,6 +506,7 @@ func (s *GatewayService) BuildHTTPMux() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.clearDNSCache()
 		s.SyncFirewall()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": ruleLine, "custom_rules": s.engine.CustomRules()})
 	}))

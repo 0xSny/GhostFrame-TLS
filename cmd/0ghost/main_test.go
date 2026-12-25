@@ -19,6 +19,9 @@ func TestGatewayConsoleRoutesAndSettings(t *testing.T) {
 		t.Fatalf("NewGatewayService failed: %v", err)
 	}
 	defer svc.Stop()
+	if !svc.engine.DirectDNSBypassEnabled() {
+		t.Fatal("expected GatewayService to enable direct DNS bypass on engine")
+	}
 
 	mux := svc.BuildHTTPMux()
 
@@ -237,6 +240,9 @@ func TestProbeDualConnectivityConcurrentSafe(t *testing.T) {
 		t.Fatalf("NewGatewayService failed: %v", err)
 	}
 	defer svc.Stop()
+	if !svc.engine.DirectDNSBypassEnabled() {
+		t.Fatal("expected GatewayService to enable direct DNS bypass on engine")
+	}
 
 	res := svc.ProbeDualConnectivity()
 	if res["tunnel_info"] != "隧道未连接" {
@@ -302,6 +308,9 @@ func TestExtractNodeURIsAndWrappedImport(t *testing.T) {
 		t.Fatalf("NewGatewayService failed: %v", err)
 	}
 	defer svc.Stop()
+	if !svc.engine.DirectDNSBypassEnabled() {
+		t.Fatal("expected GatewayService to enable direct DNS bypass on engine")
+	}
 	mux := svc.BuildHTTPMux()
 	payload, _ := json.Marshal(map[string]string{"uri": wrapped})
 	req := httptest.NewRequest(http.MethodPost, "http://192.168.1.75/kbox/api/import", strings.NewReader(string(payload)))

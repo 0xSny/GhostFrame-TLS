@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/binary"
+	mrand "math/rand/v2"
 
 	"golang.org/x/crypto/hkdf"
 )
@@ -228,6 +229,68 @@ func sliceIfCrypto(buf []byte, maxEnd int, hasZeroOff bool) ([]byte, bool) {
 		return nil, false
 	}
 	return buf[:maxEnd], true
+}
+
+// BuildQUICVersionNegotiation checks whether pkt is a valid client QUIC Initial datagram
+// (RFC 9000 Section 14.1: >= 1200B, Long Header, Fixed Bit set, non-zero version) and builds
+// an RFC 9000 Section 17.2.1 Version Negotiation packet offering only a reserved GREASE version
+// so browsers immediately fall back to TCP without waiting for a 300ms timeout.
+func BuildQUICVersionNegotiation(pkt []byte) ([]byte, bool) {
+	if len(pkt) < 1200 || (pkt[0]&0xc0) != 0xc0 {
+		return nil, false
+	}
+	ver := binary.BigEndian.Uint32(pkt[1:5])
+	if ver == 0 {
+		return nil, false
+	}
+	pktType := (pkt[0] & 0x30) >> 4
+	switch {
+	case ver == quicVersion1 || (ver&0xffffff00) == 0xff000000:
+		if pktType != 0x00 {
+			return nil, false
+		}
+	case ver == quicVersion2:
+		if pktType != 0x01 {
+			return nil, false
+		}
+	}
+
+	off := 5
+	if off >= len(pkt) {
+		return nil, false
+	}
+	dcidLen := int(pkt[off])
+	off++
+	if dcidLen > 20 || off+dcidLen >= len(pkt) {
+		return nil, false
+	}
+	dcid := pkt[off : off+dcidLen]
+	off += dcidLen
+
+	scidLen := int(pkt[off])
+	off++
+	if scidLen > 20 || off+scidLen > len(pkt) {
+		return nil, false
+	}
+	scid := pkt[off : off+scidLen]
+
+	greaseVer := uint32(0x0a0a0a0a)
+	if ver == greaseVer {
+		greaseVer = 0x1a2a3a4a
+	}
+
+	resp := make([]byte, 1+4+1+scidLen+1+dcidLen+4)
+	resp[0] = 0x80 | byte(mrand.IntN(128))
+	// Bytes 1..4 remain 0x00000000 (Version Negotiation).
+	pos := 5
+	resp[pos] = byte(scidLen)
+	pos++
+	pos += copy(resp[pos:], scid)
+	resp[pos] = byte(dcidLen)
+	pos++
+	pos += copy(resp[pos:], dcid)
+	binary.BigEndian.PutUint32(resp[pos:pos+4], greaseVer)
+	return resp, true
 }
 
 func readQUICVarInt(b []byte) (uint64, int) {

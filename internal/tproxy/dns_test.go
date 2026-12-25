@@ -2,6 +2,7 @@ package tproxy
 
 import (
 	"encoding/binary"
+	"io"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -136,5 +137,180 @@ func TestSplitDNSShortTTLAndZeroTTLCaching(t *testing.T) {
 	nowVal = nowVal.Add(3 * time.Second)
 	if _, ok := srv.cacheGet("rule:1:cdn.example.org", tunnelReq[:2]); ok {
 		t.Fatal("expected tunnel cache entry expired after 4s TTL")
+	}
+}
+
+func TestSplitDNSLeakDomainBlockingAndHTTPSVCBFilter(t *testing.T) {
+	client.SetNoSysProxy(true)
+	eng, err := client.NewEngine(filepath.Join(t.TempDir(), "client.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	srv := NewSplitDNSServer("127.0.0.1:0", eng, []string{"127.0.0.1:9"}, true, func() GatewayMode { return ModeRule })
+	srv.directMu.Lock()
+	srv.directDNS = []string{"127.0.0.1:9"}
+	srv.directMu.Unlock()
+
+	blocked := []string{
+		"_dns.resolver.arpa",
+		"foo.resolver.arpa",
+		"use-application-dns.net",
+		"dns.alidns.com",
+		"doh.pub",
+		"dot.pub",
+		"doh.360.cn",
+		"dns.rubyfish.cn",
+	}
+	for i, domain := range blocked {
+		q, err := client.BuildDNSQuery(uint16(0x2000+i), domain, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := srv.HandlePacket(q)
+		if len(resp) < 12 || (resp[3]&0x0F) != 3 {
+			t.Fatalf("expected NXDOMAIN (3) for blocked leak domain %s, got len=%d rcode=%d", domain, len(resp), resp[3]&0x0F)
+		}
+	}
+	_, dirHits, tunHits, rejHits := srv.Counters()
+	if dirHits != 0 || tunHits != 0 || rejHits != uint64(len(blocked)) {
+		t.Fatalf("unexpected counters for blocked leak domains: dir=%d tun=%d rej=%d", dirHits, tunHits, rejHits)
+	}
+
+	// filterAAAA=true returns empty NOERROR (NODATA) for AAAA(28), HTTPS(65), and SVCB(64).
+	for _, qt := range []uint16{28, 65, 64} {
+		q, err := client.BuildDNSQuery(0x3000+qt, "www.google.com", qt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := srv.HandlePacket(q)
+		if len(resp) < 12 || (resp[3]&0x0F) != 0 || binary.BigEndian.Uint16(resp[6:8]) != 0 {
+			t.Fatalf("expected empty NOERROR for qtype=%d with filterAAAA=true, got rcode=%d an=%d", qt, resp[3]&0x0F, binary.BigEndian.Uint16(resp[6:8]))
+		}
+	}
+}
+
+func TestSplitDNSDirectPrefersHealthyOverServfailAndFakeIP(t *testing.T) {
+	client.SetNoSysProxy(true)
+	eng, err := client.NewEngine(filepath.Join(t.TempDir(), "client.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	badPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badPC.Close()
+	fakePC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fakePC.Close()
+	goodPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer goodPC.Close()
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := badPC.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			resp := buildRCodeResponse(buf[:n], n, 2) // instant SERVFAIL
+			_, _ = badPC.WriteTo(resp, addr)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := fakePC.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			txID := binary.BigEndian.Uint16(buf[:2])
+			resp := buildTestAResponse(txID, "printer.lan", net.ParseIP("198.18.0.42"), 60)
+			_, _ = fakePC.WriteTo(resp, addr)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := goodPC.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			time.Sleep(40 * time.Millisecond)
+			txID := binary.BigEndian.Uint16(buf[:2])
+			resp := buildTestAResponse(txID, "printer.lan", net.ParseIP("192.168.1.99"), 60)
+			_, _ = goodPC.WriteTo(resp, addr)
+		}
+	}()
+
+	srv := NewSplitDNSServer("127.0.0.1:0", eng, nil, true, func() GatewayMode { return ModeRule })
+	srv.directMu.Lock()
+	srv.directDNS = []string{badPC.LocalAddr().String(), fakePC.LocalAddr().String(), goodPC.LocalAddr().String()}
+	srv.directMu.Unlock()
+
+	q, _ := client.BuildDNSQuery(0x4242, "printer.lan", 1)
+	resp := srv.HandlePacket(q)
+	if len(resp) < 12 || (resp[3]&0x0F) != 0 {
+		t.Fatalf("expected NOERROR from healthy upstream, got len=%d rcode=%d", len(resp), resp[3]&0x0F)
+	}
+	v4, _, _, ok := client.ParseDNSResponse(resp)
+	if !ok || len(v4) != 1 || !v4[0].Equal(net.ParseIP("192.168.1.99")) {
+		t.Fatalf("expected 192.168.1.99 from healthy upstream, got %v (ok=%v)", v4, ok)
+	}
+}
+
+func TestSplitDNSTCPMultiQueryReuse(t *testing.T) {
+	client.SetNoSysProxy(true)
+	eng, err := client.NewEngine(filepath.Join(t.TempDir(), "client.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	srv := NewSplitDNSServer("127.0.0.1:0", eng, nil, true, func() GatewayMode { return ModeRule })
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go srv.handleTCPConn(c2)
+
+	for i, name := range []string{"use-application-dns.net", "dns.alidns.com"} {
+		q, err := client.BuildDNSQuery(uint16(0x6000+i), name, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame := make([]byte, 2+len(q))
+		binary.BigEndian.PutUint16(frame[:2], uint16(len(q)))
+		copy(frame[2:], q)
+		if _, err := c1.Write(frame); err != nil {
+			t.Fatalf("write query %d failed: %v", i, err)
+		}
+		var lenBuf [2]byte
+		if _, err := io.ReadFull(c1, lenBuf[:]); err != nil {
+			t.Fatalf("read reply len %d failed: %v", i, err)
+		}
+		resp := make([]byte, int(binary.BigEndian.Uint16(lenBuf[:])))
+		if _, err := io.ReadFull(c1, resp); err != nil {
+			t.Fatalf("read reply body %d failed: %v", i, err)
+		}
+		if binary.BigEndian.Uint16(resp[:2]) != uint16(0x6000+i) || (resp[3]&0x0F) != 3 {
+			t.Fatalf("unexpected TCP reply %d: tx=%x rcode=%d", i, resp[:2], resp[3]&0x0F)
+		}
 	}
 }

@@ -757,3 +757,120 @@ func TestStackTCPDNSNoiseFilterAndICMPEcho(t *testing.T) {
 		t.Fatalf("expected RCODE=0, got %d", rcode)
 	}
 }
+
+func makeFakeQUICv1Initial(dcid, scid []byte) []byte {
+	pkt := make([]byte, 1200)
+	pkt[0] = 0xc0
+	binary.BigEndian.PutUint32(pkt[1:5], 0x00000001)
+	pkt[5] = byte(len(dcid))
+	copy(pkt[6:], dcid)
+	pkt[6+len(dcid)] = byte(len(scid))
+	copy(pkt[7+len(dcid):], scid)
+	return pkt
+}
+
+func TestStackQUIC443VersionNegotiationFallback(t *testing.T) {
+	client.SetNoSysProxy(true)
+	eng, err := client.NewEngine("")
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	w := &captureWriter{ch: make(chan []byte, 16)}
+	st, err := New(eng, w, 1400, true)
+	if err != nil {
+		t.Fatalf("tunstack.New failed: %v", err)
+	}
+	defer st.Close()
+
+	ip4 := st.fakeIP.Allocate("quic-test.example.com")
+	dcid := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02}
+	scid := []byte{0x10, 0x20, 0x30, 0x40}
+	raw := buildIPv4UDPPacket([4]byte{198, 18, 0, 2}, ip4, 55000, 443, makeFakeQUICv1Initial(dcid, scid))
+	st.PushPacket(raw)
+
+	select {
+	case out := <-w.ch:
+		payload := out[header.IPv4MinimumSize+header.UDPMinimumSize:]
+		if len(payload) < 11 || payload[0]&0x80 == 0 || binary.BigEndian.Uint32(payload[1:5]) != 0 {
+			t.Fatalf("expected QUIC Version Negotiation reply, got len=%d first=0x%02x ver=0x%08x", len(payload), payload[0], binary.BigEndian.Uint32(payload[1:5]))
+		}
+		if int(payload[5]) != len(scid) || !bytes.Equal(payload[6:6+len(scid)], scid) {
+			t.Fatal("VN DCID mismatch")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for QUIC Version Negotiation reply from Stack")
+	}
+
+	// Non-QUIC short UDP 443 packet must NOT receive a Version Negotiation reply.
+	shortRaw := buildIPv4UDPPacket([4]byte{198, 18, 0, 2}, [4]byte{ip4[0], ip4[1], ip4[2], ip4[3]}, 55001, 443, []byte("hello"))
+	st.PushPacket(shortRaw)
+	select {
+	case out := <-w.ch:
+		payload := out[header.IPv4MinimumSize+header.UDPMinimumSize:]
+		if len(payload) >= 5 && payload[0]&0x80 != 0 && binary.BigEndian.Uint32(payload[1:5]) == 0 {
+			t.Fatal("non-QUIC short UDP 443 packet must not get VN reply")
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// When AllowHTTP3 is enabled, QUIC Initial must NOT receive a local VN reply.
+	if err := eng.SetAllowHTTP3(true); err != nil {
+		t.Fatal(err)
+	}
+	raw2 := buildIPv4UDPPacket([4]byte{198, 18, 0, 2}, [4]byte{ip4[0], ip4[1], ip4[2], ip4[3]}, 55002, 443, makeFakeQUICv1Initial(dcid, scid))
+	st.PushPacket(raw2)
+	select {
+	case out := <-w.ch:
+		payload := out[header.IPv4MinimumSize+header.UDPMinimumSize:]
+		if len(payload) >= 5 && payload[0]&0x80 != 0 && binary.BigEndian.Uint32(payload[1:5]) == 0 {
+			t.Fatal("AllowHTTP3=true must not trigger local VN reply")
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestBridgeQUIC443VersionNegotiationFallback(t *testing.T) {
+	w := &captureWriter{ch: make(chan []byte, 16)}
+	b, err := NewBridge(w, BridgeConfig{
+		MTU:           1400,
+		UpstreamSOCKS: "127.0.0.1:1", // unreachable on purpose: proves 0ms local VN needs no SOCKS5 dial
+		StackMode:     "gvisor",
+	})
+	if err != nil {
+		t.Fatalf("NewBridge failed: %v", err)
+	}
+	defer b.Close()
+
+	ip4 := b.fakeIP.Allocate("bridge-quic.example.com")
+	dcid := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	scid := []byte{0xa0, 0xb0, 0xc0, 0xd0}
+	raw := buildIPv4UDPPacket([4]byte{198, 18, 0, 2}, ip4, 56000, 443, makeFakeQUICv1Initial(dcid, scid))
+	b.PushPacket(raw)
+
+	select {
+	case out := <-w.ch:
+		payload := out[header.IPv4MinimumSize+header.UDPMinimumSize:]
+		if len(payload) < 11 || payload[0]&0x80 == 0 || binary.BigEndian.Uint32(payload[1:5]) != 0 {
+			t.Fatalf("expected QUIC Version Negotiation reply from Bridge, got len=%d", len(payload))
+		}
+		if int(payload[5]) != len(scid) || !bytes.Equal(payload[6:6+len(scid)], scid) {
+			t.Fatal("Bridge VN DCID mismatch")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for QUIC Version Negotiation reply from Bridge")
+	}
+
+	b.SetDisableQUICFallback(true)
+	raw2 := buildIPv4UDPPacket([4]byte{198, 18, 0, 2}, [4]byte{ip4[0], ip4[1], ip4[2], ip4[3]}, 56001, 443, makeFakeQUICv1Initial(dcid, scid))
+	b.PushPacket(raw2)
+	select {
+	case out := <-w.ch:
+		payload := out[header.IPv4MinimumSize+header.UDPMinimumSize:]
+		if len(payload) >= 5 && payload[0]&0x80 != 0 && binary.BigEndian.Uint32(payload[1:5]) == 0 {
+			t.Fatal("DisableQUICFallback=true must not trigger local VN reply")
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}

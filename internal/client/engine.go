@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +25,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.38"
+var Version = "v4.2.40"
 
 type ConnState string
 
@@ -48,6 +49,7 @@ type ClientConfig struct {
 	AutoFailover      bool                `json:"auto_failover,omitempty"`
 	EnableIPv6        bool                `json:"enable_ipv6,omitempty"`
 	BlockStunBypass   *bool               `json:"block_stun_bypass,omitempty"` // nil = default on (STUN/TURN via proxy, anti WebRTC IP leak)
+	AllowHTTP3        bool                `json:"allow_http3,omitempty"`       // false = default 0ms QUIC Version Negotiation fallback to TCP on UDP 443
 	BlockAds          bool                `json:"block_ads,omitempty"`         // enable embedded KSLR v2 ad/tracker blocking
 	CloseToTray       *bool               `json:"close_to_tray,omitempty"`
 	CustomRules       []string            `json:"custom_rules,omitempty"`
@@ -132,6 +134,7 @@ type Engine struct {
 	sysDNSFailUntil      atomic.Int64
 	enableIPv6           atomic.Bool
 	blockStunBypass      atomic.Bool
+	allowHTTP3           atomic.Bool
 	blockAds             atomic.Bool
 	lastAntiLoopTCPLogNs atomic.Int64
 	lastAntiLoopUDPLogNs atomic.Int64
@@ -144,6 +147,12 @@ type Engine struct {
 	activeStreams     map[uint64]*trackedDataStream
 	nextStreamTrackID atomic.Uint64
 	chainEpoch        atomic.Uint64
+
+	chainDoHMu        sync.Mutex
+	chainDoHEpoch     uint64
+	chainDoHSched     *gft.ApexScheduler
+	chainDoHClient    *http.Client
+	chainDoHForwardFn func(ctx context.Context, query []byte, cfg ChainProxyConfig) ([]byte, error)
 
 	failoverBadTicks  int
 	lastFailoverAt    time.Time
@@ -310,6 +319,7 @@ func NewEngine(cfgPath string) (*Engine, error) {
 	blockStun := e.config.BlockStunBypass == nil || *e.config.BlockStunBypass
 	e.blockStunBypass.Store(blockStun)
 	e.router.SetBlockStunBypass(blockStun)
+	e.allowHTTP3.Store(e.config.AllowHTTP3)
 	e.blockAds.Store(e.config.BlockAds)
 	e.router.SetBlockAds(e.config.BlockAds)
 	if e.ruleDataDir != "" && e.smartCache != nil {
@@ -1660,6 +1670,26 @@ func (e *Engine) SetBlockStunBypass(enabled bool) error {
 	return e.SaveConfig()
 }
 
+// AllowHTTP3 reports whether proxied UDP 443 HTTP/3 (QUIC) is forwarded instead of returning
+// an immediate Version Negotiation fallback to TCP.
+func (e *Engine) AllowHTTP3() bool {
+	return e.allowHTTP3.Load()
+}
+
+// SetAllowHTTP3 toggles whether proxied UDP 443 HTTP/3 (QUIC) is allowed through directly.
+func (e *Engine) SetAllowHTTP3(enabled bool) error {
+	e.mu.Lock()
+	e.config.AllowHTTP3 = enabled
+	e.allowHTTP3.Store(enabled)
+	e.mu.Unlock()
+	stateWord := "关闭 (对代理 UDP 443 返回 QUIC VN 0ms 回退 TCP)"
+	if enabled {
+		stateWord = "开启 (允许代理 UDP 443 HTTP/3 透传)"
+	}
+	e.Logf("HTTP/3 (QUIC) 透传开关已%s", stateWord)
+	return e.SaveConfig()
+}
+
 // BlockAds reports whether embedded KSLR v2 ad/tracker blocking is enabled.
 func (e *Engine) BlockAds() bool {
 	return e.blockAds.Load()
@@ -2377,7 +2407,14 @@ func (e *Engine) SetChainProxy(cfg ChainProxyConfig) error {
 
 	closedChain := 0
 	if shouldCloseChain {
+		e.closeChainDoHClient()
 		closedChain = e.closeActiveChainStreams()
+		if e.tunnelDNS != nil {
+			e.tunnelDNS.Clear()
+		}
+		if e.smartCache != nil {
+			e.smartCache.Clear()
+		}
 	}
 	if err := e.SaveConfig(); err != nil {
 		return err
@@ -3553,11 +3590,150 @@ func (e *Engine) TunnelStream(target string) (gft.DataStream, error) {
 	return sched.OpenStream(target, nil)
 }
 
-// ForwardRawDNSThroughTunnel sends a raw RFC 1035 DNS packet over the active GhostFrame UDP
-// association to upstream resolvers (1.1.1.1:53 / 8.8.8.8:53) without any local DNS query.
+func (e *Engine) closeChainDoHClient() {
+	e.chainDoHMu.Lock()
+	cli := e.chainDoHClient
+	e.chainDoHClient = nil
+	e.chainDoHSched = nil
+	e.chainDoHEpoch = 0
+	e.chainDoHMu.Unlock()
+	if cli != nil {
+		cli.CloseIdleConnections()
+	}
+}
+
+func (e *Engine) getChainDoHClient(sched *gft.ApexScheduler, cfg ChainProxyConfig, epoch uint64) *http.Client {
+	e.chainDoHMu.Lock()
+	if e.chainDoHClient != nil && e.chainDoHSched == sched && e.chainDoHEpoch == epoch {
+		cli := e.chainDoHClient
+		e.chainDoHMu.Unlock()
+		return cli
+	}
+	old := e.chainDoHClient
+	tr := &http.Transport{
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     45 * time.Second,
+		ForceAttemptHTTP2:   true,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext: func(_ context.Context, _ string, addr string) (net.Conn, error) {
+			st, err := sched.OpenStream(cfg.Address(), nil)
+			if err != nil {
+				return nil, err
+			}
+			wrapped, herr := wrapChainProxyStream(st, cfg, addr)
+			if herr != nil {
+				_ = st.Close()
+				return nil, herr
+			}
+			return dataStreamNetConn{DataStream: wrapped}, nil
+		},
+	}
+	cli := &http.Client{Transport: tr}
+	e.chainDoHClient = cli
+	e.chainDoHSched = sched
+	e.chainDoHEpoch = epoch
+	e.chainDoHMu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	return cli
+}
+
+func (e *Engine) forwardRawDNSThroughChainDoH(ctx context.Context, query []byte, sched *gft.ApexScheduler, cfg ChainProxyConfig, epoch uint64) ([]byte, error) {
+	cli := e.getChainDoHClient(sched, cfg, epoch)
+	payload := make([]byte, len(query))
+	copy(payload, query)
+	payload[0], payload[1] = 0x00, 0x00
+
+	endpoints := []string{
+		"https://cloudflare-dns.com/dns-query",
+		"https://dns.google/dns-query",
+	}
+	var lastErr error
+	for _, ep := range endpoints {
+		reqTimeout := 2500 * time.Millisecond
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, context.DeadlineExceeded
+			}
+			if rem < reqTimeout {
+				reqTimeout = rem
+			}
+		}
+		rctx, cancel := context.WithTimeout(ctx, reqTimeout)
+		req, err := http.NewRequestWithContext(rctx, http.MethodPost, ep, bytes.NewReader(payload))
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/dns-message")
+		req.Header.Set("Accept", "application/dns-message")
+		resp, err := cli.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+		cancel()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK || len(body) < 12 {
+			lastErr = fmt.Errorf("dns: chain doh %s status=%d len=%d", ep, resp.StatusCode, len(body))
+			continue
+		}
+		body[0], body[1] = query[0], query[1]
+		return body, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("dns: no chain doh response")
+	}
+	return nil, lastErr
+}
+
+// ForwardRawDNSThroughTunnel sends a raw RFC 1035 DNS packet over the active GhostFrame tunnel.
+// When a residential ChainProxy is active, DNS is resolved via DoH through the chain exit to avoid
+// VPS-vs-residential DNS geo-leaks (falling back to VPS UDP only if ShouldBlockUDP() is false).
 func (e *Engine) ForwardRawDNSThroughTunnel(ctx context.Context, query []byte) ([]byte, error) {
 	if len(query) < 12 {
 		return nil, errors.New("dns: short query packet")
+	}
+	chainCfg, chainEpoch := e.activeChainProxyWithEpoch()
+	if chainCfg.Enabled {
+		e.chainDoHMu.Lock()
+		hook := e.chainDoHForwardFn
+		e.chainDoHMu.Unlock()
+		var (
+			resp []byte
+			err  error
+		)
+		if hook != nil {
+			resp, err = hook(ctx, query, chainCfg)
+		} else {
+			e.mu.RLock()
+			state := e.state
+			sched := e.sched
+			e.mu.RUnlock()
+			if state != StateConnected || sched == nil {
+				return nil, errNoActiveSession
+			}
+			resp, err = e.forwardRawDNSThroughChainDoH(ctx, query, sched, chainCfg, chainEpoch)
+		}
+		if err == nil {
+			return resp, nil
+		}
+		if chainCfg.ShouldBlockUDP() {
+			return nil, err
+		}
 	}
 	assoc, err := e.openRawTunnelUDPAssociation()
 	if err != nil {
@@ -4074,6 +4250,7 @@ func (e *Engine) disconnectWithWait(maxSchedWait time.Duration) {
 		e.Logf("System proxy restored cleanly")
 	}
 	e.sampleDrainingTraffic()
+	e.closeChainDoHClient()
 	closeScheds := func() {
 		if connSched != nil {
 			connSched.Close()
@@ -5090,6 +5267,7 @@ func (e *Engine) Close() {
 	if httpSrv != nil {
 		_ = httpSrv.Close()
 	}
+	e.closeChainDoHClient()
 	e.closePortBindings()
 	e.disconnectWithWait(1200 * time.Millisecond)
 	if e.smartCache != nil {

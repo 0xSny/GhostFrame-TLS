@@ -222,11 +222,13 @@ func ApplyFirewall(spec FirewallSpec) (string, error) {
 					CleanupFirewall(spec.TProxyMark, spec.RouteTable)
 					return "", fmt.Errorf("nft apply failed: %w (%s)", err2, strings.TrimSpace(out2.String()))
 				}
+				flushDNSConntrack()
 				return "nftables (REDIRECT+DNS fallback" + ipv6FallbackNote + ")", nil
 			}
 			CleanupFirewall(spec.TProxyMark, spec.RouteTable)
 			return "", fmt.Errorf("nft apply failed: %w (%s)", err, strings.TrimSpace(out.String()))
 		}
+		flushDNSConntrack()
 		if spec.PreferTProxy {
 			if ipv6Active {
 				return "nftables (fw4 TPROXY+DNS+IPv6)", nil
@@ -241,7 +243,16 @@ func ApplyFirewall(spec FirewallSpec) (string, error) {
 		CleanupFirewall(spec.TProxyMark, spec.RouteTable)
 		return "", err
 	}
+	flushDNSConntrack()
 	return "iptables (REDIRECT+DNS)", nil
+}
+
+func flushDNSConntrack() {
+	if _, err := exec.LookPath("conntrack"); err != nil {
+		return
+	}
+	_ = exec.Command("conntrack", "-D", "-p", "udp", "--dport", "53").Run()
+	_ = exec.Command("conntrack", "-D", "-p", "tcp", "--dport", "53").Run()
 }
 
 // CleanupFirewall atomically removes `table inet kestrel0` (and legacy `ghost0`), policy routing, and any fallback iptables chains.
@@ -288,26 +299,81 @@ func applyIPTablesFallback(spec FirewallSpec) error {
 		{"iptables", "-t", "nat", "-A", "KSL_DNS", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(spec.DNSPort)},
 		{"iptables", "-t", "nat", "-I", "PREROUTING", "1", "-j", "KSL_DNS"},
 
-		{"iptables", "-t", "nat", "-N", "KSL_TCP"},
-		{"iptables", "-t", "nat", "-A", "KSL_TCP", "-m", "mark", "--mark", markHex, "-j", "RETURN"},
-		{"iptables", "-t", "nat", "-A", "KSL_TCP", "-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"},
-		{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "127.0.0.0/8", "-j", "RETURN"},
-		{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "10.0.0.0/8", "-j", "RETURN"},
-		{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "172.16.0.0/12", "-j", "RETURN"},
-		{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "192.168.0.0/16", "-j", "RETURN"},
-		{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "224.0.0.0/4", "-j", "RETURN"},
+		{"iptables", "-t", "nat", "-N", "KSL_DNS_OUT"},
+		{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-m", "mark", "--mark", markHex, "-j", "RETURN"},
+		{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"},
+		{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-d", "127.0.0.0/8", "-j", "RETURN"},
+		{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-d", "224.0.0.0/4", "-j", "RETURN"},
+		{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-d", "255.255.255.255/32", "-j", "RETURN"},
 	}
+	for _, vip := range filterValidIPv4s(spec.VPSIPs) {
+		cmds = append(cmds, []string{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-d", vip, "-j", "RETURN"})
+	}
+	cmds = append(cmds,
+		[]string{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(spec.DNSPort)},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_DNS_OUT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(spec.DNSPort)},
+		[]string{"iptables", "-t", "nat", "-I", "OUTPUT", "1", "-j", "KSL_DNS_OUT"},
+
+		[]string{"iptables", "-t", "nat", "-N", "KSL_TCP"},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-m", "mark", "--mark", markHex, "-j", "RETURN"},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "127.0.0.0/8", "-j", "RETURN"},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "10.0.0.0/8", "-j", "RETURN"},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "172.16.0.0/12", "-j", "RETURN"},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "192.168.0.0/16", "-j", "RETURN"},
+		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", "224.0.0.0/4", "-j", "RETURN"},
+	)
 	for _, vip := range filterValidIPv4s(spec.VPSIPs) {
 		cmds = append(cmds, []string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-d", vip, "-j", "RETURN"})
 	}
 	cmds = append(cmds,
 		[]string{"iptables", "-t", "nat", "-A", "KSL_TCP", "-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(spec.TCPPort)},
 		[]string{"iptables", "-t", "nat", "-A", "PREROUTING", "-p", "tcp", "-j", "KSL_TCP"},
+
+		[]string{"iptables", "-t", "filter", "-N", "KSL_DNS_GUARD"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-m", "mark", "--mark", markHex, "-j", "RETURN"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", "10.0.0.0/8", "-j", "RETURN"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", "100.64.0.0/10", "-j", "RETURN"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", "127.0.0.0/8", "-j", "RETURN"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", "169.254.0.0/16", "-j", "RETURN"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", "172.16.0.0/12", "-j", "RETURN"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", "192.168.0.0/16", "-j", "RETURN"},
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", "224.0.0.0/4", "-j", "RETURN"},
+	)
+	for _, vip := range filterValidIPv4s(spec.VPSIPs) {
+		cmds = append(cmds, []string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", vip, "-j", "RETURN"})
+	}
+	for _, dnsIP := range cnPublicDNSIPv4 {
+		cmds = append(cmds,
+			[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", dnsIP, "-p", "tcp", "-m", "multiport", "--dports", "443,853", "-j", "REJECT", "--reject-with", "tcp-reset"},
+			[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-d", dnsIP, "-p", "udp", "-m", "multiport", "--dports", "443,853", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"},
+		)
+	}
+	cmds = append(cmds,
+		[]string{"iptables", "-t", "filter", "-A", "KSL_DNS_GUARD", "-p", "udp", "--dport", "853", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"},
+		[]string{"iptables", "-t", "filter", "-I", "FORWARD", "1", "-j", "KSL_DNS_GUARD"},
 	)
 
 	for _, args := range cmds {
 		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
 			return fmt.Errorf("%s failed: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	if !spec.EnableIPv6 {
+		if _, err := exec.LookPath("ip6tables"); err == nil {
+			for _, args := range [][]string{
+				{"ip6tables", "-t", "filter", "-N", "KSL_V6_GUARD"},
+				{"ip6tables", "-t", "filter", "-A", "KSL_V6_GUARD", "-m", "mark", "--mark", markHex, "-j", "RETURN"},
+				{"ip6tables", "-t", "filter", "-A", "KSL_V6_GUARD", "-d", "::1/128", "-j", "RETURN"},
+				{"ip6tables", "-t", "filter", "-A", "KSL_V6_GUARD", "-d", "fe80::/10", "-j", "RETURN"},
+				{"ip6tables", "-t", "filter", "-A", "KSL_V6_GUARD", "-d", "fc00::/7", "-j", "RETURN"},
+				{"ip6tables", "-t", "filter", "-A", "KSL_V6_GUARD", "-d", "ff00::/8", "-j", "RETURN"},
+				{"ip6tables", "-t", "filter", "-A", "KSL_V6_GUARD", "-j", "REJECT", "--reject-with", "icmp6-port-unreachable"},
+				{"ip6tables", "-t", "filter", "-I", "FORWARD", "1", "-j", "KSL_V6_GUARD"},
+			} {
+				_ = exec.Command(args[0], args[1:]...).Run()
+			}
 		}
 	}
 	return nil
@@ -316,11 +382,20 @@ func applyIPTablesFallback(spec FirewallSpec) error {
 func cleanupIPTablesFallback() {
 	for _, args := range [][]string{
 		{"iptables", "-t", "nat", "-D", "PREROUTING", "-j", "KSL_DNS"},
+		{"iptables", "-t", "nat", "-D", "OUTPUT", "-j", "KSL_DNS_OUT"},
 		{"iptables", "-t", "nat", "-D", "PREROUTING", "-p", "tcp", "-j", "KSL_TCP"},
+		{"iptables", "-t", "filter", "-D", "FORWARD", "-j", "KSL_DNS_GUARD"},
 		{"iptables", "-t", "nat", "-F", "KSL_DNS"},
 		{"iptables", "-t", "nat", "-X", "KSL_DNS"},
+		{"iptables", "-t", "nat", "-F", "KSL_DNS_OUT"},
+		{"iptables", "-t", "nat", "-X", "KSL_DNS_OUT"},
 		{"iptables", "-t", "nat", "-F", "KSL_TCP"},
 		{"iptables", "-t", "nat", "-X", "KSL_TCP"},
+		{"iptables", "-t", "filter", "-F", "KSL_DNS_GUARD"},
+		{"iptables", "-t", "filter", "-X", "KSL_DNS_GUARD"},
+		{"ip6tables", "-t", "filter", "-D", "FORWARD", "-j", "KSL_V6_GUARD"},
+		{"ip6tables", "-t", "filter", "-F", "KSL_V6_GUARD"},
+		{"ip6tables", "-t", "filter", "-X", "KSL_V6_GUARD"},
 		{"iptables", "-t", "nat", "-D", "PREROUTING", "-j", "GHOST0_DNS"},
 		{"iptables", "-t", "nat", "-D", "PREROUTING", "-p", "tcp", "-j", "GHOST0_TCP"},
 		{"iptables", "-t", "nat", "-F", "GHOST0_DNS"},

@@ -29,7 +29,7 @@ import (
 	"ghostframe/internal/tproxy"
 )
 
-var gatewayVersion = "v4.2.38"
+var gatewayVersion = "v4.2.40"
 
 type GatewayService struct {
 	cfgPath        string
@@ -102,6 +102,7 @@ func NewGatewayService(cfgPath, webOverride string) (*GatewayService, error) {
 
 	// Apply Linux kernel SO_MARK anti-loop tag globally across all GFT/client outbound dials.
 	netbind.SetOutboundMark(gwCfg.FWMark)
+	eng.SetDirectDNSBypass(true)
 
 	// Save normalized gateway config back without dropping nodes.
 	if b, merr := json.Marshal(gwCfg); merr == nil {
@@ -123,6 +124,7 @@ func NewGatewayService(cfgPath, webOverride string) (*GatewayService, error) {
 		stopCh:         make(chan struct{}),
 		syncCh:         make(chan struct{}, 1),
 	}
+	netbind.SetPhysicalDNSFallback(s.effectiveDirectDNS(gwCfg))
 	return s, nil
 }
 
@@ -188,10 +190,24 @@ func (s *GatewayService) effectiveDirectDNS(cfg tproxy.GatewayConfig) []string {
 	var list []string
 	if len(cfg.DirectDNS) > 0 {
 		list = append(list, cfg.DirectDNS...)
-	} else if s.gwIP != "" {
-		list = append(list, s.gwIP)
+	} else {
+		s.mu.RLock()
+		gwIP := s.gwIP
+		s.mu.RUnlock()
+		if gwIP != "" {
+			list = append(list, gwIP)
+		}
 	}
 	return list
+}
+
+func (s *GatewayService) clearDNSCache() {
+	s.mu.RLock()
+	dnsSrv := s.dnsSrv
+	s.mu.RUnlock()
+	if dnsSrv != nil {
+		dnsSrv.ClearCache()
+	}
 }
 
 func (s *GatewayService) Start() {
@@ -386,6 +402,28 @@ func (s *GatewayService) SyncFirewall() {
 	defer s.fwOpMu.Unlock()
 
 	cfg := s.getGatewayConfig()
+	if iface, lanIP, gwIP := tproxy.DetectLANEnvironment(); iface != "" || lanIP != "" || gwIP != "" {
+		s.mu.Lock()
+		envChanged := (iface != "" && iface != s.lanIface) || (lanIP != "" && lanIP != s.lanIP) || (gwIP != "" && gwIP != s.gwIP)
+		if iface != "" {
+			s.lanIface = iface
+		}
+		if lanIP != "" {
+			s.lanIP = lanIP
+		}
+		if gwIP != "" {
+			s.gwIP = gwIP
+		}
+		dnsSrv := s.dnsSrv
+		s.mu.Unlock()
+		if envChanged {
+			effDNS := s.effectiveDirectDNS(cfg)
+			netbind.SetPhysicalDNSFallback(effDNS)
+			if len(cfg.DirectDNS) == 0 && dnsSrv != nil {
+				dnsSrv.UpdateConfig(effDNS, !cfg.EnableIPv6)
+			}
+		}
+	}
 	rep := tproxy.DetectConflicts()
 	connected := s.engine.IsConnected()
 
@@ -425,21 +463,21 @@ func (s *GatewayService) SyncFirewall() {
 	}
 
 	spec := tproxy.FirewallSpec{
-		Mode:         cfg.GatewayMode,
-		DeviceMode:   cfg.DeviceMode,
-		DeviceIPs:    cfg.DeviceIPs,
-		VPSIPs:       s.engine.NodeHostIPs(),
-		VPSIPv6s:     s.engine.NodeHostIPv6s(),
-		DirectDNS:    s.effectiveDirectDNS(cfg),
-		TCPPort:      cfg.TCPPort,
-		UDPPort:      cfg.UDPPort,
-		DNSPort:      cfg.DNSPort,
-		WebPort:      webPort,
-		SocksPort:    10808,
-		HTTPPort:     10809,
-		FWMark:       cfg.FWMark,
-		TProxyMark:   1,
-		RouteTable:   100,
+		Mode:          cfg.GatewayMode,
+		DeviceMode:    cfg.DeviceMode,
+		DeviceIPs:     cfg.DeviceIPs,
+		VPSIPs:        s.engine.NodeHostIPs(),
+		VPSIPv6s:      s.engine.NodeHostIPv6s(),
+		DirectDNS:     s.effectiveDirectDNS(cfg),
+		TCPPort:       cfg.TCPPort,
+		UDPPort:       cfg.UDPPort,
+		DNSPort:       cfg.DNSPort,
+		WebPort:       webPort,
+		SocksPort:     10808,
+		HTTPPort:      10809,
+		FWMark:        cfg.FWMark,
+		TProxyMark:    1,
+		RouteTable:    100,
 		PreferTProxy:  true,
 		EnableIPv6:    cfg.EnableIPv6,
 		FilterAAAA:    !cfg.EnableIPv6,
@@ -488,11 +526,11 @@ type streamAsNetConn struct {
 	gft.DataStream
 }
 
-func (streamAsNetConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
-func (streamAsNetConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
-func (streamAsNetConn) SetDeadline(time.Time) error        { return nil }
-func (streamAsNetConn) SetReadDeadline(time.Time) error    { return nil }
-func (streamAsNetConn) SetWriteDeadline(time.Time) error   { return nil }
+func (streamAsNetConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (streamAsNetConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (streamAsNetConn) SetDeadline(time.Time) error      { return nil }
+func (streamAsNetConn) SetReadDeadline(time.Time) error  { return nil }
+func (streamAsNetConn) SetWriteDeadline(time.Time) error { return nil }
 
 func (s *GatewayService) ProbeDualConnectivity() map[string]any {
 	var (

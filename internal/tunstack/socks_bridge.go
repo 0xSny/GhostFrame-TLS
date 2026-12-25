@@ -34,18 +34,19 @@ import (
 // BridgeConfig configures a standalone gVisor / Mixed TUN stack that forwards TCP/UDP
 // traffic to a local SOCKS5 upstream (used by Kestrel-Max privileged service).
 type BridgeConfig struct {
-	MTU               int
-	UpstreamSOCKS     string
-	EnableIPv6        bool
-	BlockStunBypass   bool
-	DesktopProfile    bool
-	StackMode         string // "mixed" (default), "gvisor", "system"
-	TunIPv4           string // local TUN IPv4 for native OS TCP NAT (default 198.18.0.2)
-	FakeCachePath     string
-	BypassDomains     []string
-	PhysicalDNS       []string
-	OnBypassIPs       func(ips []string)
-	OnBypassDomainIPs func(domain string, ips []string)
+	MTU                 int
+	UpstreamSOCKS       string
+	EnableIPv6          bool
+	BlockStunBypass     bool
+	DisableQUICFallback bool
+	DesktopProfile      bool
+	StackMode           string // "mixed" (default), "gvisor", "system"
+	TunIPv4             string // local TUN IPv4 for native OS TCP NAT (default 198.18.0.2)
+	FakeCachePath       string
+	BypassDomains       []string
+	PhysicalDNS         []string
+	OnBypassIPs         func(ips []string)
+	OnBypassDomainIPs   func(domain string, ips []string)
 }
 
 type socksDataStream struct {
@@ -65,21 +66,22 @@ func (s *socksDataStream) RemoteTarget() string { return s.target }
 // Bridge wraps a gVisor userspace TCP/IP stack bridging TUN L3 packets into a
 // local SOCKS5 upstream with Fake-IP DNS, SNI sniffing, and LAN bypass DNS.
 type Bridge struct {
-	writer         PacketWriter
-	mtu            int
-	stackMode      string
-	effectiveStack string
-	maxActiveTCP   int32
-	maxActiveUDP   int32
-	udpIdle        time.Duration
+	writer            PacketWriter
+	mtu               int
+	stackMode         string
+	effectiveStack    string
+	maxActiveTCP      int32
+	maxActiveUDP      int32
+	udpIdle           time.Duration
 	fakeIP            *FakeIPPool
 	sysTCP            *systemTCPRedirector
 	onBypassIPs       func(ips []string)
 	onBypassDomainIPs func(domain string, ips []string)
 
-	upstream atomic.Value // string
-	physDNS  atomic.Value // []string
-	ipv6On   atomic.Bool
+	upstream            atomic.Value // string
+	physDNS             atomic.Value // []string
+	ipv6On              atomic.Bool
+	disableQUICFallback atomic.Bool
 
 	ns     *stack.Stack
 	ep     *channel.Endpoint
@@ -183,24 +185,25 @@ func NewBridge(writer PacketWriter, cfg BridgeConfig) (*Bridge, error) {
 	}
 
 	b := &Bridge{
-		writer:         writer,
-		mtu:            mtu,
-		stackMode:      stackMode,
-		effectiveStack: stackMode,
-		maxActiveTCP:   maxTCP,
-		maxActiveUDP:   maxUDP,
-		udpIdle:        udpIdle,
+		writer:            writer,
+		mtu:               mtu,
+		stackMode:         stackMode,
+		effectiveStack:    stackMode,
+		maxActiveTCP:      maxTCP,
+		maxActiveUDP:      maxUDP,
+		udpIdle:           udpIdle,
 		fakeIP:            fp,
 		onBypassIPs:       cfg.OnBypassIPs,
 		onBypassDomainIPs: cfg.OnBypassDomainIPs,
-		ns:             ns,
-		ep:             ep,
-		ctx:            ctx,
-		cancel:         cancel,
+		ns:                ns,
+		ep:                ep,
+		ctx:               ctx,
+		cancel:            cancel,
 	}
 	b.upstream.Store(strings.TrimSpace(cfg.UpstreamSOCKS))
 	b.physDNS.Store(append([]string(nil), cfg.PhysicalDNS...))
 	b.ipv6On.Store(cfg.EnableIPv6)
+	b.disableQUICFallback.Store(cfg.DisableQUICFallback)
 
 	if stackMode == "mixed" || stackMode == "system" {
 		if sysTCP, serr := newSystemTCPRedirector(b, writer, cfg.TunIPv4); serr == nil {
@@ -231,6 +234,11 @@ func (b *Bridge) SetIPv6(on bool) {
 	if b.fakeIP != nil {
 		b.fakeIP.SetIPv6Enabled(on)
 	}
+}
+
+// SetDisableQUICFallback toggles whether UDP 443 QUIC Initial packets bypass 0ms Version Negotiation fallback.
+func (b *Bridge) SetDisableQUICFallback(disable bool) {
+	b.disableQUICFallback.Store(disable)
 }
 
 // SetBypassDomains updates LAN/private domain suffixes that bypass Fake-IP.
@@ -639,24 +647,66 @@ func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort ui
 		return
 	}
 
+	bufPtr := udpBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	var firstPkt []byte
+	idle := b.udpIdle
+
+	if dstPort == 443 && !b.disableQUICFallback.Load() {
+		_ = conn.SetReadDeadline(time.Now().Add(idle))
+		n, rerr := conn.Read(buf)
+		if rerr != nil {
+			udpBufPool.Put(bufPtr)
+			return
+		}
+		if vn, isQUIC := gft.BuildQUICVersionNegotiation(buf[:n]); isQUIC {
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, _ = conn.Write(vn)
+			deadline := time.Now().Add(2 * time.Second)
+			for i := 0; i < 4; i++ {
+				_ = conn.SetReadDeadline(deadline)
+				rn, err := conn.Read(buf)
+				if err != nil {
+					udpBufPool.Put(bufPtr)
+					return
+				}
+				if vn2, again := gft.BuildQUICVersionNegotiation(buf[:rn]); again {
+					_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+					_, _ = conn.Write(vn2)
+					continue
+				}
+				firstPkt = append([]byte(nil), buf[:rn]...)
+				break
+			}
+			if len(firstPkt) == 0 {
+				udpBufPool.Put(bufPtr)
+				return
+			}
+		} else {
+			firstPkt = append([]byte(nil), buf[:n]...)
+		}
+	}
+
 	ctrlConn, relayAddr, err := dialSOCKS5UDPAssociate(b.ctx, upstream, appName)
 	if err != nil {
+		udpBufPool.Put(bufPtr)
 		return
 	}
 	defer ctrlConn.Close()
 
 	udpRelayConn, err := net.DialUDP("udp", nil, relayAddr)
 	if err != nil {
+		udpBufPool.Put(bufPtr)
 		return
 	}
 	defer udpRelayConn.Close()
 
 	addrBytes, err := gft.EncodeAddr(target)
 	if err != nil {
+		udpBufPool.Put(bufPtr)
 		return
 	}
 
-	idle := b.udpIdle
 	var closeOnce sync.Once
 	closeAll := func() {
 		closeOnce.Do(func() {
@@ -706,12 +756,21 @@ func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort ui
 		}
 	}()
 
-	bufPtr := udpBufPool.Get().(*[]byte)
-	buf := *bufPtr
 	pktBuf := make([]byte, 3+len(addrBytes)+len(buf))
 	pktBuf[0], pktBuf[1], pktBuf[2] = 0, 0, 0
 	copy(pktBuf[3:], addrBytes)
 	hdrLen := 3 + len(addrBytes)
+
+	if len(firstPkt) > 0 && hdrLen+len(firstPkt) <= len(pktBuf) {
+		copy(pktBuf[hdrLen:], firstPkt)
+		_ = udpRelayConn.SetWriteDeadline(time.Now().Add(idle))
+		if _, werr := udpRelayConn.Write(pktBuf[:hdrLen+len(firstPkt)]); werr != nil {
+			udpBufPool.Put(bufPtr)
+			closeAll()
+			<-done
+			return
+		}
+	}
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(idle))

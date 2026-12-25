@@ -697,8 +697,51 @@ func (s *Stack) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort uin
 		return
 	}
 
+	bufPtr := udpBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	var firstPkt []byte
+	idle := s.udpIdle
+
+	// For proxied UDP 443, intercept browser QUIC Initials before allocating a remote
+	// UDP association and return an RFC 9000 Version Negotiation packet for 0ms TCP fallback.
+	if dstPort == 443 && !s.engine.AllowHTTP3() {
+		_ = conn.SetReadDeadline(time.Now().Add(idle))
+		n, rerr := conn.Read(buf)
+		if rerr != nil {
+			udpBufPool.Put(bufPtr)
+			return
+		}
+		if vn, isQUIC := gft.BuildQUICVersionNegotiation(buf[:n]); isQUIC {
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, _ = conn.Write(vn)
+			deadline := time.Now().Add(2 * time.Second)
+			for i := 0; i < 4; i++ {
+				_ = conn.SetReadDeadline(deadline)
+				rn, err := conn.Read(buf)
+				if err != nil {
+					udpBufPool.Put(bufPtr)
+					return
+				}
+				if vn2, again := gft.BuildQUICVersionNegotiation(buf[:rn]); again {
+					_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+					_, _ = conn.Write(vn2)
+					continue
+				}
+				firstPkt = append([]byte(nil), buf[:rn]...)
+				break
+			}
+			if len(firstPkt) == 0 {
+				udpBufPool.Put(bufPtr)
+				return
+			}
+		} else {
+			firstPkt = append([]byte(nil), buf[:n]...)
+		}
+	}
+
 	assoc, err := s.engine.OpenUDPAssociation()
 	if err != nil {
+		udpBufPool.Put(bufPtr)
 		return
 	}
 	defer assoc.Close()
@@ -708,7 +751,6 @@ func (s *Stack) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort uin
 		metricTarget = dialTarget
 	}
 
-	idle := s.udpIdle
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -729,8 +771,16 @@ func (s *Stack) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort uin
 		}
 	}()
 
-	bufPtr := udpBufPool.Get().(*[]byte)
-	buf := *bufPtr
+	if len(firstPkt) > 0 {
+		if werr := assoc.SendTo(dialTarget, firstPkt); werr != nil {
+			udpBufPool.Put(bufPtr)
+			_ = assoc.Close()
+			<-done
+			return
+		}
+		s.engine.RecordTargetTraffic(metricTarget, uint64(len(firstPkt)), 0)
+	}
+
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(idle))
 		n, rerr := conn.Read(buf)
