@@ -137,6 +137,8 @@ func TestCompleteAPNICAndDomesticCloudGeoIP(t *testing.T) {
 		"mullvad.net:443",
 		"cloudflareclient.com:443",
 		"browserleaks.org:443",
+		"a1b2c3d4e5f6.dns4.browserleaks.net:443",
+		"doh.dns.apple.com:443",
 		"whoer.com:443",
 		"whrq.net:443",
 		"surfsharkdns.com:443",

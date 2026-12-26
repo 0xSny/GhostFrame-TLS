@@ -279,12 +279,10 @@ func (s *SplitDNSServer) HandlePacket(req []byte) []byte {
 
 	var act client.RouteAction
 	var smartWireResp []byte
-	if gwMode == ModeGlobal {
-		if isLocalDomain(qname) {
-			act = client.ActionDirect
-		} else {
-			act = client.ActionProxy
-		}
+	if isLocalDomain(qname) {
+		act = client.ActionDirect
+	} else if gwMode == ModeGlobal {
+		act = client.ActionProxy
 	} else {
 		act, smartWireResp, _ = s.engine.ResolveSmartDNS(client.RouteRule, qname, req[:2])
 	}
@@ -608,13 +606,28 @@ func isBlockedDNSLeakDomain(qname string) bool {
 	return false
 }
 
+func isPrivateReverseDNS(qname string) bool {
+	if qname == "10.in-addr.arpa" || strings.HasSuffix(qname, ".10.in-addr.arpa") ||
+		qname == "168.192.in-addr.arpa" || strings.HasSuffix(qname, ".168.192.in-addr.arpa") {
+		return true
+	}
+	for i := 16; i <= 31; i++ {
+		sfx := fmt.Sprintf("%d.172.in-addr.arpa", i)
+		if qname == sfx || strings.HasSuffix(qname, "."+sfx) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLocalDomain(qname string) bool {
 	return qname == "localhost" ||
 		strings.HasSuffix(qname, ".local") ||
 		strings.HasSuffix(qname, ".lan") ||
 		strings.HasSuffix(qname, ".home.arpa") ||
 		strings.HasSuffix(qname, ".internal") ||
-		strings.HasSuffix(qname, ".localdomain")
+		strings.HasSuffix(qname, ".localdomain") ||
+		isPrivateReverseDNS(qname)
 }
 
 func parseDNSQuestion(msg []byte) (qname string, qtype uint16, qEnd int, ok bool) {

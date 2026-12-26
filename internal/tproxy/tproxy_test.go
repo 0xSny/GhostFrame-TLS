@@ -187,6 +187,8 @@ func TestBuildNFTablesScriptOrderingAndSafety(t *testing.T) {
 		"set cn_dns_v4",
 		"set cn_dns_v6",
 		"223.5.5.5",
+		"106.55.91.174",
+		"101.91.111.153",
 		"2400:3200::1",
 		"chain forward_dns_guard",
 		"chain output_dns_guard",

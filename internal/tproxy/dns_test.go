@@ -314,3 +314,20 @@ func TestSplitDNSTCPMultiQueryReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestIsLocalDomainPrivateReverseDNS(t *testing.T) {
+	cases := []struct {
+		domain string
+		want   bool
+	}{
+		{"75.5.168.192.in-addr.arpa", true},
+		{"1.0.16.172.in-addr.arpa", true},
+		{"1.0.32.172.in-addr.arpa", false},
+		{"8.8.8.8.in-addr.arpa", false},
+	}
+	for _, tc := range cases {
+		if got := isLocalDomain(tc.domain); got != tc.want {
+			t.Fatalf("isLocalDomain(%q) = %v, want %v", tc.domain, got, tc.want)
+		}
+	}
+}
