@@ -14,8 +14,8 @@ android {
         applicationId = "com.kestrel.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = 462
-        versionName = "4.2.42"
+        versionCode = 463
+        versionName = "4.2.43"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
