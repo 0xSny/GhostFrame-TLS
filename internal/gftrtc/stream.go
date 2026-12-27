@@ -912,7 +912,7 @@ func (s *RTCStream) popSendFrame(maxLen int, allowData bool) (frame []byte, data
 		}
 		s.finQueued = false
 		if s.closed.Load() && s.rEOF {
-			s.sess.removeStreamFromMaps(s.id)
+			go s.sess.removeStreamFromMaps(s.id)
 		}
 		return fin, 0, false, false, true
 	}
@@ -929,7 +929,7 @@ func (s *RTCStream) popSendFrame(maxLen int, allowData bool) (frame []byte, data
 		s.rstQueued = false
 		s.resetSent = true
 		if s.closed.Load() && s.rEOF {
-			s.sess.removeStreamFromMaps(s.id)
+			go s.sess.removeStreamFromMaps(s.id)
 		}
 		return rst, 0, false, false, true
 	}

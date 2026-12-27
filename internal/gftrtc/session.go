@@ -3724,6 +3724,7 @@ func (s *RTCSession) fail(err error) {
 			st.sendBuf = nil
 			st.sendBufOff = 0
 			st.finQueued = false
+			st.rstQueued = false
 			st.rcond.Broadcast()
 			st.wcond.Broadcast()
 			st.mu.Unlock()
