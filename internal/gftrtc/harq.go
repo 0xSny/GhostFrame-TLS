@@ -166,6 +166,54 @@ func (d *FECDecoder) HARQRecoveredCount() uint64 {
 	return d.harqRecovered.Load()
 }
 
+// NextHARQAt returns the earliest timestamp when an incomplete FEC group can request HARQ repairs.
+func (d *FECDecoder) NextHARQAt(now time.Time, srtt time.Duration) (time.Time, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.harqEnabled {
+		return time.Time{}, false
+	}
+	retryGap := srtt
+	if retryGap < 40*time.Millisecond {
+		retryGap = 40 * time.Millisecond
+	}
+	if retryGap > 200*time.Millisecond {
+		retryGap = 200 * time.Millisecond
+	}
+	var earliest time.Time
+	for i := range d.slots {
+		slot := &d.slots[i]
+		if slot.groupID == 0 || slot.recovered || !slot.hasAuthoritativeK || slot.expectedK == 0 {
+			continue
+		}
+		if slot.recvCount >= slot.expectedK {
+			continue
+		}
+		missing := int(slot.expectedK) - int(slot.recvCount)
+		if missing > fecMaxR || missing-int(slot.repairCount) <= 0 {
+			continue
+		}
+		if slot.harqTries >= harqRxMaxTries || now.Sub(slot.firstSeenAt) > harqRxMaxAge {
+			continue
+		}
+		var due time.Time
+		if !slot.lastHARQAt.IsZero() {
+			due = slot.lastHARQAt.Add(retryGap)
+		} else if d.highestGroupID > slot.groupID {
+			due = now
+		} else {
+			due = slot.firstSeenAt.Add(harqRxMinDelay)
+		}
+		if due.Sub(slot.firstSeenAt) > harqRxMaxAge {
+			continue
+		}
+		if earliest.IsZero() || due.Before(earliest) {
+			earliest = due
+		}
+	}
+	return earliest, !earliest.IsZero()
+}
+
 // PollHARQNeeds scans active incomplete groups and returns groups needing extra Cauchy repair symbols.
 func (d *FECDecoder) PollHARQNeeds(now time.Time, srtt time.Duration) []harqNeed {
 	d.mu.Lock()

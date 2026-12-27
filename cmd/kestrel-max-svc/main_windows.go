@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/windows/svc"
 
+	"ghostframe/internal/netbind"
 	"ghostframe/internal/tunsvc"
 	"ghostframe/internal/wintun"
 )
@@ -62,6 +63,7 @@ func main() {
 
 	isSvc, err := svc.IsWindowsService()
 	if err == nil && isSvc && !*consoleFlag {
+		netbind.BoostProcessPriority()
 		d := newServiceDaemon()
 		if runErr := svc.Run(tunsvc.ServiceName, &windowsSvcHandler{daemon: d}); runErr != nil {
 			os.Exit(1)
@@ -69,6 +71,7 @@ func main() {
 		return
 	}
 
+	netbind.BoostProcessPriority()
 	d := newServiceDaemon()
 	if err := d.startServer(); err != nil {
 		fmt.Fprintf(os.Stderr, "start pipe server: %v\n", err)

@@ -303,13 +303,16 @@ type RTCSession struct {
 	probeConn net.PacketConn
 	probeHit  chan struct{}
 
-	inboundCh   chan inboundPkt
-	sendKick    chan struct{}
-	udpKick     chan struct{}
-	ackKick     chan struct{}
-	pingWaitMu  sync.Mutex
-	pingWaiters map[int64]chan time.Duration
-	lastPingTs  int64
+	inboundCh         chan inboundPkt
+	sendKick          chan struct{}
+	udpKick           chan struct{}
+	ackKick           chan struct{}
+	timerWake         chan struct{}
+	timerArmedUntilNs atomic.Int64
+	timerWakeups      atomic.Uint64
+	pingWaitMu        sync.Mutex
+	pingWaiters       map[int64]chan time.Duration
+	lastPingTs        int64
 
 	replay              *ReplayWindow
 	rtcpReplay          rtcpReplayWindow
@@ -436,6 +439,7 @@ func newRTCSession(isClient bool, ssrc uint32, clientID [8]byte, host string, re
 		sendKick:         make(chan struct{}, 1),
 		udpKick:          make(chan struct{}, 1),
 		ackKick:          make(chan struct{}, 1),
+		timerWake:        make(chan struct{}, 1),
 		pingWaiters:      make(map[int64]chan time.Duration),
 		replay:           &ReplayWindow{},
 		loss:             NewLossTracker(),
@@ -783,6 +787,7 @@ func (s *RTCSession) waitSessionSendBudget(streamDone *atomic.Bool) error {
 			return ErrSessionClosed
 		default:
 		}
+		s.wakeTimerSoon(time.Now())
 		s.winCond.Wait()
 	}
 	return nil
@@ -908,6 +913,22 @@ func (s *RTCSession) kickSend() {
 	case s.sendKick <- struct{}{}:
 	default:
 	}
+}
+
+const timerActiveWakeSlack = 6 * time.Millisecond
+
+func (s *RTCSession) wakeTimer() {
+	select {
+	case s.timerWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *RTCSession) wakeTimerSoon(now time.Time) {
+	if until := s.timerArmedUntilNs.Load(); until > 0 && until <= now.UnixNano()+int64(timerActiveWakeSlack) {
+		return
+	}
+	s.wakeTimer()
 }
 
 func (s *RTCSession) kickACK() {
@@ -1186,7 +1207,9 @@ func (s *RTCSession) sealAndWriteTo(pc net.PacketConn, raddr net.Addr, plain []b
 			}
 			if s.isClient {
 				s.lastDataTxNs.Store(nowNs)
-				s.unackedTxSinceNs.CompareAndSwap(0, nowNs)
+				if s.unackedTxSinceNs.CompareAndSwap(0, nowNs) {
+					s.wakeTimerSoon(now)
+				}
 			}
 		}
 	}
@@ -1246,7 +1269,12 @@ func (s *RTCSession) flushTxBatch(bw *udpBatchWriter, pc net.PacketConn, raddr n
 		}
 		if hasClientData {
 			s.lastDataTxNs.Store(nowNs)
-			s.unackedTxSinceNs.CompareAndSwap(0, nowNs)
+			if s.unackedTxSinceNs.CompareAndSwap(0, nowNs) {
+				s.wakeTimerSoon(now)
+			}
+		}
+		if sent > 0 {
+			s.wakeTimerSoon(now)
 		}
 	}
 	if sent < len(items) {
@@ -1772,6 +1800,9 @@ func (s *RTCSession) sendLoop() {
 			}
 
 			srcPlain, preParities, postParities := s.fecEnc.WrapPlaintextMulti((*plainPtr)[:], area[:used], lossRate, udpActive, now)
+			if len(postParities) == 0 && len(srcPlain) > FECHeaderLen && srcPlain[5] > 0 {
+				s.wakeTimerSoon(now)
+			}
 			for _, p := range preParities {
 				mPre := s.cc.ConsumeBytes(len(p) + RTPOverhead)
 				appendToBatch(p, PTVideoData, mPre, nil, false, false, now)
@@ -1856,157 +1887,295 @@ func randomRTCPGap() time.Duration {
 	return rtcpMimicMinGap + time.Duration(mrand.Int64N(int64(rtcpMimicMaxGap-rtcpMimicMinGap)))
 }
 
+func (s *RTCSession) needsFastMaint() bool {
+	s.keyMu.Lock()
+	if s.rekeyInFlight {
+		s.keyMu.Unlock()
+		return true
+	}
+	for i := range s.rxSlots {
+		if s.rxSlots[i] != nil && !s.rxSlots[i].graceUntil.IsZero() {
+			s.keyMu.Unlock()
+			return true
+		}
+	}
+	s.keyMu.Unlock()
+
+	s.mu.Lock()
+	hasPending := len(s.pendingStreams) > 0
+	s.mu.Unlock()
+	return hasPending
+}
+
+func (s *RTCSession) nextTimerWait(now, nextKeepalive, nextRTCP, nextMaint, lossNextDue time.Time, srtt time.Duration) time.Duration {
+	const (
+		minWait = 5 * time.Millisecond
+		maxWait = 5 * time.Second
+	)
+	earliest := now.Add(maxWait)
+	consider := func(t time.Time) {
+		if !t.IsZero() && t.Before(earliest) {
+			earliest = t
+		}
+	}
+
+	if due, ok := s.replay.NextDelayedACKAt(); ok {
+		consider(due)
+	}
+
+	flushDelay := fecFlushDelay
+	if s.interactiveUDPActive(now) {
+		flushDelay = fecGameFlushDelay
+	}
+	if due, ok := s.fecEnc.NextFlushAt(flushDelay); ok {
+		consider(due)
+	}
+
+	if !lossNextDue.IsZero() {
+		consider(lossNextDue)
+	}
+
+	if s.harqEnabled.Load() {
+		if due, ok := s.fecDec.NextHARQAt(now, srtt); ok {
+			consider(due)
+		}
+	}
+
+	if s.isClient {
+		if u := s.unackedTxSinceNs.Load(); u > 0 && (s.loss.InFlightBytes() > 0 || s.hasPendingData()) {
+			consider(time.Unix(0, u).Add(4 * time.Second))
+		}
+		consider(nextKeepalive)
+	} else {
+		consider(time.Unix(0, s.lastRecvNs.Load()).Add(sessionIdleTimeout))
+	}
+
+	if blockedSince := s.winBlockedSinceNs.Load(); blockedSince > 0 {
+		curSRTT := srtt
+		if curSRTT <= 0 {
+			curSRTT = time.Duration(s.rttNs.Load())
+		}
+		if curSRTT <= 0 {
+			curSRTT = 100 * time.Millisecond
+		}
+		probeThreshold := 2 * curSRTT
+		if probeThreshold < 250*time.Millisecond {
+			probeThreshold = 250 * time.Millisecond
+		}
+		probeGap := curSRTT
+		if probeGap < 250*time.Millisecond {
+			probeGap = 250 * time.Millisecond
+		}
+		if lastProbe := s.winProbeSentAtNs.Load(); lastProbe > 0 {
+			consider(time.Unix(0, lastProbe).Add(probeGap))
+		} else {
+			consider(time.Unix(0, blockedSince).Add(probeThreshold))
+		}
+	} else if (s.sendBacklogLimited() || s.txStreamBytes.Load() >= s.peerSessMax.Load()) &&
+		s.loss.InFlightBytes() == 0 && s.hasPendingData() {
+		consider(now.Add(250 * time.Millisecond))
+	}
+
+	if !s.legacyV3 {
+		lastAct := s.lastSendNs.Load()
+		if r := s.lastRecvNs.Load(); r > lastAct {
+			lastAct = r
+		}
+		if now.Sub(time.Unix(0, lastAct)) < activeTrafficMaxIdle {
+			consider(nextRTCP)
+		}
+	}
+
+	if s.needsFastMaint() {
+		consider(nextMaint)
+	}
+
+	wait := earliest.Sub(now)
+	if wait < minWait {
+		return minWait
+	}
+	if wait > maxWait {
+		return maxWait
+	}
+	return wait
+}
+
 func (s *RTCSession) timerLoop() {
-	t := time.NewTicker(5 * time.Millisecond)
+	initNow := time.Now()
+	nextKeepalive := initNow.Add(keepaliveMinGap + time.Duration(mrand.Int64N(int64(keepaliveMaxGap-keepaliveMinGap))))
+	nextRTCP := initNow.Add(randomRTCPGap())
+	nextMaint := initNow.Add(250 * time.Millisecond)
+
+	initWait := s.nextTimerWait(initNow, nextKeepalive, nextRTCP, nextMaint, time.Time{}, 0)
+	s.timerArmedUntilNs.Store(initNow.Add(initWait).UnixNano())
+	t := time.NewTimer(initWait)
 	defer t.Stop()
-	nextKeepalive := time.Now().Add(keepaliveMinGap + time.Duration(mrand.Int64N(int64(keepaliveMaxGap-keepaliveMinGap))))
-	nextRTCP := time.Now().Add(randomRTCPGap())
-	nextMaint := time.Now().Add(250 * time.Millisecond)
+
+	resetTimer := func(now time.Time, d time.Duration) {
+		s.timerArmedUntilNs.Store(now.Add(d).UnixNano())
+		if d > timerActiveWakeSlack && (s.loss.InFlightBytes() > 0 || s.replay.HasPendingACK() || s.fecEnc.HasPending()) {
+			d = 5 * time.Millisecond
+			s.timerArmedUntilNs.Store(now.Add(d).UnixNano())
+		}
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+		t.Reset(d)
+	}
 
 	for {
 		select {
 		case <-s.done:
 			return
-		case now := <-t.C:
-			if s.replay.NeedsDelayedACK(now) {
-				s.kickACK()
-			}
+		case <-s.timerWake:
+		case <-t.C:
+		}
+		s.timerWakeups.Add(1)
+		now := time.Now()
+		if s.replay.NeedsDelayedACK(now) {
+			s.kickACK()
+		}
 
-			flushDelay := fecFlushDelay
-			minGroup := 2
-			if s.interactiveUDPActive(now) {
-				flushDelay = fecGameFlushDelay
-				minGroup = 1
+		flushDelay := fecFlushDelay
+		minGroup := 2
+		if s.interactiveUDPActive(now) {
+			flushDelay = fecGameFlushDelay
+			minGroup = 1
+		}
+		if parities, ok := s.fecEnc.FlushIfDueMulti(now, flushDelay, minGroup); ok {
+			for i, p := range parities {
+				_, _, _ = s.sealAndWrite(p, PTVideoData, i == len(parities)-1)
 			}
-			if parities, ok := s.fecEnc.FlushIfDueMulti(now, flushDelay, minGroup); ok {
-				for i, p := range parities {
-					_, _, _ = s.sealAndWrite(p, PTVideoData, i == len(parities)-1)
-				}
-			}
+		}
 
-			lostFrames, ptoCount, lossRate, srtt, minRTT := s.loss.PollTimeouts(now)
-			if len(lostFrames) > 0 {
-				s.appendLostFrames(lostFrames)
-				owdQ, hasOWD := s.loss.OWDQueue()
-				s.cc.OnFeedbackOWD(0, lossRate, srtt, minRTT, owdQ, hasOWD, ptoCount, now)
-				s.kickSend()
-			}
+		lostFrames, ptoCount, lossRate, srtt, minRTT, lossNextDue := s.loss.PollTimeoutsWithNext(now)
+		if len(lostFrames) > 0 {
+			s.appendLostFrames(lostFrames)
+			owdQ, hasOWD := s.loss.OWDQueue()
+			s.cc.OnFeedbackOWD(0, lossRate, srtt, minRTT, owdQ, hasOWD, ptoCount, now)
+			s.kickSend()
+		}
 
-			if s.harqEnabled.Load() {
-				if needs := s.fecDec.PollHARQNeeds(now, srtt); len(needs) > 0 {
-					s.enqueueCtrlFrame(encodeFrameHARQReq(needs))
-				}
+		if s.harqEnabled.Load() {
+			if needs := s.fecDec.PollHARQNeeds(now, srtt); len(needs) > 0 {
+				s.enqueueCtrlFrame(encodeFrameHARQReq(needs))
 			}
-			if ptoCount >= 6 && now.Sub(time.Unix(0, s.lastRecvNs.Load())) >= 10*time.Second {
-				s.fail(errors.New("gftrtc: peer unresponsive"))
-				return
-			}
-			// Dead-session watchdog: only trigger when outbound bytes are genuinely in-flight or queued
-			// and zero valid packets arrived from peer for >= 4s.
-			if s.isClient {
-				if u := s.unackedTxSinceNs.Load(); u > 0 {
-					if s.loss.InFlightBytes() > 0 || s.hasPendingData() {
-						lastR := time.Unix(0, s.lastRecvNs.Load())
-						if now.Sub(time.Unix(0, u)) >= 4*time.Second && now.Sub(lastR) >= 4*time.Second {
-							s.fail(errors.New("gftrtc: dead-session watchdog (tx >4s with zero rx)"))
-							return
-						}
-					} else {
-						s.unackedTxSinceNs.Store(0)
-					}
-				}
-			}
-
-			// Session flow-control anti-deadlock patrol: send idempotent DATA_BLOCKED (or Ping fallback)
-			// after max(2*SRTT, 250ms) and keep alive while valid RX packets are still arriving.
-			if (s.sendBacklogLimited() || s.txStreamBytes.Load() >= s.peerSessMax.Load()) &&
-				s.loss.InFlightBytes() == 0 && s.hasPendingData() {
-				nowNs := now.UnixNano()
-				s.winBlockedSinceNs.CompareAndSwap(0, nowNs)
-				blockedSince := s.winBlockedSinceNs.Load()
-				if blockedSince > 0 {
-					blockedDur := now.Sub(time.Unix(0, blockedSince))
-					curSRTT := srtt
-					if curSRTT <= 0 {
-						curSRTT = time.Duration(s.rttNs.Load())
-					}
-					if curSRTT <= 0 {
-						curSRTT = 100 * time.Millisecond
-					}
-					probeThreshold := 2 * curSRTT
-					if probeThreshold < 250*time.Millisecond {
-						probeThreshold = 250 * time.Millisecond
-					}
-					probeGap := curSRTT
-					if probeGap < 250*time.Millisecond {
-						probeGap = 250 * time.Millisecond
-					}
-					if blockedDur >= probeThreshold {
-						lastProbe := s.winProbeSentAtNs.Load()
-						if lastProbe == 0 || now.Sub(time.Unix(0, lastProbe)) >= probeGap {
-							s.winProbeSentAtNs.Store(nowNs)
-							if s.flowAcctV2.Load() {
-								s.enqueueCtrlFrame(encodeFrameDataBlocked(uint64(s.txStreamBytes.Load())))
-							} else {
-								s.enqueueCtrlFrame(encodeFramePingPong(FramePing, nowNs))
-							}
-						}
-					}
-					if s.isClient && blockedDur >= 5*time.Second && now.Sub(time.Unix(0, s.lastRecvNs.Load())) >= 10*time.Second {
-						s.fail(errors.New("gftrtc: session flow-control window stalled"))
+		}
+		if ptoCount >= 6 && now.Sub(time.Unix(0, s.lastRecvNs.Load())) >= 10*time.Second {
+			s.fail(errors.New("gftrtc: peer unresponsive"))
+			return
+		}
+		// Dead-session watchdog: only trigger when outbound bytes are genuinely in-flight or queued
+		// and zero valid packets arrived from peer for >= 4s.
+		if s.isClient {
+			if u := s.unackedTxSinceNs.Load(); u > 0 {
+				if s.loss.InFlightBytes() > 0 || s.hasPendingData() {
+					lastR := time.Unix(0, s.lastRecvNs.Load())
+					if now.Sub(time.Unix(0, u)) >= 4*time.Second && now.Sub(lastR) >= 4*time.Second {
+						s.fail(errors.New("gftrtc: dead-session watchdog (tx >4s with zero rx)"))
 						return
 					}
-				}
-			} else {
-				s.winBlockedSinceNs.Store(0)
-			}
-
-			// Rekey maintenance, orphan pending stream cleanup (15s TTL), 30s grace key shredding, and RTCP-Mux mimic scheduling.
-			if now.After(nextMaint) {
-				nextMaint = now.Add(250 * time.Millisecond)
-				s.maintainKeys(now)
-				s.sweepOrphanPendingStreams(now)
-			}
-			if now.After(nextRTCP) {
-				nextRTCP = now.Add(randomRTCPGap())
-				if !s.legacyV3 {
-					lastAct := s.lastSendNs.Load()
-					if r := s.lastRecvNs.Load(); r > lastAct {
-						lastAct = r
-					}
-					if now.Sub(time.Unix(0, lastAct)) < activeTrafficMaxIdle {
-						s.sendRTCPMimicPacket()
-					}
-				}
-			}
-
-			// Server idle timeout cleanup
-			if !s.isClient {
-				lastR := time.Unix(0, s.lastRecvNs.Load())
-				if now.Sub(lastR) > sessionIdleTimeout {
-					s.fail(errors.New("gftrtc: session idle timeout"))
-					return
-				}
-			} else if now.After(nextKeepalive) {
-				if IsLowMemMode() {
-					recentTraffic := s.streamCount.Load() > 0 ||
-						now.Sub(time.Unix(0, s.lastDataTxNs.Load())) <= 120*time.Second ||
-						now.Sub(time.Unix(0, s.lastRecvNs.Load())) <= 120*time.Second
-					if recentTraffic {
-						nextKeepalive = now.Add(15 * time.Second)
-						if now.Sub(time.Unix(0, s.lastRecvNs.Load())) >= 15*time.Second {
-							s.enqueueCtrlFrame(encodeFramePingPong(FramePing, now.UnixNano()))
-						}
-						continue
-					}
-				}
-				nextKeepalive = now.Add(keepaliveMinGap + time.Duration(mrand.Int64N(int64(keepaliveMaxGap-keepaliveMinGap))))
-				lastSend := time.Unix(0, s.lastSendNs.Load())
-				if now.Sub(lastSend) >= keepaliveMinGap {
-					_ = s.writeWirePacket(BuildSTUNIndication())
+				} else {
+					s.unackedTxSinceNs.Store(0)
 				}
 			}
 		}
+
+		// Session flow-control anti-deadlock patrol: send idempotent DATA_BLOCKED (or Ping fallback)
+		// after max(2*SRTT, 250ms) and keep alive while valid RX packets are still arriving.
+		if (s.sendBacklogLimited() || s.txStreamBytes.Load() >= s.peerSessMax.Load()) &&
+			s.loss.InFlightBytes() == 0 && s.hasPendingData() {
+			nowNs := now.UnixNano()
+			s.winBlockedSinceNs.CompareAndSwap(0, nowNs)
+			blockedSince := s.winBlockedSinceNs.Load()
+			if blockedSince > 0 {
+				blockedDur := now.Sub(time.Unix(0, blockedSince))
+				curSRTT := srtt
+				if curSRTT <= 0 {
+					curSRTT = time.Duration(s.rttNs.Load())
+				}
+				if curSRTT <= 0 {
+					curSRTT = 100 * time.Millisecond
+				}
+				probeThreshold := 2 * curSRTT
+				if probeThreshold < 250*time.Millisecond {
+					probeThreshold = 250 * time.Millisecond
+				}
+				probeGap := curSRTT
+				if probeGap < 250*time.Millisecond {
+					probeGap = 250 * time.Millisecond
+				}
+				if blockedDur >= probeThreshold {
+					lastProbe := s.winProbeSentAtNs.Load()
+					if lastProbe == 0 || now.Sub(time.Unix(0, lastProbe)) >= probeGap {
+						s.winProbeSentAtNs.Store(nowNs)
+						if s.flowAcctV2.Load() {
+							s.enqueueCtrlFrame(encodeFrameDataBlocked(uint64(s.txStreamBytes.Load())))
+						} else {
+							s.enqueueCtrlFrame(encodeFramePingPong(FramePing, nowNs))
+						}
+					}
+				}
+				if s.isClient && blockedDur >= 5*time.Second && now.Sub(time.Unix(0, s.lastRecvNs.Load())) >= 10*time.Second {
+					s.fail(errors.New("gftrtc: session flow-control window stalled"))
+					return
+				}
+			}
+		} else {
+			s.winBlockedSinceNs.Store(0)
+		}
+
+		// Rekey maintenance, orphan pending stream cleanup (15s TTL), 30s grace key shredding, and RTCP-Mux mimic scheduling.
+		if now.After(nextMaint) {
+			nextMaint = now.Add(250 * time.Millisecond)
+			s.maintainKeys(now)
+			s.sweepOrphanPendingStreams(now)
+		}
+		if now.After(nextRTCP) {
+			nextRTCP = now.Add(randomRTCPGap())
+			if !s.legacyV3 {
+				lastAct := s.lastSendNs.Load()
+				if r := s.lastRecvNs.Load(); r > lastAct {
+					lastAct = r
+				}
+				if now.Sub(time.Unix(0, lastAct)) < activeTrafficMaxIdle {
+					s.sendRTCPMimicPacket()
+				}
+			}
+		}
+
+		// Server idle timeout cleanup
+		if !s.isClient {
+			lastR := time.Unix(0, s.lastRecvNs.Load())
+			if now.Sub(lastR) > sessionIdleTimeout {
+				s.fail(errors.New("gftrtc: session idle timeout"))
+				return
+			}
+		} else if now.After(nextKeepalive) {
+			if IsLowMemMode() {
+				recentTraffic := s.streamCount.Load() > 0 ||
+					now.Sub(time.Unix(0, s.lastDataTxNs.Load())) <= 120*time.Second ||
+					now.Sub(time.Unix(0, s.lastRecvNs.Load())) <= 120*time.Second
+				if recentTraffic {
+					nextKeepalive = now.Add(15 * time.Second)
+					if now.Sub(time.Unix(0, s.lastRecvNs.Load())) >= 15*time.Second {
+						s.enqueueCtrlFrame(encodeFramePingPong(FramePing, now.UnixNano()))
+					}
+					resetTimer(now, s.nextTimerWait(now, nextKeepalive, nextRTCP, nextMaint, lossNextDue, srtt))
+					continue
+				}
+			}
+			nextKeepalive = now.Add(keepaliveMinGap + time.Duration(mrand.Int64N(int64(keepaliveMaxGap-keepaliveMinGap))))
+			lastSend := time.Unix(0, s.lastSendNs.Load())
+			if now.Sub(lastSend) >= keepaliveMinGap {
+				_ = s.writeWirePacket(BuildSTUNIndication())
+			}
+		}
+
+		resetTimer(now, s.nextTimerWait(now, nextKeepalive, nextRTCP, nextMaint, lossNextDue, srtt))
 	}
 }
 
@@ -2209,6 +2378,11 @@ func (s *RTCSession) handleInboundPacket(pkt inboundPkt, dst []byte) {
 
 	if s.replay.Commit(pktNum, ackEliciting, pkt.at) {
 		s.kickACK()
+	} else if ackEliciting {
+		s.wakeTimerSoon(pkt.at)
+	}
+	if s.harqEnabled.Load() && fecCount > 0 {
+		s.wakeTimerSoon(pkt.at)
 	}
 
 	if s.loss.InFlightBytes() == 0 {
@@ -2508,6 +2682,9 @@ func (s *RTCSession) dispatchFramesFrom(b []byte, now time.Time, fromAddr net.Ad
 				s.appendLostFrames(sr.LostFrames)
 				s.kickSend()
 			}
+			if s.loss.InFlightBytes() > 0 || s.hasPendingData() {
+				s.wakeTimerSoon(now)
+			}
 
 		case FrameSACKOWD:
 			if off+21 > len(b) {
@@ -2545,6 +2722,9 @@ func (s *RTCSession) dispatchFramesFrom(b []byte, now time.Time, fromAddr net.Ad
 			if len(sr.LostFrames) > 0 {
 				s.appendLostFrames(sr.LostFrames)
 				s.kickSend()
+			}
+			if s.loss.InFlightBytes() > 0 || s.hasPendingData() {
+				s.wakeTimerSoon(now)
 			}
 
 		case FrameUDPDatagram:

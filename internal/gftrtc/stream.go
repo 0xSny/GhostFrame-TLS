@@ -258,6 +258,7 @@ type RTCStream struct {
 	finSeq           uint32
 	rEOF             bool
 	finalReconciled  bool
+	readyReconciled  bool
 	curWinBytes      int
 	consumedBytes    int
 	winConsumed      int
@@ -273,6 +274,7 @@ type RTCStream struct {
 	sendBuf      []byte
 	sendBufOff   int
 	finQueued    bool
+	rstQueued    bool
 	wClosed      bool
 	resetSent    bool
 	aborted      error
@@ -329,7 +331,7 @@ func (s *RTCStream) refreshSessBudget(remSessWin int64, activeStreams int) {
 	if newLimit := s.txWireBytes + add; newLimit > s.sessWinLimit {
 		s.sessWinLimit = newLimit
 	}
-	hasPending = s.aborted == nil && (s.sendBufLenLocked() > 0 || s.finQueued)
+	hasPending = s.aborted == nil && (s.sendBufLenLocked() > 0 || s.finQueued || s.rstQueued)
 	s.wcond.Broadcast()
 	s.mu.Unlock()
 	if hasPending && s.sess != nil {
@@ -526,7 +528,7 @@ func (s *RTCStream) deliverFIN(finalSeq uint32) {
 }
 
 func (s *RTCStream) deliverRST() {
-	s.abort(ErrStreamReset, false)
+	s.abortWithOptions(ErrStreamReset, false, true)
 }
 
 func (s *RTCStream) deliverRSTFinal(finalWireBytes uint64) {
@@ -547,15 +549,18 @@ func (s *RTCStream) deliverRSTFinal(finalWireBytes uint64) {
 	s.sendBuf = nil
 	s.sendBufOff = 0
 	s.finQueued = false
+	s.rstQueued = false
 	ownFinalWire := s.txWireBytes
 	needPrune := !s.resetSent && (ownFinalWire > 0 || !wasWClosed)
 	if needPrune {
 		s.resetSent = true
 	}
 	baseSeq, extraSeqs := s.collectAccountedSeqsLocked()
-	unread := (len(s.readyBuf) - s.readyOff) + s.reorderBytes
-	s.readyBuf = nil
-	s.readyOff = 0
+	unread := s.reorderBytes
+	if !s.readyReconciled {
+		unread += len(s.readyBuf) - s.readyOff
+		s.readyReconciled = true
+	}
 	s.reorderBuf = nil
 	s.reorderBytes = 0
 
@@ -608,7 +613,7 @@ func (s *RTCStream) updatePeerMaxSeq(maxAllowed uint32) {
 		}
 	}
 	if bumped {
-		hasPending = s.aborted == nil && (s.sendBufLenLocked() > 0 || s.finQueued)
+		hasPending = s.aborted == nil && (s.sendBufLenLocked() > 0 || s.finQueued || s.rstQueued)
 		s.wcond.Broadcast()
 	}
 	s.mu.Unlock()
@@ -622,6 +627,10 @@ func (s *RTCStream) updatePeerMaxSeq(maxAllowed uint32) {
 }
 
 func (s *RTCStream) abort(err error, sendRST bool) {
+	s.abortWithOptions(err, sendRST, false)
+}
+
+func (s *RTCStream) abortWithOptions(err error, sendRST, preserveReady bool) {
 	if err == nil {
 		err = ErrStreamClosed
 	}
@@ -634,15 +643,24 @@ func (s *RTCStream) abort(err error, sendRST bool) {
 	s.sendBuf = nil
 	s.sendBufOff = 0
 	s.finQueued = false
+	s.rstQueued = false
 	emitRST := sendRST && !s.resetSent
 	if emitRST {
 		s.resetSent = true
 	}
 	finalWire := s.txWireBytes
 	baseSeq, extraSeqs := s.collectAccountedSeqsLocked()
-	unread := (len(s.readyBuf) - s.readyOff) + s.reorderBytes
-	s.readyBuf = nil
-	s.readyOff = 0
+	unread := s.reorderBytes
+	if !s.readyReconciled {
+		unread += len(s.readyBuf) - s.readyOff
+		if preserveReady {
+			s.readyReconciled = true
+		}
+	}
+	if !preserveReady {
+		s.readyBuf = nil
+		s.readyOff = 0
+	}
 	s.reorderBuf = nil
 	s.reorderBytes = 0
 	if unread > 0 {
@@ -676,6 +694,16 @@ func (s *RTCStream) abort(err error, sendRST bool) {
 	s.sess.removeStreamFromMaps(s.id)
 }
 
+// WaitRead blocks without holding a copy buffer until Read can make progress.
+func (s *RTCStream) WaitRead() bool {
+	s.mu.Lock()
+	for s.readyOff >= len(s.readyBuf) && s.aborted == nil && !s.rEOF {
+		s.rcond.Wait()
+	}
+	s.mu.Unlock()
+	return true
+}
+
 // Read reads contiguous in-order stream bytes.
 func (s *RTCStream) Read(p []byte) (int, error) {
 	if len(p) == 0 {
@@ -704,6 +732,11 @@ func (s *RTCStream) Read(p []byte) (int, error) {
 			s.readyBuf = s.readyBuf[:0]
 		}
 		s.readyOff = 0
+	}
+
+	if s.readyReconciled {
+		s.mu.Unlock()
+		return n, nil
 	}
 
 	s.consumedBytes += n
@@ -869,7 +902,7 @@ func (s *RTCStream) popSendFrame(maxLen int, allowData bool) (frame []byte, data
 		if !hasBudget && rem > 0 {
 			s.sess.sessStarvePaused.Store(true)
 		}
-		more = (rem > 0 && s.nextSendSeq < s.peerMaxSeq && hasBudget) || (rem == 0 && s.finQueued)
+		more = (rem > 0 && s.nextSendSeq < s.peerMaxSeq && hasBudget) || (rem == 0 && (s.finQueued || s.rstQueued))
 		return fr, n, seq < 6, more, true
 	}
 	if s.finQueued {
@@ -883,7 +916,41 @@ func (s *RTCStream) popSendFrame(maxLen int, allowData bool) (frame []byte, data
 		}
 		return fin, 0, false, false, true
 	}
+	if s.rstQueued {
+		var rst []byte
+		if s.sess.flowAcctV2.Load() {
+			rst = encodeFrameStreamRSTFinal(s.id, s.txWireBytes)
+		} else {
+			rst = encodeFrameStreamRST(s.id)
+		}
+		if len(rst) > maxLen {
+			return nil, 0, false, true, false
+		}
+		s.rstQueued = false
+		s.resetSent = true
+		if s.closed.Load() && s.rEOF {
+			s.sess.removeStreamFromMaps(s.id)
+		}
+		return rst, 0, false, false, true
+	}
 	return nil, 0, false, false, false
+}
+
+// Cut schedules an RST (or RSTFinal) strictly after any previously buffered outgoing bytes.
+func (s *RTCStream) Cut() error {
+	s.writeDone.Store(true)
+	s.sess.winCond.Broadcast()
+	s.mu.Lock()
+	if s.aborted != nil || s.wClosed || s.resetSent {
+		s.mu.Unlock()
+		return nil
+	}
+	s.wClosed = true
+	s.rstQueued = true
+	s.wcond.Broadcast()
+	s.mu.Unlock()
+	s.sess.markStreamSendable(s)
+	return nil
 }
 
 // CloseWrite half-closes outgoing writes and schedules FrameStreamFIN after all pending chunks.
@@ -919,6 +986,7 @@ func (s *RTCStream) Close() error {
 		hadEOF := s.rEOF
 		wasWClosed := s.wClosed
 		alreadyAborted := s.aborted != nil
+		cutQueued := s.rstQueued
 		discardQueued := 0
 		if !s.wClosed {
 			s.wClosed = true
@@ -926,7 +994,10 @@ func (s *RTCStream) Close() error {
 		}
 		if !alreadyAborted {
 			baseSeq, extraSeqs = s.collectAccountedSeqsLocked()
-			unread = (len(s.readyBuf) - s.readyOff) + s.reorderBytes
+			unread = s.reorderBytes
+			if !s.readyReconciled {
+				unread += len(s.readyBuf) - s.readyOff
+			}
 			s.readyBuf = nil
 			s.readyOff = 0
 			s.reorderBuf = nil
@@ -936,7 +1007,7 @@ func (s *RTCStream) Close() error {
 			}
 			if !hadEOF {
 				s.rEOF = true
-				if !wasWClosed && !s.resetSent {
+				if !wasWClosed && !s.resetSent && !cutQueued {
 					sendRST = true
 					s.resetSent = true
 					discardQueued = s.sendBufLenLocked()
@@ -949,11 +1020,13 @@ func (s *RTCStream) Close() error {
 			}
 		} else {
 			baseSeq = s.nextReadSeq
+			s.readyBuf = nil
+			s.readyOff = 0
 		}
 		finalWire = s.txWireBytes
 		rxAcc = s.rxAccountedBytes
 		reconciled = s.finalReconciled
-		keepForWin = !sendRST && !alreadyAborted && (s.sendBufLenLocked() > 0 || s.finQueued)
+		keepForWin = !sendRST && !alreadyAborted && (s.sendBufLenLocked() > 0 || s.finQueued || s.rstQueued)
 		s.sess.closedIDs.addWithAcct(s.id, baseSeq, extraSeqs, rxAcc, reconciled)
 		s.rcond.Broadcast()
 		s.wcond.Broadcast()

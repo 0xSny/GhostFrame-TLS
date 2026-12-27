@@ -101,7 +101,9 @@ func main() {
 			logger.Printf("[ksl] detected public IP change: %s -> %s (updated server.json)", oldHost, newHost)
 		}
 		if os.Getenv("GOMEMLIMIT") == "" {
-			debug.SetMemoryLimit(int64(c.EffectiveMaxMemoryMB()) << 20)
+			memMB := c.EffectiveMaxMemoryMB()
+			debug.SetMemoryLimit(int64(memMB) << 20)
+			logger.Printf("[ksl] memory limit: %d MiB", memMB)
 		}
 		s, err := server.New(c, logger)
 		if err != nil {

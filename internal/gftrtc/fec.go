@@ -193,6 +193,27 @@ func (e *FECEncoder) WrapPlaintextMulti(dst []byte, frameArea []byte, lossRate f
 	return out, preParities, postParities
 }
 
+// HasPending reports whether the encoder holds an un-flushed partial FEC group.
+func (e *FECEncoder) HasPending() bool {
+	e.mu.Lock()
+	ok := e.count > 0
+	e.mu.Unlock()
+	return ok
+}
+
+// NextFlushAt returns the timestamp when the pending un-flushed FEC group becomes due.
+func (e *FECEncoder) NextFlushAt(delay time.Duration) (time.Time, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.count == 0 {
+		return time.Time{}, false
+	}
+	if delay <= 0 {
+		delay = fecFlushDelay
+	}
+	return e.firstAt.Add(delay), true
+}
+
 // FlushIfDue seals and returns a shortened parity packet if the oldest un-flushed source packet
 // is at least 8ms old, avoiding tail-packet delay on interactive/sparse traffic.
 func (e *FECEncoder) FlushIfDue(now time.Time) ([]byte, bool) {

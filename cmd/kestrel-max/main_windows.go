@@ -147,6 +147,7 @@ func main() {
 	lowMem := flag.Bool("low-mem", false, "enable low-memory mode (4MB stream windows)")
 	flag.Parse()
 
+	netbind.BoostProcessPriority()
 	wininstall.CleanupStaleUpdateArtifacts()
 
 	if *noSysProxy {

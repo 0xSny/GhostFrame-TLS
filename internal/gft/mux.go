@@ -91,16 +91,16 @@ type txFrame struct {
 
 // Session multiplexes TCP streams and UDP associations over one post-knock connection.
 type Session struct {
-	conn     net.Conn
-	isClient bool
-	params   *ParamStore
-	onParam  func(Params)
-	onPing   func(rtt time.Duration)
-	handler  ConnectHandler
-	udpH     UDPHandler
-	udpClose UDPCloseHandler
-	bondH    BondHandler
-	onBondCap func()
+	conn          net.Conn
+	isClient      bool
+	params        *ParamStore
+	onParam       func(Params)
+	onPing        func(rtt time.Duration)
+	handler       ConnectHandler
+	udpH          UDPHandler
+	udpClose      UDPCloseHandler
+	bondH         BondHandler
+	onBondCap     func()
 	bondSupported atomic.Bool
 	draining      atomic.Bool
 
@@ -202,10 +202,10 @@ func (s *Session) SetBondHandler(h BondHandler) {
 	s.bondH = h
 	s.mu.Unlock()
 }
-func (s *Session) SupportsBond() bool              { return s.bondSupported.Load() }
-func (s *Session) PendingWriteBytes() int64        { return s.pendingWriteBytes.Load() }
-func (s *Session) LastRTTMs() int64                { return s.lastRTTMs.Load() }
-func (s *Session) SetLastRTTMs(ms int64)           { s.lastRTTMs.Store(ms) }
+func (s *Session) SupportsBond() bool       { return s.bondSupported.Load() }
+func (s *Session) PendingWriteBytes() int64 { return s.pendingWriteBytes.Load() }
+func (s *Session) LastRTTMs() int64         { return s.lastRTTMs.Load() }
+func (s *Session) SetLastRTTMs(ms int64)    { s.lastRTTMs.Store(ms) }
 func (s *Session) WriteStallMs() int64 {
 	st := s.writeStartNs.Load()
 	if st == 0 {
@@ -334,8 +334,6 @@ func isPriorityControlFrame(cmd, flags byte, plen int) bool {
 	switch cmd {
 	case CmdPing, CmdWindow, CmdBondWindow, CmdBondNack, CmdBondOpen, CmdBondClose, CmdBondCap, CmdParam, CmdUDPClose, CmdConnect:
 		return true
-	case CmdClose:
-		return flags == CloseRST
 	case CmdUDPDatagram:
 		return plen <= 512
 	default:
@@ -1142,6 +1140,16 @@ func (st *Stream) abort(err error) {
 	st.mu.Unlock()
 }
 
+// WaitRead blocks without holding a copy buffer until Read can make progress.
+func (st *Stream) WaitRead() bool {
+	st.mu.Lock()
+	for st.rpos >= len(st.rbuf) && st.aborted == nil && !st.rEOF {
+		st.rcond.Wait()
+	}
+	st.mu.Unlock()
+	return true
+}
+
 // Read implements io.Reader; returns io.EOF after the peer closes its write side.
 func (st *Stream) Read(p []byte) (int, error) {
 	if len(p) == 0 {
@@ -1242,6 +1250,24 @@ func (st *Stream) Write(p []byte) (int, error) {
 		p = p[n:]
 	}
 	return total, nil
+}
+
+// Cut aborts the outgoing side with CloseRST after any previously queued CmdData frames.
+func (st *Stream) Cut() error {
+	st.mu.Lock()
+	if st.wClosed {
+		st.mu.Unlock()
+		return nil
+	}
+	st.wClosed = true
+	st.wcond.Broadcast()
+	done := st.rEOF
+	st.mu.Unlock()
+	err := st.s.writeFrame(CmdClose, CloseRST, st.id, nil, 0)
+	if done {
+		st.s.removeStream(st.id)
+	}
+	return err
 }
 
 // CloseWrite signals EOF on the outgoing side of the sub-stream (CloseFIN).

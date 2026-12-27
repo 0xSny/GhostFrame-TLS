@@ -62,12 +62,16 @@ type Config struct {
 	StateDir         string      `json:"state_dir"`
 }
 
-// EffectiveMaxMemoryMB returns the configured MiB ceiling or default 512 MiB.
+// EffectiveMaxMemoryMB returns the configured MiB ceiling, or 75% of the detected
+// host/cgroup memory limit on Linux, falling back to 512 MiB.
 func (c *Config) EffectiveMaxMemoryMB() int {
 	if c != nil && c.MaxMemoryMB > 0 {
 		return c.MaxMemoryMB
 	}
-	return 512
+	if autoMB := detectSystemMemoryLimitMB(); autoMB > 0 {
+		return autoMB
+	}
+	return defaultFallbackMaxMemoryMB
 }
 
 // IsRTCDisabled reports whether Kestrel-RTC UDP transport is disabled in server config.

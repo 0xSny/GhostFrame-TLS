@@ -236,6 +236,27 @@ func (w *ReplayWindow) NeedsDelayedACK(now time.Time) bool {
 	return w.unackedCount >= w.ackThresholdLocked() || now.Sub(w.oldestUnacked) >= ackDelayMax
 }
 
+// HasPendingACK reports whether a delayed ACK is currently waiting to be sent.
+func (w *ReplayWindow) HasPendingACK() bool {
+	w.mu.Lock()
+	ok := w.ackPending && w.init
+	w.mu.Unlock()
+	return ok
+}
+
+// NextDelayedACKAt returns the earliest timestamp when a pending delayed ACK becomes due.
+func (w *ReplayWindow) NextDelayedACKAt() (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.ackPending || !w.init {
+		return time.Time{}, false
+	}
+	if w.unackedCount >= w.ackThresholdLocked() {
+		return w.oldestUnacked, true
+	}
+	return w.oldestUnacked.Add(ackDelayMax), true
+}
+
 // BuildSACK builds up to 32 (Gap, Len) blocks describing received packets in the window.
 func (w *ReplayWindow) BuildSACK(now time.Time) (largest uint64, ackDelayUs uint32, blocks []SACKBlock, ok bool) {
 	largest, ackDelayUs, _, blocks, ok = w.BuildSACKWithTS(now, time.Time{})
@@ -946,72 +967,93 @@ func (lt *LossTracker) OnSACKWithOWD(largestAcked uint64, ackDelayUs uint32, rec
 	return res
 }
 
+func (lt *LossTracker) timeoutThresholdsLocked(now time.Time) (minRTT, rackThresh, rto, originAgeLimit time.Duration) {
+	minRTT = lt.srtt
+	pPeriod := now.UnixNano() / int64(minRTTWindowDur)
+	cutoff := pPeriod - 2
+	for i := range lt.minRTTBuckets {
+		if lt.minRTTBuckets[i].period >= cutoff && lt.minRTTBuckets[i].minVal > 0 {
+			if lt.minRTTBuckets[i].minVal < minRTT {
+				minRTT = lt.minRTTBuckets[i].minVal
+			}
+		}
+	}
+
+	rackThresh = (lt.srtt * 5) / 4
+	if minAlt := minRTT + 15*time.Millisecond; minAlt > rackThresh {
+		rackThresh = minAlt
+	}
+
+	varVar := 4 * lt.rttVar
+	if varVar < 20*time.Millisecond {
+		varVar = 20 * time.Millisecond
+	}
+	baseRTO := lt.srtt + varVar
+	if !lt.hasAck {
+		if baseRTO < 500*time.Millisecond {
+			baseRTO = 500 * time.Millisecond
+		}
+	} else if baseRTO < 180*time.Millisecond {
+		baseRTO = 180 * time.Millisecond
+	}
+	if baseRTO > 2*time.Second {
+		baseRTO = 2 * time.Second
+	}
+	shift := lt.ptoBackoff
+	if shift > 3 {
+		shift = 3
+	}
+	rto = baseRTO << shift
+	if rto > 4*time.Second {
+		rto = 4 * time.Second
+	}
+
+	originAgeLimit = lt.srtt
+	if originAgeLimit < 500*time.Millisecond {
+		originAgeLimit = 500 * time.Millisecond
+	}
+	originAgeLimit *= 2
+	return minRTT, rackThresh, rto, originAgeLimit
+}
+
 // PollTimeouts inspects in-flight packets for RACK/RTO expiration and returns reliable frames
 // requiring immediate retransmission under fresh PacketNumbers.
 func (lt *LossTracker) PollTimeouts(now time.Time) (lostFrames []ReliableFrame, ptoCount int, lossRate float64, srtt, minRTT time.Duration) {
+	lostFrames, ptoCount, lossRate, srtt, minRTT, _ = lt.PollTimeoutsWithNext(now)
+	return lostFrames, ptoCount, lossRate, srtt, minRTT
+}
+
+// PollTimeoutsWithNext inspects in-flight and retired packets once under lt.mu, returning both
+// expired frames and the earliest upcoming timeout deadline for remaining packets.
+func (lt *LossTracker) PollTimeoutsWithNext(now time.Time) (lostFrames []ReliableFrame, ptoCount int, lossRate float64, srtt, minRTT time.Duration, nextDue time.Time) {
 	var anomalyCB func()
 	var triggered bool
-	lostFrames, ptoCount, lossRate, srtt, minRTT = func() ([]ReliableFrame, int, float64, time.Duration, time.Duration) {
+	lostFrames, ptoCount, lossRate, srtt, minRTT, nextDue = func() ([]ReliableFrame, int, float64, time.Duration, time.Duration, time.Time) {
 		lt.mu.Lock()
 		defer lt.mu.Unlock()
 
 		var lf []ReliableFrame
-		mr := lt.srtt
-		pPeriod := now.UnixNano() / int64(minRTTWindowDur)
-		cutoff := pPeriod - 2
-		for i := range lt.minRTTBuckets {
-			if lt.minRTTBuckets[i].period >= cutoff && lt.minRTTBuckets[i].minVal > 0 {
-				if lt.minRTTBuckets[i].minVal < mr {
-					mr = lt.minRTTBuckets[i].minVal
-				}
+		mr, rackThresh, rto, originAgeLimit := lt.timeoutThresholdsLocked(now)
+		var earliest time.Time
+		considerDue := func(t time.Time) {
+			if earliest.IsZero() || t.Before(earliest) {
+				earliest = t
 			}
 		}
-
-		rackThresh := (lt.srtt * 5) / 4
-		if minAlt := mr + 15*time.Millisecond; minAlt > rackThresh {
-			rackThresh = minAlt
-		}
-
-		varVar := 4 * lt.rttVar
-		if varVar < 20*time.Millisecond {
-			varVar = 20 * time.Millisecond
-		}
-		baseRTO := lt.srtt + varVar
-		if !lt.hasAck {
-			if baseRTO < 500*time.Millisecond {
-				baseRTO = 500 * time.Millisecond
-			}
-		} else if baseRTO < 180*time.Millisecond {
-			baseRTO = 180 * time.Millisecond
-		}
-		if baseRTO > 2*time.Second {
-			baseRTO = 2 * time.Second
-		}
-		shift := lt.ptoBackoff
-		if shift > 3 {
-			shift = 3
-		}
-		rto := baseRTO << shift
-		if rto > 4*time.Second {
-			rto = 4 * time.Second
-		}
-
-		originAgeLimit := lt.srtt
-		if originAgeLimit < 500*time.Millisecond {
-			originAgeLimit = 500 * time.Millisecond
-		}
-		originAgeLimit *= 2
 
 		var lostCount uint32
 		var hitPTO bool
 		if len(lt.retired) > 0 {
 			for pn, p := range lt.retired {
-				if now.Sub(p.retiredAt) >= originAgeLimit {
+				due := p.retiredAt.Add(originAgeLimit)
+				if !now.Before(due) {
 					delete(lt.retired, pn)
 					lostCount++
 					if lt.hasAck && lt.sizeAnomaly != nil {
 						lt.sizeAnomaly.ObserveLost(p.wireBytes)
 					}
+				} else {
+					considerDue(due)
 				}
 			}
 		}
@@ -1053,6 +1095,7 @@ func (lt *LossTracker) PollTimeouts(now time.Time) (lostFrames []ReliableFrame, 
 					p.pendingOrig = pending
 					p.frames = nil
 					lt.retired[pn] = p
+					considerDue(now.Add(originAgeLimit))
 				} else {
 					// Pure unreliable UDP packet expired: reclaim credit and record loss without inflating PTO backoff.
 					lostCount++
@@ -1060,6 +1103,14 @@ func (lt *LossTracker) PollTimeouts(now time.Time) (lostFrames []ReliableFrame, 
 						lt.sizeAnomaly.ObserveLost(p.wireBytes)
 					}
 				}
+			} else {
+				due := p.sentAt.Add(rto)
+				if pn < lt.largestAcked {
+					if rackDue := p.sentAt.Add(rackThresh); rackDue.Before(due) {
+						due = rackDue
+					}
+				}
+				considerDue(due)
 			}
 		}
 		lt.advanceOldestPNLocked()
@@ -1075,10 +1126,10 @@ func (lt *LossTracker) PollTimeouts(now time.Time) (lostFrames []ReliableFrame, 
 			triggered = true
 			anomalyCB = lt.onSizeAnomaly
 		}
-		return lf, lt.ptoBackoff, lt.cachedLossRate, lt.srtt, mr
+		return lf, lt.ptoBackoff, lt.cachedLossRate, lt.srtt, mr, earliest
 	}()
 	if triggered && anomalyCB != nil {
 		anomalyCB()
 	}
-	return lostFrames, ptoCount, lossRate, srtt, minRTT
+	return lostFrames, ptoCount, lossRate, srtt, minRTT, nextDue
 }

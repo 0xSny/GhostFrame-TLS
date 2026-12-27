@@ -1602,6 +1602,19 @@ func (bs *BondedStream) abort(err error) {
 	bs.mu.Unlock()
 }
 
+// WaitRead blocks without holding a copy buffer until Read can make progress.
+func (bs *BondedStream) WaitRead() bool {
+	bs.mu.Lock()
+	for bs.headOff >= len(bs.head) && bs.aborted == nil && !bs.rEOF && !(bs.finKnown && bs.recvNextSeq >= bs.finSeq) {
+		if _, ok := bs.reorder[bs.recvNextSeq]; ok {
+			break
+		}
+		bs.rcond.Wait()
+	}
+	bs.mu.Unlock()
+	return true
+}
+
 func (bs *BondedStream) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
