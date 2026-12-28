@@ -30,6 +30,7 @@ type tunEngine interface {
 	SetExternalTunActive(active bool)
 	SetDirectDNSBypass(active bool)
 	SocksListenAddr() string
+	TunUpstreamAddr() string
 	IPv6Enabled() bool
 	NodeHostIPs() []string
 	NodeHostIPv6s() []string
@@ -71,6 +72,9 @@ type maxTunController struct {
 	lastErr           string
 	idlePolicySynced  bool
 	lastIdleBlockStun bool
+
+	onEventMu sync.RWMutex
+	onEventFn func(eventType string, payload map[string]any)
 
 	stopWD    chan struct{}
 	wdOnce    sync.Once
@@ -131,6 +135,21 @@ func findServiceBinary() string {
 	return ""
 }
 
+func (c *maxTunController) SetOnEvent(fn func(eventType string, payload map[string]any)) {
+	c.onEventMu.Lock()
+	c.onEventFn = fn
+	c.onEventMu.Unlock()
+}
+
+func (c *maxTunController) emitEvent(eventType string, payload map[string]any) {
+	c.onEventMu.RLock()
+	fn := c.onEventFn
+	c.onEventMu.RUnlock()
+	if fn != nil {
+		fn(eventType, payload)
+	}
+}
+
 func (c *maxTunController) Status() map[string]any {
 	svcState := c.svcState()
 	enabled, mtu, strict, domains := c.eng.TunConfig()
@@ -172,6 +191,15 @@ func (c *maxTunController) Status() map[string]any {
 			out["physical_gateway"] = st.PhysicalGateway
 			out["effective_stack"] = st.EffectiveStack
 			out["lockdown_active"] = st.LockdownActive
+			ldMode := st.LockdownMode
+			if ldMode == "" {
+				if st.LockdownActive {
+					ldMode = tunsvc.LockdownModeTun
+				} else {
+					ldMode = tunsvc.LockdownModeNone
+				}
+			}
+			out["lockdown_mode"] = ldMode
 			out["lockdown_apps"] = st.LockdownApps
 			out["lockdown_dns_blackhole"] = st.LockdownDNSBlackhole
 			out["stats"] = st.Stats
@@ -237,42 +265,61 @@ func (c *maxTunController) SetEnabled(enabled bool) error {
 func (c *maxTunController) UpdateOptions(mtu int, strictRoute bool, stackMode string, bypassDomains, excludeCIDRs []string) error {
 	enabled, _, _, _ := c.eng.TunConfig()
 	if err := c.eng.SetTunConfig(enabled, mtu, strictRoute, bypassDomains); err != nil {
+		c.setErr(err.Error())
 		return err
 	}
 	if stackMode == "" {
 		stackMode = c.eng.TunStack()
 	}
 	if err := c.eng.SetTunAdvanced(stackMode, excludeCIDRs); err != nil {
+		c.setErr(err.Error())
 		return err
 	}
 	return c.syncInternal(true)
 }
 
 func lockdownStatusMap(st tunsvc.StatusResponse) map[string]any {
+	mode := st.LockdownMode
+	if mode == "" {
+		if st.LockdownActive {
+			mode = tunsvc.LockdownModeTun
+		} else {
+			mode = tunsvc.LockdownModeNone
+		}
+	}
 	return map[string]any{
 		"tun_active":             st.TunActive,
 		"lockdown_active":        st.LockdownActive,
+		"lockdown_mode":          mode,
 		"lockdown_apps":          st.LockdownApps,
 		"lockdown_dns_blackhole": st.LockdownDNSBlackhole,
 	}
 }
 
-func (c *maxTunController) EnableLockdown(appPaths []string, callerPID uint32) (map[string]any, error) {
+func (c *maxTunController) EnableLockdown(appPaths []string, callerPID uint32, mode string, persistOnCallerExit bool) (map[string]any, error) {
 	if c.svcState() != tunsvc.StateRunning {
 		return nil, errors.New("KestrelMaxService 未运行，无法启用 WFP 内核硬锁")
+	}
+	normMode, ok := tunsvc.NormalizeLockdownMode(mode)
+	if !ok {
+		return nil, errors.New("不支持的 WFP 锁定模式，仅支持 tun_only 或 block_all")
 	}
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := c.cli.EnableLockdown(ctx, tunsvc.LockdownRequest{
-		AppPaths:  appPaths,
-		CallerPID: callerPID,
+		AppPaths:            appPaths,
+		CallerPID:           callerPID,
+		Mode:                normMode,
+		PersistOnCallerExit: persistOnCallerExit,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return lockdownStatusMap(st), nil
+	res := lockdownStatusMap(st)
+	c.emitEvent("lockdown_changed", res)
+	return res, nil
 }
 
 func (c *maxTunController) DisableLockdown() (map[string]any, error) {
@@ -287,7 +334,9 @@ func (c *maxTunController) DisableLockdown() (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return lockdownStatusMap(st), nil
+	res := lockdownStatusMap(st)
+	c.emitEvent("lockdown_changed", res)
+	return res, nil
 }
 
 func (c *maxTunController) SyncEngineState() {
@@ -533,7 +582,15 @@ func (c *maxTunController) syncInternalLocked(forceRestart bool) error {
 	}
 
 	socksAddr := c.eng.SocksListenAddr()
-	if !tunsvc.ValidateLoopbackAddr(socksAddr) {
+	if pipeCand := c.eng.TunUpstreamAddr(); tunsvc.IsPipeAddr(pipeCand) {
+		pctx, pcancel := context.WithTimeout(context.Background(), c.getStatusTimeout())
+		pst, perr := c.cli.Status(pctx)
+		pcancel()
+		if perr == nil && pst.PipeUpstreamSupported {
+			socksAddr = pipeCand
+		}
+	}
+	if !tunsvc.ValidateUpstreamAddr(socksAddr) {
 		c.eng.SetExternalTunActive(false)
 		err := errors.New("本地 SOCKS5 监听地址未就绪: " + socksAddr)
 		c.setErr(err.Error())

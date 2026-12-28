@@ -25,6 +25,7 @@ import (
 
 	"ghostframe/internal/client"
 	"ghostframe/internal/qr"
+	"ghostframe/internal/tunsvc"
 	"ghostframe/internal/wininstall"
 )
 
@@ -72,6 +73,11 @@ type uiServer struct {
 	toast      toastState
 	toastUntil time.Time
 	toastSeq   atomic.Uint64
+
+	events       *eventBroker
+	guardSession *guardSessionManager
+	stopOnce     sync.Once
+	stopCh       chan struct{}
 }
 
 func generateSessionToken() (string, error) {
@@ -104,7 +110,23 @@ func startUIServerWithName(eng *client.Engine, hwnd uintptr, onTraySync func(), 
 		onTraySync:    onTraySync,
 		autostartName: autostartName,
 		updState:      updateUIState{Status: "idle"},
+		events:        newEventBroker(),
+		stopCh:        make(chan struct{}),
 	}
+	s.guardSession = newGuardSessionManager(eng, nil, func(gs GuardSessionStatus) {
+		s.events.Publish("guard_session_changed", map[string]any{
+			"active":        gs.Active,
+			"caller_pid":    gs.CallerPID,
+			"ui_locked":     gs.UILocked,
+			"ui_lock_label": gs.UILockLabel,
+			"expires_at":    gs.ExpiresAt,
+			"warning":       gs.Warning,
+		})
+	}, s.setToast)
+	s.guardSession.StartWatchdog()
+	eng.SetOnStateEvent(func(eventType string, payload map[string]any) {
+		s.events.Publish(eventType, payload)
+	})
 	s.srv = &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -173,6 +195,14 @@ func StartHeadlessAPIServer(eng *client.Engine, tunCtrl TunController, onQuit fu
 
 func (s *uiServer) SetTunCtrl(ctrl TunController) {
 	s.tunCtrl = ctrl
+	if s.guardSession != nil {
+		s.guardSession.SetTunCtrl(ctrl)
+	}
+	if ctrl != nil {
+		ctrl.SetOnEvent(func(eventType string, payload map[string]any) {
+			s.events.Publish(eventType, payload)
+		})
+	}
 }
 
 func (s *uiServer) syncTun() {
@@ -184,6 +214,14 @@ func (s *uiServer) syncTun() {
 func (s *uiServer) Close() {
 	if s == nil {
 		return
+	}
+	s.stopOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
+	if s.guardSession != nil {
+		s.guardSession.Close()
 	}
 	if s.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
@@ -324,6 +362,16 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requirePost(w, r, s.handleRebindProxy)
 	case "/api/proxy/toggle":
 		s.requirePost(w, r, s.handleToggleSysProxy)
+	case "/api/proxy/listeners":
+		s.requirePost(w, r, s.handleSetProxyListeners)
+	case "/api/guard/session/enter":
+		s.requirePost(w, r, s.handleGuardSessionEnter)
+	case "/api/guard/session/heartbeat":
+		s.requirePost(w, r, s.handleGuardSessionHeartbeat)
+	case "/api/guard/session/exit":
+		s.requirePost(w, r, s.handleGuardSessionExit)
+	case "/api/events":
+		s.handleEvents(w, r)
 	case "/api/settings/ports":
 		s.requirePost(w, r, s.handleSetPorts)
 	case "/api/settings/params":
@@ -457,6 +505,9 @@ func (s *uiServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if t := s.currentToast(); t != nil {
 		st["toast"] = t
+	}
+	if s.guardSession != nil {
+		st["guard_session"] = s.guardSession.Status()
 	}
 	if s.tunCtrl != nil {
 		tunSt := s.tunCtrl.Status()
@@ -1932,8 +1983,10 @@ func (s *uiServer) handleTunLockdownEnable(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		AppPaths  []string `json:"app_paths"`
-		CallerPID uint32   `json:"caller_pid"`
+		AppPaths            []string `json:"app_paths"`
+		CallerPID           uint32   `json:"caller_pid"`
+		Mode                string   `json:"mode"`
+		PersistOnCallerExit bool     `json:"persist_on_caller_exit"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
@@ -1943,7 +1996,12 @@ func (s *uiServer) handleTunLockdownEnable(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusBadRequest, "app_paths is required")
 		return
 	}
-	st, err := s.tunCtrl.EnableLockdown(req.AppPaths, req.CallerPID)
+	mode, ok := tunsvc.NormalizeLockdownMode(req.Mode)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "unsupported lockdown mode (use tun_only or block_all)")
+		return
+	}
+	st, err := s.tunCtrl.EnableLockdown(req.AppPaths, req.CallerPID, mode, req.PersistOnCallerExit)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1953,6 +2011,94 @@ func (s *uiServer) handleTunLockdownEnable(w http.ResponseWriter, r *http.Reques
 	}
 	st["ok"] = true
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *uiServer) handleSetProxyListeners(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Enabled == nil {
+		writeJSONError(w, http.StatusBadRequest, "enabled is required")
+		return
+	}
+	enabled := *req.Enabled
+	if err := s.eng.SetLocalProxyListenersEnabled(enabled); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	lp := s.eng.LocalProxyStatus()
+	if enabled {
+		s.setToastSuccess(fmt.Sprintf("已恢复本地代理监听 (:%d / :%d)", lp.HTTPPort, lp.SocksPort))
+	} else {
+		s.setToastSuccess("已开启纯 TUN 静音模式（本地代理端口已关闭）")
+	}
+	s.notifyTray()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"local_proxy": lp,
+	})
+}
+
+func (s *uiServer) handleGuardSessionEnter(w http.ResponseWriter, r *http.Request) {
+	var req guardSessionEnterRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	gs, err := s.guardSession.Enter(req)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st := s.eng.StatusForTab("overview")
+	st["local_proxy"] = s.eng.LocalProxyStatus()
+	st["guard_session"] = gs
+	if s.tunCtrl != nil {
+		st["tun"] = s.tunCtrl.Status()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"guard_session": gs,
+		"status":        st,
+	})
+}
+
+func (s *uiServer) handleGuardSessionHeartbeat(w http.ResponseWriter, r *http.Request) {
+	var req guardSessionHeartbeatRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	gs, err := s.guardSession.Heartbeat(req)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"guard_session": gs,
+	})
+}
+
+func (s *uiServer) handleGuardSessionExit(w http.ResponseWriter, r *http.Request) {
+	var req guardSessionExitRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	gs, err := s.guardSession.Exit(req)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"guard_session": gs,
+	})
 }
 
 func (s *uiServer) handleTunLockdownDisable(w http.ResponseWriter, _ *http.Request) {

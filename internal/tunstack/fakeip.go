@@ -181,11 +181,81 @@ func (p *FakeIPPool) rebuildBypassSuffixesLocked() {
 	p.bypassSuffixes = clean
 }
 
+var protectedProxyDomains = []string{
+	"anthropic.com",
+	"claude.ai",
+	"claude.com",
+	"claudeusercontent.com",
+	"sentry.io",
+	"datadoghq.com",
+	"datadoghq.eu",
+	"statsig.com",
+	"statsigapi.net",
+	"featuregates.org",
+	"hcaptcha.com",
+	"challenges.cloudflare.com",
+	"stripe.com",
+	"siftscience.com",
+}
+
+func isProtectedProxyDomain(host string) bool {
+	h := normalizeDomain(host)
+	if h == "" {
+		return false
+	}
+	for _, base := range protectedProxyDomains {
+		if h == base || strings.HasSuffix(h, "."+base) {
+			return true
+		}
+	}
+	return false
+}
+
+func patternMatchesProtectedDomain(pattern string) bool {
+	pat := normalizeDomain(pattern)
+	if pat == "" {
+		return false
+	}
+	if pat == "*" || pat == "." || pat == "*.*" {
+		return true
+	}
+	for _, dom := range protectedProxyDomains {
+		if strings.ContainsRune(pat, '*') {
+			if wildcardMatch(pat, dom) || wildcardMatch(pat, "sub."+dom) {
+				return true
+			}
+			trimmed := strings.TrimLeft(pat, "*.")
+			if trimmed != "" && !strings.ContainsRune(trimmed, '*') && (dom == trimmed || strings.HasSuffix(dom, "."+trimmed)) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(pat, ".") {
+			trimmed := strings.TrimPrefix(pat, ".")
+			if trimmed != "" && (dom == trimmed || strings.HasSuffix(dom, "."+trimmed) || trimmed == dom || strings.HasSuffix(trimmed, "."+dom)) {
+				return true
+			}
+			continue
+		}
+		if dom == pat || strings.HasSuffix(dom, "."+pat) || pat == dom || strings.HasSuffix(pat, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
 // SetBypassSuffixes configures domain patterns/suffixes (plus single-label hostnames) that should
 // bypass Fake-IP allocation and resolve via physical DNS when HandleDNSQueryWithBypass is used.
 func (p *FakeIPPool) SetBypassSuffixes(suffixes []string) {
+	filtered := make([]string, 0, len(suffixes))
+	for _, s := range suffixes {
+		if patternMatchesProtectedDomain(s) {
+			continue
+		}
+		filtered = append(filtered, s)
+	}
 	p.mu.Lock()
-	p.customBypassSuffixes = append([]string(nil), suffixes...)
+	p.customBypassSuffixes = filtered
 	p.rebuildBypassSuffixesLocked()
 	p.mu.Unlock()
 }
@@ -290,6 +360,9 @@ func wildcardMatch(pattern, s string) bool {
 func (p *FakeIPPool) ShouldBypass(domain string) bool {
 	host := normalizeDomain(domain)
 	if host == "" {
+		return false
+	}
+	if isProtectedProxyDomain(host) {
 		return false
 	}
 	if host == "localhost" || !strings.Contains(host, ".") {

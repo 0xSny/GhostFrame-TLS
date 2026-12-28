@@ -67,3 +67,13 @@ func TestNormalizeLockdownPaths(t *testing.T) {
 		t.Fatalf("expected %q, got %q", exe, got[0])
 	}
 }
+
+func TestIPv6BlackholeStructSizeAndModes(t *testing.T) {
+	if got := unsafe.Sizeof(fwpV6AddrAndMask{}); got != 17 {
+		t.Fatalf("fwpV6AddrAndMask size=%d want 17", got)
+	}
+	m := NewLockdownManager()
+	if m.Mode() != LockdownModeNone {
+		t.Fatalf("expected initial mode %q, got %q", LockdownModeNone, m.Mode())
+	}
+}

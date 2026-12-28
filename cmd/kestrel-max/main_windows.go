@@ -21,6 +21,7 @@ import (
 	"ghostframe/internal/client"
 	"ghostframe/internal/gft"
 	"ghostframe/internal/netbind"
+	"ghostframe/internal/tunsvc"
 	"ghostframe/internal/wininstall"
 	"ghostframe/internal/winui"
 )
@@ -47,6 +48,33 @@ type maxRuntimeInfo struct {
 	Token     string `json:"token"`
 	Version   string `json:"version"`
 	StartedAt string `json:"started_at"`
+}
+
+// restrictFileToCurrentUser applies a protected DACL granting full control only to the current process user.
+func restrictFileToCurrentUser(path string) error {
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return err
+	}
+	sddl := "D:P(A;;FA;;;" + tu.User.Sid.String() + ")"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
 }
 
 func writeRuntimeDiscoveryFile(addr, token string, parentPID int) (func(), error) {
@@ -82,6 +110,7 @@ func writeRuntimeDiscoveryFile(addr, token string, parentPID int) (func(), error
 	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		return nil, fmt.Errorf("write temp runtime file: %w", err)
 	}
+	_ = restrictFileToCurrentUser(tmpPath)
 
 	var renameErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -94,6 +123,7 @@ func writeRuntimeDiscoveryFile(addr, token string, parentPID int) (func(), error
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("rename runtime file: %w", renameErr)
 	}
+	_ = restrictFileToCurrentUser(targetPath)
 
 	cleanup := func() {
 		cleanupRuntimeDiscoveryFile(targetPath, pid)
@@ -194,6 +224,18 @@ func main() {
 			}
 		}()
 	})
+
+	// Mount internal restricted Named Pipe SOCKS5 listener so Zero-Listener TUN mode
+	// can forward traffic without exposing any local TCP proxy ports.
+	corePipeName := fmt.Sprintf("%s%d", tunsvc.CorePipePrefix, os.Getpid())
+	if pipeLn, perr := tunsvc.ListenPipeCurrentUser(corePipeName); perr == nil {
+		if serr := eng.SetInternalTunSocksListener(pipeLn, tunsvc.PipeAddrPrefix+corePipeName); serr != nil {
+			_ = pipeLn.Close()
+			eng.Logf("[TUN] 挂载内部命名管道上游失败: %v", serr)
+		}
+	} else {
+		eng.Logf("[TUN] 创建内部命名管道上游失败: %v", perr)
+	}
 
 	if err := eng.StartServersAutoFallback(); err != nil {
 		eng.Logf("本地代理端口监听失败（请在界面修改本地端口后点击保存）: %v", err)

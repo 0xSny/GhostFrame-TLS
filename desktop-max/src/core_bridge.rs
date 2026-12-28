@@ -464,7 +464,45 @@ pub struct TunStatus {
     pub last_error: String,
     #[serde(deserialize_with = "null_as_default")]
     pub block_stun_bypass: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub lockdown_active: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub lockdown_mode: String,
     pub stats: Option<TunStats>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct LocalProxyStatus {
+    #[serde(deserialize_with = "null_as_default")]
+    pub http_port: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub socks_port: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub mixed_port: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub listeners_active: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub silence_supported: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct GuardSessionStatus {
+    #[serde(deserialize_with = "null_as_default")]
+    pub active: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub supported: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub caller_pid: u32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ui_locked: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub ui_lock_label: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub expires_at: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub warning: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -609,6 +647,8 @@ pub struct StatusSnapshot {
     #[serde(deserialize_with = "null_as_default")]
     pub block_stun_bypass: bool,
     pub tun: Option<TunStatus>,
+    pub local_proxy: Option<LocalProxyStatus>,
+    pub guard_session: Option<GuardSessionStatus>,
     pub app_install: Option<AppInstallStatus>,
     pub update_state: Option<UpdateState>,
     #[serde(deserialize_with = "null_as_default")]

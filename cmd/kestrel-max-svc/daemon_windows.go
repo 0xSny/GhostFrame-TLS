@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 
+	"ghostframe/internal/client"
 	"ghostframe/internal/netbind"
 	"ghostframe/internal/tunstack"
 	"ghostframe/internal/tunsvc"
@@ -27,7 +28,14 @@ import (
 
 type lockdownController interface {
 	Enable(appPaths []string, tunLUID uint64, allowIPv6 bool) ([]string, error)
+	EnableWithMode(appPaths []string, mode string, tunLUID uint64, allowIPv6 bool) ([]string, error)
 	UpdateTunLUID(tunLUID uint64, allowIPv6 bool) error
+	Disable()
+	Mode() string
+}
+
+type ipv6BlackholeController interface {
+	Enable(bypassNodeIPv6s []string) error
 	Disable()
 }
 
@@ -50,13 +58,16 @@ type serviceDaemon struct {
 	physIf               string
 	physGW               string
 	fwRuleExe            string
-	lastErr              string
-	lockdown             lockdownController
-	lockdownActive       bool
-	lockdownApps         []string
-	lockdownCallerPID    uint32
-	lockdownDNSBlackhole bool
-	closed               atomic.Bool
+	lastErr               string
+	lockdown              lockdownController
+	ipv6Blackhole         ipv6BlackholeController
+	lockdownActive        bool
+	lockdownMode          string
+	lockdownApps          []string
+	lockdownCallerPID     uint32
+	lockdownPersistOnExit bool
+	lockdownDNSBlackhole  bool
+	closed                atomic.Bool
 
 	pipeLn  *tunsvc.PipeListener
 	httpSrv *http.Server
@@ -74,7 +85,9 @@ func newServiceDaemon() *serviceDaemon {
 		cfg: tunsvc.StartRequest{
 			BlockStunBypass: true,
 		},
-		lockdown: wintun.NewLockdownManager(),
+		lockdown:      wintun.NewLockdownManager(),
+		ipv6Blackhole: wintun.NewIPv6BlackholeManager(),
+		lockdownMode:  tunsvc.LockdownModeNone,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", d.wrapAuth(d.handleHealth))
@@ -135,6 +148,9 @@ func (d *serviceDaemon) shutdown() {
 		return
 	}
 	d.disableLockdown()
+	if d.ipv6Blackhole != nil {
+		d.ipv6Blackhole.Disable()
+	}
 	d.stopTUN()
 	netbind.StopWindowsRouteMonitor()
 	if d.httpSrv != nil {
@@ -166,28 +182,37 @@ func (d *serviceDaemon) snapshotStatus() tunsvc.StatusResponse {
 	physGW := d.physGW
 	lastErr := d.lastErr
 	ldActive := d.lockdownActive
+	ldMode := d.lockdownMode
 	ldApps := append([]string(nil), d.lockdownApps...)
 	ldBlackhole := d.lockdownDNSBlackhole
 	d.mu.Unlock()
 
+	if !ldActive {
+		ldMode = tunsvc.LockdownModeNone
+	} else if ldMode == "" {
+		ldMode = tunsvc.LockdownModeTun
+	}
+
 	resp := tunsvc.StatusResponse{
-		OK:                   true,
-		ServiceVersion:       tunsvc.SvcVersion,
-		TunActive:            rt != nil,
-		AdapterName:          tunsvc.AdapterName,
-		AdapterIP:            "198.18.0.2/15",
-		MTU:                  cfg.MTU,
-		StrictRoute:          cfg.StrictRoute,
-		EnableIPv6:           cfg.EnableIPv6,
-		BlockStunBypass:      cfg.BlockStunBypass,
-		StackMode:            cfg.StackMode,
-		PhysicalIface:        physIf,
-		PhysicalGateway:      physGW,
-		SocksAddr:            cfg.SocksAddr,
-		LastError:            lastErr,
-		LockdownActive:       ldActive,
-		LockdownApps:         ldApps,
-		LockdownDNSBlackhole: ldBlackhole,
+		OK:                    true,
+		ServiceVersion:        tunsvc.SvcVersion,
+		TunActive:             rt != nil,
+		AdapterName:           tunsvc.AdapterName,
+		AdapterIP:             "198.18.0.2/15",
+		MTU:                   cfg.MTU,
+		StrictRoute:           cfg.StrictRoute,
+		EnableIPv6:            cfg.EnableIPv6,
+		BlockStunBypass:       cfg.BlockStunBypass,
+		PipeUpstreamSupported: true,
+		StackMode:             cfg.StackMode,
+		PhysicalIface:         physIf,
+		PhysicalGateway:       physGW,
+		SocksAddr:             cfg.SocksAddr,
+		LastError:             lastErr,
+		LockdownActive:        ldActive,
+		LockdownMode:          ldMode,
+		LockdownApps:          ldApps,
+		LockdownDNSBlackhole:  ldBlackhole,
 	}
 	if resp.MTU <= 0 {
 		resp.MTU = 1500
@@ -225,8 +250,13 @@ func (d *serviceDaemon) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeSvcErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if !tunsvc.ValidateLoopbackAddr(req.SocksAddr) {
-		writeSvcErr(w, http.StatusBadRequest, "socks_addr must be loopback 127.0.0.1/::1")
+	if !tunsvc.ValidateUpstreamAddr(req.SocksAddr) {
+		writeSvcErr(w, http.StatusBadRequest, "socks_addr must be loopback 127.0.0.1/::1 or internal pipe://")
+		return
+	}
+	if err := client.ValidateBypassDomains(req.BypassDomains); err != nil {
+		d.setLastErr(err.Error())
+		writeSvcErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.MTU < 576 || req.MTU > 9000 {
@@ -258,8 +288,8 @@ func (d *serviceDaemon) handleUpstream(w http.ResponseWriter, r *http.Request) {
 		writeSvcErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.SocksAddr != "" && !tunsvc.ValidateLoopbackAddr(req.SocksAddr) {
-		writeSvcErr(w, http.StatusBadRequest, "socks_addr must be loopback")
+	if req.SocksAddr != "" && !tunsvc.ValidateUpstreamAddr(req.SocksAddr) {
+		writeSvcErr(w, http.StatusBadRequest, "socks_addr must be loopback or internal pipe://")
 		return
 	}
 	d.mu.Lock()
@@ -290,8 +320,25 @@ func (d *serviceDaemon) handleUpstream(w http.ResponseWriter, r *http.Request) {
 			rt.bridge.SetIPv6(*req.EnableIPv6)
 		}
 	}
-	if req.EnableIPv6 != nil && ldActive && d.lockdown != nil && tunLUID != 0 {
-		_ = d.lockdown.UpdateTunLUID(tunLUID, allowV6)
+	if req.EnableIPv6 != nil {
+		if d.ipv6Blackhole != nil {
+			if *req.EnableIPv6 {
+				d.ipv6Blackhole.Disable()
+			} else {
+				var v6Bypass []string
+				d.mu.Lock()
+				for _, ipStr := range d.cfg.BypassIPs {
+					if ip := net.ParseIP(strings.TrimSpace(strings.Trim(ipStr, "[]"))); ip != nil && ip.To4() == nil {
+						v6Bypass = append(v6Bypass, ip.String())
+					}
+				}
+				d.mu.Unlock()
+				_ = d.ipv6Blackhole.Enable(v6Bypass)
+			}
+		}
+		if ldActive && d.lockdown != nil && tunLUID != 0 {
+			_ = d.lockdown.UpdateTunLUID(tunLUID, allowV6)
+		}
 	}
 	writeSvcJSON(w, http.StatusOK, d.snapshotStatus())
 }
@@ -314,6 +361,12 @@ func (d *serviceDaemon) handleLockdownEnable(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	mode, ok := tunsvc.NormalizeLockdownMode(req.Mode)
+	if !ok {
+		writeSvcErr(w, http.StatusBadRequest, "unsupported lockdown mode (use tun_only or block_all)")
+		return
+	}
+
 	d.mu.Lock()
 	rt := d.rt
 	allowV6 := d.cfg.EnableIPv6
@@ -324,17 +377,21 @@ func (d *serviceDaemon) handleLockdownEnable(w http.ResponseWriter, r *http.Requ
 	if rt != nil && rt.adapter != nil {
 		tunLUID = rt.adapter.LUID()
 	}
-	applied, err := d.lockdown.Enable(req.AppPaths, tunLUID, allowV6)
+	applied, err := d.lockdown.EnableWithMode(req.AppPaths, mode, tunLUID, allowV6)
 	if err != nil {
 		writeSvcErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	d.mu.Lock()
 	d.lockdownActive = true
+	d.lockdownMode = mode
 	d.lockdownApps = applied
 	d.lockdownCallerPID = req.CallerPID
-	if rt != nil && strict {
+	d.lockdownPersistOnExit = req.PersistOnCallerExit
+	if mode == tunsvc.LockdownModeTun && rt != nil && strict {
 		d.lockdownDNSBlackhole = true
+	} else if mode == tunsvc.LockdownModeAll {
+		d.lockdownDNSBlackhole = false
 	}
 	d.mu.Unlock()
 	writeSvcJSON(w, http.StatusOK, d.snapshotStatus())
@@ -359,8 +416,10 @@ func (d *serviceDaemon) disableLockdown() {
 	hadBlackhole := d.lockdownDNSBlackhole
 	rtNil := d.rt == nil
 	d.lockdownActive = false
+	d.lockdownMode = tunsvc.LockdownModeNone
 	d.lockdownApps = nil
 	d.lockdownCallerPID = 0
+	d.lockdownPersistOnExit = false
 	d.lockdownDNSBlackhole = false
 	d.mu.Unlock()
 
@@ -377,6 +436,11 @@ func (d *serviceDaemon) handleBypass(w http.ResponseWriter, r *http.Request) {
 	var req tunsvc.BypassRequest
 	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 512<<10)).Decode(&req); err != nil {
 		writeSvcErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := client.ValidateBypassDomains(req.BypassDomains); err != nil {
+		d.setLastErr(err.Error())
+		writeSvcErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	d.opMu.Lock()
@@ -527,6 +591,18 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 	}
 
 	cachePath := filepath.Join(wintun.ProgramDataDir(), "fakeip_cache.json")
+	var dialUpstreamFn func(ctx context.Context, addr string) (net.Conn, error)
+	if tunsvc.IsPipeAddr(req.SocksAddr) {
+		dialUpstreamFn = func(ctx context.Context, addr string) (net.Conn, error) {
+			to := 5 * time.Second
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl); rem > 0 && rem < to {
+					to = rem
+				}
+			}
+			return tunsvc.DialPipe(tunsvc.StripPipePrefix(addr), to)
+		}
+	}
 	bridge, err := tunstack.NewBridge(sess, tunstack.BridgeConfig{
 		MTU:             req.MTU,
 		UpstreamSOCKS:   req.SocksAddr,
@@ -538,6 +614,7 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 		FakeCachePath:   cachePath,
 		BypassDomains:   req.BypassDomains,
 		PhysicalDNS:     physDNS,
+		DialUpstream:    dialUpstreamFn,
 		OnBypassDomainIPs: func(domain string, ips []string) {
 			wintun.AddDynamicBypassRoutesForDomain(netState, domain, ips)
 		},
@@ -592,6 +669,19 @@ func (d *serviceDaemon) startTUNLocked(req tunsvc.StartRequest) error {
 	stillLocked := d.lockdownActive
 	d.mu.Unlock()
 
+	if d.ipv6Blackhole != nil {
+		if req.EnableIPv6 {
+			d.ipv6Blackhole.Disable()
+		} else {
+			var v6Bypass []string
+			for _, ipStr := range req.BypassIPs {
+				if ip := net.ParseIP(strings.TrimSpace(strings.Trim(ipStr, "[]"))); ip != nil && ip.To4() == nil {
+					v6Bypass = append(v6Bypass, ip.String())
+				}
+			}
+			_ = d.ipv6Blackhole.Enable(v6Bypass)
+		}
+	}
 	if stillLocked && d.lockdown != nil {
 		_ = d.lockdown.UpdateTunLUID(adapter.LUID(), req.EnableIPv6)
 	}
@@ -619,19 +709,25 @@ func (d *serviceDaemon) stopTUNLockedWithOptions(keepNRPT bool) {
 	rt := d.rt
 	d.rt = nil
 	ldActive := d.lockdownActive
-	if ldActive {
+	ldMode := d.lockdownMode
+	ldTunOnly := ldActive && (ldMode == "" || ldMode == tunsvc.LockdownModeTun)
+	if ldTunOnly {
 		d.lockdownDNSBlackhole = true
 	}
 	d.mu.Unlock()
 
-	effectiveKeepNRPT := keepNRPT || ldActive
+	if d.ipv6Blackhole != nil {
+		d.ipv6Blackhole.Disable()
+	}
+
+	effectiveKeepNRPT := keepNRPT || ldTunOnly
 	if rt == nil {
 		if effectiveKeepNRPT {
 			cleanupStaleRoutesFn()
 		} else {
 			cleanupStaleNetworkFn()
 		}
-		if ldActive && d.lockdown != nil {
+		if ldTunOnly && d.lockdown != nil {
 			_ = d.lockdown.UpdateTunLUID(0, false)
 		}
 		return
@@ -653,7 +749,7 @@ func (d *serviceDaemon) stopTUNLockedWithOptions(keepNRPT bool) {
 	} else if rt.teardown != nil {
 		rt.teardown()
 	}
-	if ldActive && d.lockdown != nil {
+	if ldTunOnly && d.lockdown != nil {
 		_ = d.lockdown.UpdateTunLUID(0, false)
 	}
 }
@@ -674,13 +770,21 @@ func (d *serviceDaemon) watchdogLoop() {
 		pid := d.cfg.CallerPID
 		socks := d.cfg.SocksAddr
 		ldActive := d.lockdownActive
+		ldMode := d.lockdownMode
+		ldPersist := d.lockdownPersistOnExit
 		ldPID := d.lockdownCallerPID
 		ldApps := append([]string(nil), d.lockdownApps...)
 		d.mu.Unlock()
 
-		// Only release lockdown if the guard caller exited AND none of the protected apps remain alive.
+		// Handle caller exit policy:
+		// - block_all: auto-release when caller exits unless persist_on_caller_exit=true.
+		// - tun_only: keep protection while any protected app remains alive.
 		if ldActive && ldPID != 0 && !isProcessAlive(ldPID) {
-			if !isAnyAppRunningFn(ldApps) {
+			if ldMode == tunsvc.LockdownModeAll {
+				if !ldPersist {
+					d.disableLockdown()
+				}
+			} else if !isAnyAppRunningFn(ldApps) {
 				d.disableLockdown()
 			}
 		}
@@ -713,7 +817,15 @@ func (d *serviceDaemon) watchdogLoop() {
 			}
 			if lastSocksProbe.IsZero() || time.Since(lastSocksProbe) >= probeInterval {
 				lastSocksProbe = time.Now()
-				c, err := net.DialTimeout("tcp", socks, 800*time.Millisecond)
+				var (
+					c   net.Conn
+					err error
+				)
+				if tunsvc.IsPipeAddr(socks) {
+					c, err = tunsvc.DialPipe(tunsvc.StripPipePrefix(socks), 800*time.Millisecond)
+				} else {
+					c, err = net.DialTimeout("tcp", socks, 800*time.Millisecond)
+				}
 				if err != nil {
 					failStreak++
 					if failStreak >= 3 {

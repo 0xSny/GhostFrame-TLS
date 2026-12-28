@@ -113,6 +113,9 @@ func (f *fakeTunEngine) SocksListenAddr() string {
 	defer f.mu.Unlock()
 	return f.socksAddr
 }
+func (f *fakeTunEngine) TunUpstreamAddr() string {
+	return f.SocksListenAddr()
+}
 func (f *fakeTunEngine) IPv6Enabled() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

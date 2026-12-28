@@ -292,6 +292,11 @@ func ConfigureAdapter(luid uint64, opts NetConfigOptions) (*persistedTunState, e
 		_, ipNet, _ := net.ParseCIDR(cidr)
 		_ = addRoute(luid, ipNet, nil, 1)
 	}
+	if !opts.EnableIPv6 {
+		// Explicit global unicast IPv6 blackhole route prevents newly advertised ISP RA prefixes from leaking.
+		_, ipNet, _ := net.ParseCIDR("2000::/3")
+		_ = addRoute(luid, ipNet, nil, 1)
+	}
 
 	st := &persistedTunState{
 		PhysLUID: opts.PhysLUID,

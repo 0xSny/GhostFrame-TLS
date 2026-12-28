@@ -44,6 +44,14 @@ func (s *SOCKS5Server) Start() error {
 	if err != nil {
 		return err
 	}
+	return s.ServeListener(ln)
+}
+
+// ServeListener serves SOCKS5 connections on an existing net.Listener (including Named Pipes).
+func (s *SOCKS5Server) ServeListener(ln net.Listener) error {
+	if ln == nil {
+		return errors.New("socks5: nil listener")
+	}
 	s.mu.Lock()
 	s.listener = ln
 	s.mu.Unlock()

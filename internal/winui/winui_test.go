@@ -341,13 +341,17 @@ func (f *fakeTunCtrl) SyncEngineStateStrict() error {
 	}
 	return nil
 }
-func (f *fakeTunCtrl) EnableLockdown(appPaths []string, _ uint32) (map[string]any, error) {
-	return map[string]any{"lockdown_active": true, "lockdown_apps": appPaths}, nil
+func (f *fakeTunCtrl) EnableLockdown(appPaths []string, _ uint32, mode string, _ bool) (map[string]any, error) {
+	if mode == "" {
+		mode = "tun_only"
+	}
+	return map[string]any{"lockdown_active": true, "lockdown_mode": mode, "lockdown_apps": appPaths}, nil
 }
 func (f *fakeTunCtrl) DisableLockdown() (map[string]any, error) {
-	return map[string]any{"lockdown_active": false}, nil
+	return map[string]any{"lockdown_active": false, "lockdown_mode": "none"}, nil
 }
-func (f *fakeTunCtrl) Close() {}
+func (f *fakeTunCtrl) SetOnEvent(func(string, map[string]any)) {}
+func (f *fakeTunCtrl) Close()                                  {}
 
 func TestBlockStunSyncConsistencyAndInactiveToggle(t *testing.T) {
 	client.SetNoSysProxy(true)

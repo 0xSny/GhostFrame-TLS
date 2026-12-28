@@ -312,6 +312,9 @@ func isLoopbackRemote(addr net.Addr) bool {
 	if addr == nil {
 		return false
 	}
+	if addr.Network() == "pipe" {
+		return true
+	}
 	host := addr.String()
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h

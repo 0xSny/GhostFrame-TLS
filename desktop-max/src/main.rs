@@ -270,14 +270,30 @@ impl AppWindow {
                     let _ = SetForegroundWindow(self.hwnd);
                 }
                 CMD_TOGGLE_CONN => {
+                    if busy && !ui::confirm_if_guard_locked(self.hwnd.0 as isize, &st, "断开安全隧道") {
+                        return;
+                    }
                     self.client.post_empty(if busy { "/api/disconnect" } else { "/api/connect" });
                 }
                 CMD_TOGGLE_TUN => {
+                    if st.tun_enabled && !ui::confirm_if_guard_locked(self.hwnd.0 as isize, &st, "关闭 TUN 虚拟网卡") {
+                        return;
+                    }
                     self.client.post_json("/api/tun/toggle", serde_json::json!({ "enabled": !st.tun_enabled }));
                 }
-                CMD_MODE_RULE => self.client.post_json("/api/mode/route", serde_json::json!({ "mode": "rule" })),
+                CMD_MODE_RULE => {
+                    if !ui::confirm_if_guard_locked(self.hwnd.0 as isize, &st, "切换为智能分流 (Rule)") {
+                        return;
+                    }
+                    self.client.post_json("/api/mode/route", serde_json::json!({ "mode": "rule" }));
+                }
                 CMD_MODE_GLOBAL => self.client.post_json("/api/mode/route", serde_json::json!({ "mode": "global" })),
-                CMD_MODE_CORE => self.client.post_json("/api/mode/route", serde_json::json!({ "mode": "core" })),
+                CMD_MODE_CORE => {
+                    if !ui::confirm_if_guard_locked(self.hwnd.0 as isize, &st, "切换为仅本地端口 (Core)") {
+                        return;
+                    }
+                    self.client.post_json("/api/mode/route", serde_json::json!({ "mode": "core" }));
+                }
                 CMD_QUIT => {
                     self.force_quit = true;
                     let _ = DestroyWindow(self.hwnd);

@@ -49,8 +49,18 @@ func (e *Engine) ExitMonitorStatus() ExitMonitorSnapshot {
 
 func (e *Engine) setExitMonitorSnapshot(snap ExitMonitorSnapshot) {
 	e.exitMonitorMu.Lock()
+	prev := e.exitMonitor
 	e.exitMonitor = snap
 	e.exitMonitorMu.Unlock()
+	if (snap.IP != "" || snap.Country != "") && (prev.IP != snap.IP || prev.Country != snap.Country) {
+		e.emitStateEvent("exit_changed", map[string]any{
+			"ip":         snap.IP,
+			"country":    snap.Country,
+			"colo":       snap.Colo,
+			"checked_at": snap.CheckedAt,
+			"error":      snap.Error,
+		})
+	}
 }
 
 func (e *Engine) clearExitMonitor() {
@@ -59,7 +69,13 @@ func (e *Engine) clearExitMonitor() {
 	e.exitMonitorMu.Unlock()
 }
 
+// TriggerExitMonitorProbe wakes the background exit monitor to run an immediate probe.
+func (e *Engine) TriggerExitMonitorProbe() {
+	e.triggerExitMonitorProbe()
+}
+
 func (e *Engine) triggerExitMonitorProbe() {
+	e.exitProbePending.Store(true)
 	if e.exitProbeWake == nil {
 		return
 	}
@@ -138,19 +154,26 @@ func (e *Engine) runExitMonitorProbeOnce() {
 		return
 	}
 	if !e.exitProbeRunning.CompareAndSwap(false, true) {
+		e.exitProbePending.Store(true)
 		return
 	}
 	defer e.exitProbeRunning.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), exitMonitorTimeout)
-	snap := e.probeExitViaTunnel(ctx)
-	cancel()
+	for {
+		e.exitProbePending.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), exitMonitorTimeout)
+		snap := e.probeExitViaTunnel(ctx)
+		cancel()
 
-	// Ignore stale results if tunnel disconnected mid-probe.
-	if !e.IsConnected() {
-		return
+		// Ignore stale results if tunnel disconnected mid-probe.
+		if !e.IsConnected() {
+			return
+		}
+		e.setExitMonitorSnapshot(snap)
+		if !e.exitProbePending.Load() {
+			return
+		}
 	}
-	e.setExitMonitorSnapshot(snap)
 }
 
 func (e *Engine) exitMonitorLoop() {

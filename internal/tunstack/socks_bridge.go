@@ -45,6 +45,7 @@ type BridgeConfig struct {
 	FakeCachePath       string
 	BypassDomains       []string
 	PhysicalDNS         []string
+	DialUpstream        func(ctx context.Context, addr string) (net.Conn, error)
 	OnBypassIPs         func(ips []string)
 	OnBypassDomainIPs   func(domain string, ips []string)
 }
@@ -75,6 +76,7 @@ type Bridge struct {
 	udpIdle           time.Duration
 	fakeIP            *FakeIPPool
 	sysTCP            *systemTCPRedirector
+	dialUpstreamFn    func(ctx context.Context, addr string) (net.Conn, error)
 	onBypassIPs       func(ips []string)
 	onBypassDomainIPs func(domain string, ips []string)
 
@@ -193,6 +195,7 @@ func NewBridge(writer PacketWriter, cfg BridgeConfig) (*Bridge, error) {
 		maxActiveUDP:      maxUDP,
 		udpIdle:           udpIdle,
 		fakeIP:            fp,
+		dialUpstreamFn:    cfg.DialUpstream,
 		onBypassIPs:       cfg.OnBypassIPs,
 		onBypassDomainIPs: cfg.OnBypassDomainIPs,
 		ns:                ns,
@@ -550,7 +553,7 @@ func (b *Bridge) relayTCPConn(conn net.Conn, dstIP net.IP, dstPort uint16, appNa
 	if upstream == "" {
 		return
 	}
-	socksConn, err := dialSOCKS5TCP(b.ctx, upstream, target, appName)
+	socksConn, err := dialSOCKS5TCPWith(b.ctx, b.dialUpstreamFn, upstream, target, appName)
 	if err != nil {
 		return
 	}
@@ -687,7 +690,7 @@ func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort ui
 		}
 	}
 
-	ctrlConn, relayAddr, err := dialSOCKS5UDPAssociate(b.ctx, upstream, appName)
+	ctrlConn, relayAddr, err := dialSOCKS5UDPAssociateWith(b.ctx, b.dialUpstreamFn, upstream, appName)
 	if err != nil {
 		udpBufPool.Put(bufPtr)
 		return
@@ -793,8 +796,20 @@ func (b *Bridge) relayUDP(conn *gonet.UDPConn, dstAddr tcpip.Address, dstPort ui
 }
 
 func dialSOCKS5TCP(ctx context.Context, upstream, target, appName string) (net.Conn, error) {
-	d := net.Dialer{Timeout: 5 * time.Second}
-	c, err := d.DialContext(ctx, "tcp", upstream)
+	return dialSOCKS5TCPWith(ctx, nil, upstream, target, appName)
+}
+
+func dialSOCKS5TCPWith(ctx context.Context, dialFn func(context.Context, string) (net.Conn, error), upstream, target, appName string) (net.Conn, error) {
+	var (
+		c   net.Conn
+		err error
+	)
+	if dialFn != nil {
+		c, err = dialFn(ctx, upstream)
+	} else {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		c, err = d.DialContext(ctx, "tcp", upstream)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -824,8 +839,20 @@ func dialSOCKS5TCP(ctx context.Context, upstream, target, appName string) (net.C
 }
 
 func dialSOCKS5UDPAssociate(ctx context.Context, upstream, appName string) (net.Conn, *net.UDPAddr, error) {
-	d := net.Dialer{Timeout: 5 * time.Second}
-	c, err := d.DialContext(ctx, "tcp", upstream)
+	return dialSOCKS5UDPAssociateWith(ctx, nil, upstream, appName)
+}
+
+func dialSOCKS5UDPAssociateWith(ctx context.Context, dialFn func(context.Context, string) (net.Conn, error), upstream, appName string) (net.Conn, *net.UDPAddr, error) {
+	var (
+		c   net.Conn
+		err error
+	)
+	if dialFn != nil {
+		c, err = dialFn(ctx, upstream)
+	} else {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		c, err = d.DialContext(ctx, "tcp", upstream)
+	}
 	if err != nil {
 		return nil, nil, err
 	}

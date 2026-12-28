@@ -117,6 +117,8 @@ pub enum Action {
     ClearLogs,
     CopyDiag,
     EditPortsModal,
+    MigrateSafePorts,
+    ToggleListeners,
     EditParamsModal,
     ToggleFailover,
     ToggleAutostart,
@@ -459,6 +461,39 @@ pub fn render_ui(
         }
         Tab::Settings => {
             render_settings(d2d, ui, cx, cw, dip_h, st);
+        }
+    }
+
+    // Top Guard lock / warning banner (rendered over top header right area, never overlaps bottom toast)
+    if let Some(gs) = &st.guard_session {
+        if gs.active && (gs.ui_locked || !gs.warning.is_empty()) {
+            let has_warn = !gs.warning.is_empty();
+            let banner = FRect::new(cx + 150.0, 12.0, (cw - 150.0).max(260.0), 30.0);
+            let (fg, bg) = if has_warn {
+                (p.red, p.red_tint)
+            } else {
+                (p.amber, p.amber_tint)
+            };
+            d2d.fill_rounded(banner, 8.0, bg);
+            d2d.stroke_rounded(banner, 8.0, 1.0, fg);
+            let lbl = if has_warn {
+                gs.warning.clone()
+            } else {
+                let base = if gs.ui_lock_label.is_empty() {
+                    "Claude Guard 守护中"
+                } else {
+                    gs.ui_lock_label.as_str()
+                };
+                format!("{} · 已锁定节点 / Global / TUN", base)
+            };
+            d2d.draw_text(
+                &lbl,
+                FRect::new(banner.x + 12.0, banner.y, banner.w - 24.0, banner.h),
+                TextKind::SmallBold,
+                fg,
+                AlignH::Left,
+                true,
+            );
         }
     }
 
@@ -2778,16 +2813,28 @@ fn render_settings(d2d: &mut D2DRenderer, ui: &mut UIState, cx: f32, cw: f32, di
     d2d.draw_card(c2, &p, false);
     d2d.draw_text("本地端口与传输策略", FRect::new(c2.x + 18.0, c2.y + 14.0, 200.0, 22.0), TextKind::CardTitle, p.text, AlignH::Left, false);
 
-    let s5_disp = if st.socks_addr.is_empty() { "127.0.0.1:10808".to_string() } else { st.socks_addr.clone() };
-    let hp_disp = if st.http_addr.is_empty() { ":10809".to_string() } else { st.http_addr.replace("127.0.0.1", "") };
+    let s5_disp = if st.socks_addr.is_empty() { "127.0.0.1:23457".to_string() } else { st.socks_addr.clone() };
+    let hp_disp = if st.http_addr.is_empty() { ":23456".to_string() } else { st.http_addr.replace("127.0.0.1", "") };
+    let lp_active = st.local_proxy.as_ref().map(|lp| lp.listeners_active).unwrap_or(true);
+    let lp_s5 = st.local_proxy.as_ref().map(|lp| lp.socks_port).unwrap_or_else(|| parse_port_from_addr(&st.socks_addr));
+    let lp_hp = st.local_proxy.as_ref().map(|lp| lp.http_port).unwrap_or_else(|| parse_port_from_addr(&st.http_addr));
+    let has_sensitive_port = is_sensitive_proxy_port(lp_s5) || is_sensitive_proxy_port(lp_hp);
+    let lp_tag = if lp_active { "监听中" } else { "纯TUN静音" };
     d2d.draw_text(
-        &format!("SOCKS5 {} · HTTP {}", s5_disp, hp_disp),
-        FRect::new(c2.x + 18.0, c2.y + 46.0, c2.w - 116.0, 26.0),
+        &format!("SOCKS5 {} · HTTP {} ({})", s5_disp, hp_disp, lp_tag),
+        FRect::new(c2.x + 18.0, c2.y + 46.0, c2.w - 178.0, 26.0),
         TextKind::Mono,
-        p.text,
+        if has_sensitive_port { p.amber } else { p.text },
         AlignH::Left,
         true,
     );
+    if has_sensitive_port {
+        let b_mig = FRect::new(c2.x + c2.w - 186.0, c2.y + 46.0, 88.0, 26.0);
+        ui.draw_btn(d2d, b_mig, "迁移高位端口", true, false, Action::MigrateSafePorts);
+    } else {
+        let b_sil = FRect::new(c2.x + c2.w - 166.0, c2.y + 46.0, 68.0, 26.0);
+        ui.draw_btn(d2d, b_sil, if lp_active { "静音端口" } else { "恢复监听" }, false, false, Action::ToggleListeners);
+    }
     let b_port = FRect::new(c2.x + c2.w - 92.0, c2.y + 46.0, 74.0, 26.0);
     ui.draw_btn(d2d, b_port, "修改端口", false, false, Action::EditPortsModal);
 
@@ -2921,6 +2968,9 @@ pub fn dispatch_action(
         }
         Action::ToggleConnect => {
             let busy = st.state == "connected" || st.state == "connecting";
+            if busy && !confirm_if_guard_locked(hwnd_raw, st, "断开安全隧道") {
+                return;
+            }
             client.post_empty(if busy { "/api/disconnect" } else { "/api/connect" });
         }
         Action::PingNow => client.send(CoreCmd::PingNow),
@@ -2930,8 +2980,8 @@ pub fn dispatch_action(
             }
         }
         Action::CopyTerminalProxy => {
-            let hp = if st.http_addr.is_empty() { "127.0.0.1:10809" } else { &st.http_addr };
-            let s5 = if st.socks_addr.is_empty() { "127.0.0.1:10808" } else { &st.socks_addr };
+            let hp = if st.http_addr.is_empty() { "127.0.0.1:23456" } else { &st.http_addr };
+            let s5 = if st.socks_addr.is_empty() { "127.0.0.1:23457" } else { &st.socks_addr };
             let cmd = format!(
                 "$env:HTTP_PROXY=\"http://{}\"; $env:HTTPS_PROXY=\"http://{}\"; $env:ALL_PROXY=\"socks5://{}\"",
                 hp, hp, s5
@@ -2944,6 +2994,9 @@ pub fn dispatch_action(
             }
         }
         Action::SwitchPrevNode | Action::SwitchNextNode => {
+            if !confirm_if_guard_locked(hwnd_raw, st, "切换代理节点") {
+                return;
+            }
             if !st.nodes.is_empty() {
                 let len = st.nodes.len();
                 let cur_pos = st
@@ -2960,10 +3013,25 @@ pub fn dispatch_action(
                 client.post_json("/api/nodes/select", serde_json::json!({ "index": target_idx }));
             }
         }
-        Action::SetRoute(m) => client.post_json("/api/mode/route", serde_json::json!({ "mode": m })),
+        Action::SetRoute(m) => {
+            if m != "global" && !confirm_if_guard_locked(hwnd_raw, st, "切换为非 Global 路由模式") {
+                return;
+            }
+            client.post_json("/api/mode/route", serde_json::json!({ "mode": m }));
+        }
         Action::SetTransport(t) => client.post_json("/api/mode/transport", serde_json::json!({ "transport": t })),
-        Action::ToggleIPv6 => client.post_json("/api/mode/ipv6", serde_json::json!({ "enabled": !st.enable_ipv6 })),
-        Action::ToggleTun => client.post_json("/api/tun/toggle", serde_json::json!({ "enabled": !st.tun_enabled })),
+        Action::ToggleIPv6 => {
+            if !st.enable_ipv6 && !confirm_if_guard_locked(hwnd_raw, st, "开启 IPv6 双栈") {
+                return;
+            }
+            client.post_json("/api/mode/ipv6", serde_json::json!({ "enabled": !st.enable_ipv6 }));
+        }
+        Action::ToggleTun => {
+            if st.tun_enabled && !confirm_if_guard_locked(hwnd_raw, st, "关闭 TUN 虚拟网卡") {
+                return;
+            }
+            client.post_json("/api/tun/toggle", serde_json::json!({ "enabled": !st.tun_enabled }));
+        }
         Action::InstallTunSvc(auto_en) => {
             client.send(CoreCmd::Post {
                 path: "/api/tun/service/install".to_string(),
@@ -2971,7 +3039,12 @@ pub fn dispatch_action(
                 ok_msg: Some("正在请求 UAC 授权安装服务...".to_string()),
             });
         }
-        Action::UninstallTunSvc => client.post_empty("/api/tun/service/uninstall"),
+        Action::UninstallTunSvc => {
+            if !confirm_if_guard_locked(hwnd_raw, st, "卸载 TUN 守护服务") {
+                return;
+            }
+            client.post_empty("/api/tun/service/uninstall");
+        }
         Action::SetTunMTU(mtu) => {
             client.post_json(
                 "/api/tun/settings",
@@ -2998,6 +3071,9 @@ pub fn dispatch_action(
             );
         }
         Action::ToggleTunStrict => {
+            if st.tun_strict_route && !confirm_if_guard_locked(hwnd_raw, st, "关闭 TUN 严格路由") {
+                return;
+            }
             let mtu = if st.tun_mtu > 0 { st.tun_mtu } else { 1500 };
             client.post_json(
                 "/api/tun/settings",
@@ -3011,6 +3087,9 @@ pub fn dispatch_action(
             );
         }
         Action::ToggleBlockStun => {
+            if effective_block_stun_bypass(st) && !confirm_if_guard_locked(hwnd_raw, st, "关闭 STUN 防泄露") {
+                return;
+            }
             client.set_block_stun_bypass(!effective_block_stun_bypass(st));
         }
         Action::EditBypassDomains => {
@@ -3081,6 +3160,9 @@ pub fn dispatch_action(
         Action::PingAll => client.send(CoreCmd::PingAllNodes),
         Action::DisconnectDraining => client.post_empty("/api/nodes/disconnect-draining"),
         Action::SelectNode(idx) => {
+            if !confirm_if_guard_locked(hwnd_raw, st, "切换代理节点") {
+                return;
+            }
             ui.confirm_delete = None;
             client.post_json("/api/nodes/select", serde_json::json!({ "index": idx }));
         }
@@ -3433,10 +3515,10 @@ pub fn dispatch_action(
         Action::ClearLogs => client.post_empty("/api/logs/clear"),
         Action::CopyDiag => client.send(CoreCmd::CopyDiagnostic),
         Action::EditPortsModal => {
-            let sp = st.socks_addr.rsplit(':').next().unwrap_or("10808");
-            let hp = st.http_addr.rsplit(':').next().unwrap_or("10809");
+            let sp = st.socks_addr.rsplit(':').next().unwrap_or("23457");
+            let hp = st.http_addr.rsplit(':').next().unwrap_or("23456");
             let init = format!("{},{}", sp, hp);
-            if let Some(val) = prompt_text_dialog(hwnd_raw, "修改本地代理端口", "格式: SOCKS5端口,HTTP端口（如 10808,10809）:", &init, false) {
+            if let Some(val) = prompt_text_dialog(hwnd_raw, "修改本地代理端口", "格式: SOCKS5端口,HTTP端口（推荐高位端口，如 23457,23456）:", &init, false) {
                 let parts: Vec<&str> = val.split(',').map(|s| s.trim()).collect();
                 if parts.len() == 2 {
                     if let (Ok(s), Ok(h)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
@@ -3444,6 +3526,16 @@ pub fn dispatch_action(
                     }
                 }
             }
+        }
+        Action::MigrateSafePorts => {
+            client.post_json("/api/settings/ports", serde_json::json!({ "socks_port": 23457, "http_port": 23456 }));
+        }
+        Action::ToggleListeners => {
+            let lp_active = st.local_proxy.as_ref().map(|lp| lp.listeners_active).unwrap_or(true);
+            if !lp_active && !confirm_if_guard_locked(hwnd_raw, st, "重新开启本地代理监听端口") {
+                return;
+            }
+            client.post_json("/api/proxy/listeners", serde_json::json!({ "enabled": !lp_active }));
         }
         Action::EditParamsModal => {
             let init = format!("{},{},{}", st.up_mbps, st.down_mbps, st.hop_range);
@@ -3470,6 +3562,41 @@ pub fn dispatch_action(
 
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn parse_port_from_addr(addr: &str) -> i32 {
+    addr.rsplit(':').next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0)
+}
+
+pub fn is_sensitive_proxy_port(port: i32) -> bool {
+    matches!(port, 7890 | 7891 | 7892 | 7897 | 9090 | 1080 | 10808 | 10809 | 2080)
+}
+
+pub fn is_guard_ui_locked(st: &StatusSnapshot) -> bool {
+    st.guard_session.as_ref().map(|g| g.active && g.ui_locked).unwrap_or(false)
+}
+
+pub fn confirm_if_guard_locked(hwnd_raw: isize, st: &StatusSnapshot, action_label: &str) -> bool {
+    if !is_guard_ui_locked(st) {
+        return true;
+    }
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+    let title = wide_z("Claude Guard 守护锁定提示");
+    let body = wide_z(&format!(
+        "当前正处于 Claude Guard 守护锁定状态。\n\n操作「{}」将立即触发 Claude Guard 熔断并强杀 Claude 进程！\n\n确定仍要继续吗？",
+        action_label
+    ));
+    let ret = unsafe {
+        MessageBoxW(
+            HWND(hwnd_raw as *mut _),
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    ret == IDYES
 }
 
 /// Native Win32 modal input dialog with Per-Monitor High-DPI scaling, ClearType Microsoft YaHei UI font,

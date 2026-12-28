@@ -222,6 +222,21 @@ func QueryFullSystemProxy() (ProxySnapshot, error) {
 	}
 	snap.Server = readSZ("ProxyServer")
 	snap.Override = readSZ("ProxyOverride")
+	pacName, _ := syscall.UTF16PtrFromString("AutoConfigURL")
+	var pacBuf [1024]uint16
+	pacLen := uint32(len(pacBuf) * 2)
+	var pacType uint32
+	if rc, _, _ := procRegQueryValue.Call(
+		hKey,
+		uintptr(unsafe.Pointer(pacName)),
+		0,
+		uintptr(unsafe.Pointer(&pacType)),
+		uintptr(unsafe.Pointer(&pacBuf[0])),
+		uintptr(unsafe.Pointer(&pacLen)),
+	); rc == 0 {
+		snap.HasAutoConfigURL = true
+		snap.AutoConfigURL = syscall.UTF16ToString(pacBuf[:])
+	}
 	return snap, nil
 }
 
@@ -262,6 +277,13 @@ func ApplySystemProxySnapshot(snap ProxySnapshot) error {
 	}
 	writeSZ("ProxyServer", snap.Server)
 	writeSZ("ProxyOverride", snap.Override)
+	pacName, _ := syscall.UTF16PtrFromString("AutoConfigURL")
+	if snap.HasAutoConfigURL && snap.AutoConfigURL != "" {
+		ub, _ := syscall.UTF16FromString(snap.AutoConfigURL)
+		procRegSetValueEx.Call(hKey, uintptr(unsafe.Pointer(pacName)), 0, uintptr(regSz), uintptr(unsafe.Pointer(&ub[0])), uintptr(len(ub)*2))
+	} else {
+		procRegDeleteValue.Call(hKey, uintptr(unsafe.Pointer(pacName)))
+	}
 	refreshSysProxy()
 	return nil
 }

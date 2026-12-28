@@ -74,6 +74,78 @@ func TestDaemonActiveBypassCleansStunRoutesAndFlushesDNS(t *testing.T) {
 	}
 }
 
+func TestDaemonDualModeLockdownAndProtectedBypass(t *testing.T) {
+	d := newServiceDaemon()
+	fakeLD := &fakeLockdownController{}
+	d.lockdown = fakeLD
+
+	// 1. Enable block_all
+	bAll, _ := json.Marshal(tunsvc.LockdownRequest{
+		AppPaths:            []string{`C:\Windows\System32\cmd.exe`},
+		CallerPID:           12345,
+		Mode:                tunsvc.LockdownModeAll,
+		PersistOnCallerExit: false,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/lockdown/enable", bytes.NewReader(bAll))
+	req.Header.Set(tunsvc.ClientHdr, tunsvc.ClientHdrV)
+	rec := httptest.NewRecorder()
+	d.httpSrv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for block_all, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var st tunsvc.StatusResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &st)
+	if !st.LockdownActive || st.LockdownMode != tunsvc.LockdownModeAll {
+		t.Fatalf("expected lockdown_mode=block_all, got active=%v mode=%q", st.LockdownActive, st.LockdownMode)
+	}
+
+	// 2. Atomic switch block_all -> tun_only
+	bTun, _ := json.Marshal(tunsvc.LockdownRequest{
+		AppPaths:  []string{`C:\Windows\System32\cmd.exe`},
+		CallerPID: 12345,
+		Mode:      tunsvc.LockdownModeTun,
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/lockdown/enable", bytes.NewReader(bTun))
+	req2.Header.Set(tunsvc.ClientHdr, tunsvc.ClientHdrV)
+	rec2 := httptest.NewRecorder()
+	d.httpSrv.Handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for tun_only, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &st)
+	if !st.LockdownActive || st.LockdownMode != tunsvc.LockdownModeTun {
+		t.Fatalf("expected lockdown_mode=tun_only, got active=%v mode=%q", st.LockdownActive, st.LockdownMode)
+	}
+
+	// 3. Disable -> none
+	req3 := httptest.NewRequest(http.MethodPost, "/lockdown/disable", nil)
+	req3.Header.Set(tunsvc.ClientHdr, tunsvc.ClientHdrV)
+	rec3 := httptest.NewRecorder()
+	d.httpSrv.Handler.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 for disable, got %d", rec3.Code)
+	}
+	_ = json.Unmarshal(rec3.Body.Bytes(), &st)
+	if st.LockdownActive || st.LockdownMode != tunsvc.LockdownModeNone {
+		t.Fatalf("expected lockdown_mode=none, got active=%v mode=%q", st.LockdownActive, st.LockdownMode)
+	}
+
+	// 4. Reject protected domain in /routes/bypass and record last_error
+	badByp, _ := json.Marshal(tunsvc.BypassRequest{
+		BypassDomains: []string{"claude.ai"},
+	})
+	req4 := httptest.NewRequest(http.MethodPost, "/routes/bypass", bytes.NewReader(badByp))
+	req4.Header.Set(tunsvc.ClientHdr, tunsvc.ClientHdrV)
+	rec4 := httptest.NewRecorder()
+	d.httpSrv.Handler.ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for protected bypass domain, got %d", rec4.Code)
+	}
+	if d.snapshotStatus().LastError == "" {
+		t.Fatal("expected last_error recorded when rejecting protected bypass domain")
+	}
+}
+
 func TestStopTUNLockedWithOptionsKeepNRPT(t *testing.T) {
 	d := newServiceDaemon()
 	fullCalls := 0
@@ -102,6 +174,7 @@ func TestStopTUNLockedWithOptionsKeepNRPT(t *testing.T) {
 
 type fakeLockdownController struct {
 	enabledApps []string
+	lastMode    string
 	lastLUID    uint64
 	lastV6      bool
 	updateCalls int
@@ -109,10 +182,20 @@ type fakeLockdownController struct {
 }
 
 func (f *fakeLockdownController) Enable(appPaths []string, tunLUID uint64, allowIPv6 bool) ([]string, error) {
+	return f.EnableWithMode(appPaths, tunsvc.LockdownModeTun, tunLUID, allowIPv6)
+}
+func (f *fakeLockdownController) EnableWithMode(appPaths []string, mode string, tunLUID uint64, allowIPv6 bool) ([]string, error) {
 	f.enabledApps = append([]string(nil), appPaths...)
+	f.lastMode = mode
 	f.lastLUID = tunLUID
 	f.lastV6 = allowIPv6
 	return append([]string(nil), appPaths...), nil
+}
+func (f *fakeLockdownController) Mode() string {
+	if f.lastMode == "" {
+		return tunsvc.LockdownModeNone
+	}
+	return f.lastMode
 }
 func (f *fakeLockdownController) UpdateTunLUID(tunLUID uint64, allowIPv6 bool) error {
 	f.lastLUID = tunLUID

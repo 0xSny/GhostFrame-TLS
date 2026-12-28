@@ -50,10 +50,12 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 // ProxySnapshot captures system proxy settings before GhostFrame modifies them.
 type ProxySnapshot struct {
-	Enabled  bool   `json:"enabled"`
-	Server   string `json:"server"`
-	Override string `json:"override"`
-	Applied  string `json:"applied,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	Server           string `json:"server"`
+	Override         string `json:"override"`
+	AutoConfigURL    string `json:"auto_config_url,omitempty"`
+	HasAutoConfigURL bool   `json:"has_auto_config_url,omitempty"`
+	Applied          string `json:"applied,omitempty"`
 }
 
 var (
@@ -359,4 +361,66 @@ func RecoverSystemProxyIfDirtyFor(backupPath, expectedHTTPAddr string) (bool, er
 		return true, serr
 	}
 	return false, nil
+}
+
+// SuspendWinINETForTun pauses both WinINET ProxyEnable and AutoConfigURL (PAC) while TUN is active,
+// persisting the exact pre-TUN snapshot so Electron resolveProxy cannot observe stale proxy strings.
+func SuspendWinINETForTun(backupPath string) error {
+	sysProxyBackupMu.Lock()
+	defer sysProxyBackupMu.Unlock()
+
+	cur, err := QueryFullSystemProxy()
+	if err != nil {
+		return fmt.Errorf("query WinINET before TUN suspend: %w", err)
+	}
+	needSuspend := cur.Enabled || cur.HasAutoConfigURL || strings.TrimSpace(cur.AutoConfigURL) != ""
+	if !needSuspend {
+		return nil
+	}
+
+	if backupPath != "" {
+		if _, statErr := os.Stat(backupPath); os.IsNotExist(statErr) {
+			b, jerr := json.MarshalIndent(cur, "", "  ")
+			if jerr != nil {
+				return jerr
+			}
+			if werr := writeFileAtomic(backupPath, b, 0o600); werr != nil {
+				return fmt.Errorf("persist WinINET TUN backup: %w", werr)
+			}
+		}
+	}
+
+	suspended := cur
+	suspended.Enabled = false
+	suspended.AutoConfigURL = ""
+	suspended.HasAutoConfigURL = false
+	return ApplySystemProxySnapshot(suspended)
+}
+
+// RestoreWinINETAfterTun restores WinINET ProxyEnable and AutoConfigURL (PAC) from backupPath
+// and removes the backup file. Safe to call when no backup file exists.
+func RestoreWinINETAfterTun(backupPath string) error {
+	if backupPath == "" {
+		return nil
+	}
+	sysProxyBackupMu.Lock()
+	defer sysProxyBackupMu.Unlock()
+
+	b, err := os.ReadFile(backupPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read WinINET TUN backup: %w", err)
+	}
+	var snap ProxySnapshot
+	if jerr := json.Unmarshal(b, &snap); jerr != nil {
+		_ = os.Rename(backupPath, backupPath+".corrupt")
+		return fmt.Errorf("corrupt WinINET TUN backup preserved as %s.corrupt: %w", backupPath, jerr)
+	}
+	if aerr := ApplySystemProxySnapshot(snap); aerr != nil {
+		return aerr
+	}
+	_ = os.Remove(backupPath)
+	return nil
 }

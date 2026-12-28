@@ -33,11 +33,14 @@ const (
 
 var (
 	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
+	wtsapi32                = windows.NewLazySystemDLL("wtsapi32.dll")
 	pCreateNamedPipeW       = kernel32.NewProc("CreateNamedPipeW")
 	pConnectNamedPipe       = kernel32.NewProc("ConnectNamedPipe")
 	pDisconnectNamedPipe    = kernel32.NewProc("DisconnectNamedPipe")
 	pWaitNamedPipeW         = kernel32.NewProc("WaitNamedPipeW")
 	pWaitForMultipleObjects = kernel32.NewProc("WaitForMultipleObjects")
+	pWTSGetActiveConsole    = wtsapi32.NewProc("WTSGetActiveConsoleSessionId")
+	pWTSQueryUserToken      = wtsapi32.NewProc("WTSQueryUserToken")
 )
 
 type pipeAddr string
@@ -178,13 +181,83 @@ type PipeListener struct {
 	nextH  windows.Handle
 }
 
-// ListenPipe creates a new local-only Named Pipe listener at pipeName.
+func resolveActiveConsoleUserSID() string {
+	if pWTSGetActiveConsole.Find() != nil || pWTSQueryUserToken.Find() != nil {
+		return ""
+	}
+	sessID, _, _ := pWTSGetActiveConsole.Call()
+	if uint32(sessID) == 0xFFFFFFFF {
+		return ""
+	}
+	var tok windows.Token
+	r1, _, _ := pWTSQueryUserToken.Call(sessID, uintptr(unsafe.Pointer(&tok)))
+	if r1 == 0 || tok == 0 {
+		return ""
+	}
+	defer tok.Close()
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return ""
+	}
+	return tu.User.Sid.String()
+}
+
+func resolveCurrentProcessUserSID() string {
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return ""
+	}
+	return tu.User.Sid.String()
+}
+
+// buildStrictPipeSD builds an explicit DACL allowing only SYSTEM, Builtin Administrators,
+// and the current logged-in user, while explicitly denying AppContainer and enforcing
+// Medium Mandatory Integrity Level (blocking Low-IL sandbox processes).
+func buildStrictPipeSD(currentUserOnly bool) (*windows.SECURITY_DESCRIPTOR, error) {
+	userSID := ""
+	if currentUserOnly {
+		userSID = resolveCurrentProcessUserSID()
+	} else {
+		// When running as LocalSystem service, prefer the active console interactive user SID.
+		procSID := resolveCurrentProcessUserSID()
+		if procSID == "S-1-5-18" {
+			userSID = resolveActiveConsoleUserSID()
+		} else {
+			userSID = procSID
+		}
+	}
+	clientACE := "(A;;GRGW;;;IU)"
+	if userSID != "" {
+		clientACE = "(A;;GRGW;;;" + userSID + ")"
+	}
+	// Explicit deny for AppContainer (AC), allow SYSTEM (SY) + BA + active user, and Medium-IL label.
+	sddl := "D:P(D;;GA;;;AC)(A;;GA;;;SY)(A;;GA;;;BA)" + clientACE + "S:(ML;;NW;;;ME)"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err == nil {
+		return sd, nil
+	}
+	// Fallback without SACL if the caller token lacks label privileges.
+	sddlNoSACL := "D:P(D;;GA;;;AC)(A;;GA;;;SY)(A;;GA;;;BA)" + clientACE
+	return windows.SecurityDescriptorFromString(sddlNoSACL)
+}
+
+// ListenPipe creates a new local-only Named Pipe listener at pipeName with strict ACLs.
 func ListenPipe(pipeName string) (*PipeListener, error) {
+	return listenPipeWithMode(pipeName, false)
+}
+
+// ListenPipeCurrentUser creates a Named Pipe listener restricted strictly to the current user,
+// SYSTEM, and Builtin Administrators (denying AppContainer / Low-IL sandboxes).
+func ListenPipeCurrentUser(pipeName string) (*PipeListener, error) {
+	return listenPipeWithMode(pipeName, true)
+}
+
+func listenPipeWithMode(pipeName string, currentUserOnly bool) (*PipeListener, error) {
 	if pipeName == "" {
 		pipeName = PipeName
 	}
-	// Allow SYSTEM (GA), Builtin Administrators (GA), and local Authenticated Users (GRGW).
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)")
+	sd, err := buildStrictPipeSD(currentUserOnly)
 	if err != nil {
 		return nil, fmt.Errorf("pipe security descriptor: %w", err)
 	}

@@ -25,7 +25,7 @@ import (
 )
 
 // Version is the canonical release identifier (overridable via -ldflags -X).
-var Version = "v4.2.43"
+var Version = "v4.2.44"
 
 type ConnState string
 
@@ -125,6 +125,11 @@ type Engine struct {
 	systemLookupIPFn     func(context.Context, string, string) ([]net.IP, error)
 	socksSrv             *SOCKS5Server
 	httpSrv              *HTTPProxyServer
+	internalTunSrv       *SOCKS5Server
+	internalTunAddr      string
+	listenersSilenced    atomic.Bool
+	onStateEventMu       sync.RWMutex
+	onStateEventFn       func(eventType string, payload map[string]any)
 	portBindingsMu       sync.Mutex
 	portSlots            []*portBindingSlot
 	sysProxyApplied      bool
@@ -185,6 +190,7 @@ type Engine struct {
 	exitMonitorMu    sync.RWMutex
 	exitMonitor      ExitMonitorSnapshot
 	exitProbeRunning atomic.Bool
+	exitProbePending atomic.Bool
 	exitProbeWake    chan struct{}
 
 	stopStats chan struct{}
@@ -270,8 +276,8 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		stopStats:         make(chan struct{}),
 		config: ClientConfig{
 			RouteMode: RouteRule,
-			SocksAddr: "127.0.0.1:10808",
-			HTTPAddr:  "127.0.0.1:10809",
+			SocksAddr: DefaultSocksAddr,
+			HTTPAddr:  DefaultHTTPAddr,
 			SysProxy:  false,
 		},
 	}
@@ -355,6 +361,14 @@ func NewEngine(cfgPath string) (*Engine, error) {
 		_, _ = e.RecoverSystemProxyIfDirty()
 	}
 
+	if len(e.config.TunBypassDomains) > 0 {
+		kept, removed := FilterProtectedBypassDomains(e.config.TunBypassDomains)
+		if len(removed) > 0 {
+			e.config.TunBypassDomains = kept
+			e.Logf("[Security] 已自动从 tun_bypass_domains 移除受保护风控/AI 域名: %s", strings.Join(removed, ", "))
+		}
+	}
+
 	e.socksSrv = NewSOCKS5Server(e.config.SocksAddr, e)
 	e.httpSrv = NewHTTPProxyServer(e.config.HTTPAddr, e)
 	e.mu.Lock()
@@ -372,6 +386,9 @@ func (e *Engine) RecoverSystemProxyIfDirty() (bool, error) {
 	httpAddr := e.config.HTTPAddr
 	e.mu.RUnlock()
 	recovered, rerr := RecoverSystemProxyIfDirtyFor(backupPath, httpAddr)
+	if werr := RestoreWinINETAfterTun(e.tunWinINETBackupPath()); werr != nil {
+		e.Logf("WinINET/PAC recovery warning: %v", werr)
+	}
 	if recovered {
 		if rerr == nil {
 			e.Logf("Recovered pre-crash Windows system proxy settings cleanly")
@@ -414,6 +431,7 @@ func (e *Engine) StartServers() error {
 		_ = e.socksSrv.Close()
 		return fmt.Errorf("http proxy listen on %s: %w", e.config.HTTPAddr, err)
 	}
+	e.listenersSilenced.Store(false)
 	e.Logf("HTTP proxy listening on %s", e.config.HTTPAddr)
 
 	e.startPortBindings()
@@ -439,10 +457,13 @@ func (e *Engine) StartServersAutoFallback() error {
 
 	sHost := splitHostOrDefault(origSocks)
 	hHost := splitHostOrDefault(origHTTP)
-	candidates := [][2]int{{10808, 10809}, {10818, 10819}, {17890, 17891}, {20808, 20809}, {27890, 27891}}
+	candidates := [][2]int{{23457, 23456}, {25457, 25456}, {28457, 28456}, {33457, 33456}, {43457, 43456}}
 
 	tryPair := func(sAddr, hAddr string) bool {
 		if sAddr == origSocks && hAddr == origHTTP {
+			return false
+		}
+		if IsSensitiveProxyPort(ParseAddrPort(sAddr)) || IsSensitiveProxyPort(ParseAddrPort(hAddr)) {
 			return false
 		}
 		e.OverrideListenAddrs(sAddr, hAddr)
@@ -529,35 +550,43 @@ func (e *Engine) SetProxyPorts(socksPort, httpPort int) error {
 
 	var newSocksSrv *SOCKS5Server
 	var newHTTPSrv *HTTPProxyServer
+	silenced := e.listenersSilenced.Load()
 
-	if newSocksAddr != oldSocksAddr || e.socksSrv == nil || e.socksSrv.Addr() == nil {
-		newSocksSrv = NewSOCKS5Server(newSocksAddr, e)
-		if err := newSocksSrv.Start(); err != nil {
-			return fmt.Errorf("SOCKS5 端口 %d 已被占用或无法监听: %w", socksPort, err)
-		}
-	}
-	if newHTTPAddr != oldHTTPAddr || e.httpSrv == nil || e.httpSrv.Addr() == nil {
-		newHTTPSrv = NewHTTPProxyServer(newHTTPAddr, e)
-		if err := newHTTPSrv.Start(); err != nil {
-			if newSocksSrv != nil {
-				_ = newSocksSrv.Close()
+	if !silenced {
+		if newSocksAddr != oldSocksAddr || e.socksSrv == nil || e.socksSrv.Addr() == nil {
+			newSocksSrv = NewSOCKS5Server(newSocksAddr, e)
+			if err := newSocksSrv.Start(); err != nil {
+				return fmt.Errorf("SOCKS5 端口 %d 已被占用或无法监听: %w", socksPort, err)
 			}
-			return fmt.Errorf("HTTP 端口 %d 已被占用或无法监听: %w", httpPort, err)
+		}
+		if newHTTPAddr != oldHTTPAddr || e.httpSrv == nil || e.httpSrv.Addr() == nil {
+			newHTTPSrv = NewHTTPProxyServer(newHTTPAddr, e)
+			if err := newHTTPSrv.Start(); err != nil {
+				if newSocksSrv != nil {
+					_ = newSocksSrv.Close()
+				}
+				return fmt.Errorf("HTTP 端口 %d 已被占用或无法监听: %w", httpPort, err)
+			}
 		}
 	}
 
 	e.mu.Lock()
 	var oldSocks *SOCKS5Server
 	var oldHTTP *HTTPProxyServer
-	if newSocksSrv != nil {
-		oldSocks = e.socksSrv
-		e.socksSrv = newSocksSrv
+	if silenced {
 		e.config.SocksAddr = newSocksAddr
-	}
-	if newHTTPSrv != nil {
-		oldHTTP = e.httpSrv
-		e.httpSrv = newHTTPSrv
 		e.config.HTTPAddr = newHTTPAddr
+	} else {
+		if newSocksSrv != nil {
+			oldSocks = e.socksSrv
+			e.socksSrv = newSocksSrv
+			e.config.SocksAddr = newSocksAddr
+		}
+		if newHTTPSrv != nil {
+			oldHTTP = e.httpSrv
+			e.httpSrv = newHTTPSrv
+			e.config.HTTPAddr = newHTTPAddr
+		}
 	}
 	connected := e.state == StateConnected
 	routeMode := e.config.RouteMode
@@ -574,7 +603,7 @@ func (e *Engine) SetProxyPorts(socksPort, httpPort int) error {
 		e.Logf("SaveConfig warning after port swap: %v", err)
 	}
 
-	if connected && routeMode != RouteCore && !e.tunSuppressSysProxy.Load() {
+	if !silenced && connected && routeMode != RouteCore && !e.tunSuppressSysProxy.Load() {
 		if err := UpdateSystemProxyBackupApplied(e.proxyBackupPath, newHTTPAddr); err != nil {
 			e.Logf("Failed to update proxy backup applied addr to %s: %v", newHTTPAddr, err)
 		}
@@ -589,7 +618,13 @@ func (e *Engine) SetProxyPorts(socksPort, httpPort int) error {
 		}
 	}
 
-	e.Logf("Proxy ports hot-swapped cleanly: SOCKS5 %s / HTTP %s", newSocksAddr, newHTTPAddr)
+	e.emitStateEvent("config_changed", map[string]any{
+		"field":            "local_proxy",
+		"http_port":        httpPort,
+		"socks_port":       socksPort,
+		"listeners_active": !silenced,
+	})
+	e.Logf("Proxy ports hot-swapped cleanly: SOCKS5 %s / HTTP %s (listeners_active=%v)", newSocksAddr, newHTTPAddr, !silenced)
 	return nil
 }
 
@@ -968,6 +1003,7 @@ func (e *Engine) SelectNode(idx int) error {
 	}
 	e.clearExitMonitor()
 	e.triggerExitMonitorProbe()
+	e.emitStateEvent("node_changed", map[string]any{"active_node": idx})
 	if needSysProxy {
 		if serr := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); serr != nil {
 			e.Logf("Failed to enable system proxy: %v", serr)
@@ -1231,7 +1267,170 @@ func (e *Engine) SetRouteMode(mode RouteMode) error {
 	}
 
 	e.Logf("Route mode changed to: %s", mode)
-	return e.SaveConfig()
+	err := e.SaveConfig()
+	e.emitStateEvent("route_changed", map[string]any{"route_mode": string(mode)})
+	return err
+}
+
+// SetOnStateEvent registers a callback fired on route, node, TUN, exit, or config changes.
+func (e *Engine) SetOnStateEvent(fn func(eventType string, payload map[string]any)) {
+	e.onStateEventMu.Lock()
+	e.onStateEventFn = fn
+	e.onStateEventMu.Unlock()
+}
+
+func (e *Engine) emitStateEvent(eventType string, payload map[string]any) {
+	e.onStateEventMu.RLock()
+	fn := e.onStateEventFn
+	e.onStateEventMu.RUnlock()
+	if fn != nil {
+		fn(eventType, payload)
+	}
+}
+
+// SetInternalTunSocksListener mounts a SOCKS5 server on an internal non-TCP listener
+// (e.g. a restricted Windows Named Pipe) so Zero-Listener TUN mode works without TCP ports.
+func (e *Engine) SetInternalTunSocksListener(ln net.Listener, addr string) error {
+	srv := newSOCKS5ServerWithBackend(addr, e)
+	if err := srv.ServeListener(ln); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	prev := e.internalTunSrv
+	e.internalTunSrv = srv
+	e.internalTunAddr = addr
+	e.mu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+	return nil
+}
+
+// TunUpstreamAddr returns the internal pipe upstream address when mounted, otherwise SocksListenAddr().
+func (e *Engine) TunUpstreamAddr() string {
+	e.mu.RLock()
+	addr := e.internalTunAddr
+	e.mu.RUnlock()
+	if addr != "" {
+		return addr
+	}
+	return e.SocksListenAddr()
+}
+
+// ListenersActive reports whether local TCP HTTP/SOCKS5 proxy listeners are currently bound.
+func (e *Engine) ListenersActive() bool {
+	if e.listenersSilenced.Load() {
+		return false
+	}
+	e.mu.RLock()
+	sSrv := e.socksSrv
+	hSrv := e.httpSrv
+	e.mu.RUnlock()
+	return (sSrv != nil && sSrv.Addr() != nil) || (hSrv != nil && hSrv.Addr() != nil)
+}
+
+// LocalProxyStatus returns the local proxy port and listener state summary.
+func (e *Engine) LocalProxyStatus() LocalProxyStatus {
+	e.mu.RLock()
+	sAddr := e.config.SocksAddr
+	hAddr := e.config.HTTPAddr
+	sSrv := e.socksSrv
+	hSrv := e.httpSrv
+	e.mu.RUnlock()
+	active := !e.listenersSilenced.Load() && ((sSrv != nil && sSrv.Addr() != nil) || (hSrv != nil && hSrv.Addr() != nil))
+	return LocalProxyStatus{
+		HTTPPort:         ParseAddrPort(hAddr),
+		SocksPort:        ParseAddrPort(sAddr),
+		MixedPort:        0,
+		ListenersActive:  active,
+		SilenceSupported: true,
+	}
+}
+
+// SetLocalProxyListenersEnabled closes (false) or restores (true) all local TCP proxy listeners
+// (HTTP, SOCKS5, and per-node port bindings) without affecting the internal TUN pipe upstream.
+func (e *Engine) SetLocalProxyListenersEnabled(enabled bool) error {
+	e.portSwapMu.Lock()
+	defer e.portSwapMu.Unlock()
+
+	if !enabled {
+		if e.listenersSilenced.Load() {
+			return nil
+		}
+		e.mu.Lock()
+		sSrv := e.socksSrv
+		hSrv := e.httpSrv
+		httpAddr := e.config.HTTPAddr
+		wasApplied := e.sysProxyApplied
+		e.sysProxyApplied = false
+		e.mu.Unlock()
+
+		if wasApplied {
+			_ = DisableAndRestoreSystemProxyFor(e.proxyBackupPath, httpAddr)
+		}
+		if sSrv != nil {
+			_ = sSrv.Close()
+		}
+		if hSrv != nil {
+			_ = hSrv.Close()
+		}
+		e.closePortBindings()
+		e.listenersSilenced.Store(true)
+		e.Logf("[Security] 纯 TUN 静音模式已开启：本地 HTTP/SOCKS 监听端口已全部关闭")
+		e.emitStateEvent("config_changed", map[string]any{
+			"field":            "local_proxy",
+			"listeners_active": false,
+		})
+		return nil
+	}
+
+	if !e.listenersSilenced.Load() && e.ListenersActive() {
+		return nil
+	}
+	e.mu.RLock()
+	socksAddr := e.config.SocksAddr
+	httpAddr := e.config.HTTPAddr
+	connected := e.state == StateConnected
+	routeMode := e.config.RouteMode
+	e.mu.RUnlock()
+
+	newSocks := NewSOCKS5Server(socksAddr, e)
+	if err := newSocks.Start(); err != nil {
+		return fmt.Errorf("恢复 SOCKS5 监听 %s 失败: %w", socksAddr, err)
+	}
+	newHTTP := NewHTTPProxyServer(httpAddr, e)
+	if err := newHTTP.Start(); err != nil {
+		_ = newSocks.Close()
+		return fmt.Errorf("恢复 HTTP 监听 %s 失败: %w", httpAddr, err)
+	}
+	e.mu.Lock()
+	e.socksSrv = newSocks
+	e.httpSrv = newHTTP
+	e.mu.Unlock()
+	e.listenersSilenced.Store(false)
+	e.startPortBindings()
+
+	if connected && routeMode != RouteCore && !e.tunSuppressSysProxy.Load() {
+		if err := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); err == nil {
+			e.mu.Lock()
+			e.sysProxyApplied = true
+			e.mu.Unlock()
+		}
+	}
+	e.Logf("[Security] 本地代理监听已恢复: SOCKS5 %s / HTTP %s", socksAddr, httpAddr)
+	e.emitStateEvent("config_changed", map[string]any{
+		"field":            "local_proxy",
+		"listeners_active": true,
+	})
+	return nil
+}
+
+// tunWinINETBackupPath returns the backup file path used when suspending WinINET/PAC for TUN.
+func (e *Engine) tunWinINETBackupPath() string {
+	if e.ruleDataDir == "" {
+		return ""
+	}
+	return filepath.Join(e.ruleDataDir, "tun_wininet_backup.json")
 }
 
 // SocksListenAddr returns the live SOCKS5 listener address (falling back to config.SocksAddr).
@@ -1266,6 +1465,10 @@ func (e *Engine) SetTunConfig(enabled bool, mtu int, strictRoute bool, bypassDom
 	if mtu < 576 || mtu > 9000 {
 		mtu = 1500
 	}
+	if err := ValidateBypassDomains(bypassDomains); err != nil {
+		e.Logf("[Security] 拒绝非法的 tun_bypass_domains 配置: %v", err)
+		return err
+	}
 	clean := make([]string, 0, len(bypassDomains))
 	for _, d := range bypassDomains {
 		d = strings.TrimSpace(strings.ToLower(d))
@@ -1280,7 +1483,13 @@ func (e *Engine) SetTunConfig(enabled bool, mtu int, strictRoute bool, bypassDom
 	e.config.TunStrictRoute = &sr
 	e.config.TunBypassDomains = clean
 	e.mu.Unlock()
-	return e.SaveConfig()
+	err := e.SaveConfig()
+	e.emitStateEvent("config_changed", map[string]any{
+		"field":            "tun_config",
+		"tun_enabled":      enabled,
+		"tun_strict_route": strictRoute,
+	})
+	return err
 }
 
 // TunStack returns the configured TUN protocol stack ("mixed", "gvisor", "system"), defaulting to "mixed".
@@ -1334,7 +1543,7 @@ func (e *Engine) ExternalTunActive() bool {
 // SetExternalTunActive coordinates Engine's DNS bypass and WinINET system proxy state
 // with an external desktop TUN adapter (KestrelMaxService).
 func (e *Engine) SetExternalTunActive(active bool) {
-	e.tunSuppressSysProxy.Store(active)
+	prev := e.tunSuppressSysProxy.Swap(active)
 	e.SetDirectDNSBypass(active)
 
 	e.mu.RLock()
@@ -1344,6 +1553,7 @@ func (e *Engine) SetExternalTunActive(active bool) {
 	wasApplied := e.sysProxyApplied
 	e.mu.RUnlock()
 
+	wininetBak := e.tunWinINETBackupPath()
 	if active {
 		if wasApplied {
 			_ = DisableAndRestoreSystemProxyFor(e.proxyBackupPath, httpAddr)
@@ -1352,10 +1562,27 @@ func (e *Engine) SetExternalTunActive(active bool) {
 			e.mu.Unlock()
 			e.Logf("[TUN] System proxy suspended while TUN is active")
 		}
+		if err := SuspendWinINETForTun(wininetBak); err != nil {
+			e.Logf("[TUN] Suspend WinINET/PAC warning: %v", err)
+		}
+		if !prev {
+			e.triggerExitMonitorProbe()
+			e.emitStateEvent("tun_changed", map[string]any{"tun_active": true})
+		}
 		return
 	}
 
-	if connected && mode != RouteCore && !wasApplied {
+	if prev && e.listenersSilenced.Load() {
+		if err := e.SetLocalProxyListenersEnabled(true); err != nil {
+			e.Logf("[TUN] Failed to restore silenced local proxy listeners: %v", err)
+		}
+	}
+
+	if err := RestoreWinINETAfterTun(wininetBak); err != nil {
+		e.Logf("[TUN] Restore WinINET/PAC warning: %v", err)
+	}
+
+	if connected && mode != RouteCore && !wasApplied && !e.listenersSilenced.Load() {
 		if err := EnableSystemProxyWithBackup(httpAddr, e.proxyBackupPath); err != nil {
 			e.Logf("Failed to restore system proxy after TUN stopped: %v", err)
 		} else {
@@ -1364,6 +1591,10 @@ func (e *Engine) SetExternalTunActive(active bool) {
 			e.mu.Unlock()
 			e.Logf("[TUN] System proxy restored (%s)", httpAddr)
 		}
+	}
+	if prev {
+		e.triggerExitMonitorProbe()
+		e.emitStateEvent("tun_changed", map[string]any{"tun_active": false})
 	}
 }
 
@@ -1642,7 +1873,9 @@ func (e *Engine) SetEnableIPv6(enabled bool) error {
 		stateWord = "开启 (IPv4 + IPv6 双栈)"
 	}
 	e.Logf("IPv6 双栈分流开关已%s", stateWord)
-	return e.SaveConfig()
+	err := e.SaveConfig()
+	e.emitStateEvent("config_changed", map[string]any{"field": "enable_ipv6", "enable_ipv6": enabled})
+	return err
 }
 
 // BlockStunBypass reports whether WebRTC/STUN/TURN physical bypass blocking is enabled.
@@ -1667,7 +1900,9 @@ func (e *Engine) SetBlockStunBypass(enabled bool) error {
 		stateWord = "开启 (强制 STUN/TURN 走代理防泄露)"
 	}
 	e.Logf("STUN 防泄露开关已%s", stateWord)
-	return e.SaveConfig()
+	err := e.SaveConfig()
+	e.emitStateEvent("config_changed", map[string]any{"field": "block_stun_bypass", "block_stun_bypass": enabled})
+	return err
 }
 
 // AllowHTTP3 reports whether proxied UDP 443 HTTP/3 (QUIC) is forwarded instead of returning
@@ -4626,6 +4861,7 @@ func (e *Engine) OnSystemWake() {
 	e.mu.RUnlock()
 	if connected && sched != nil {
 		sched.OnSystemWake()
+		e.triggerExitMonitorProbe()
 		go e.wakePortBindings()
 	}
 	e.checkSysProxyDrift()
@@ -4642,6 +4878,9 @@ func (e *Engine) RestoreSystemProxySync() {
 	e.proxyDrifted.Store(false)
 	e.mu.Unlock()
 
+	if err := RestoreWinINETAfterTun(e.tunWinINETBackupPath()); err != nil {
+		e.Logf("Restore WinINET/PAC warning: %v", err)
+	}
 	expected := ""
 	if applied {
 		expected = httpAddr
@@ -5155,6 +5394,7 @@ func (e *Engine) statusSnapshot(tab string, includeHistory bool, fullCompat bool
 		"config_load_err":         e.ConfigLoadError(),
 		"chain_proxy":             e.ChainProxy(),
 		"port_bindings":           e.PortBindingsStatus(),
+		"local_proxy":             e.LocalProxyStatus(),
 	}
 	if includeHistory {
 		out["history"] = histCopy
@@ -5231,14 +5471,14 @@ func (e *Engine) ClashYAML() string {
 	}
 	host, portStr, err := net.SplitHostPort(socks)
 	if err != nil {
-		host, portStr = "127.0.0.1", "10808"
+		host, portStr = "127.0.0.1", strconv.Itoa(DefaultSocksPort)
 	}
 	if host == "" || host == "0.0.0.0" {
 		host = "127.0.0.1"
 	}
 	port, _ := strconv.Atoi(portStr)
 	if port <= 0 {
-		port = 10808
+		port = DefaultSocksPort
 	}
 	name := l.Remark
 	if name == "" {
@@ -5258,14 +5498,20 @@ func (e *Engine) Close() {
 	e.mu.Lock()
 	socksSrv := e.socksSrv
 	httpSrv := e.httpSrv
+	intSrv := e.internalTunSrv
 	e.socksSrv = nil
 	e.httpSrv = nil
+	e.internalTunSrv = nil
+	e.internalTunAddr = ""
 	e.mu.Unlock()
 	if socksSrv != nil {
 		_ = socksSrv.Close()
 	}
 	if httpSrv != nil {
 		_ = httpSrv.Close()
+	}
+	if intSrv != nil {
+		_ = intSrv.Close()
 	}
 	e.closeChainDoHClient()
 	e.closePortBindings()

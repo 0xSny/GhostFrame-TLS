@@ -733,6 +733,9 @@ func (r *Router) evaluateStaticWithMeta(mode RouteMode, hostport string, meta Ro
 		return ActionProxy, OutboundDefault, "mode:global", false
 
 	default: // RouteRule
+		if IsProtectedProxyDomain(hostLower) {
+			return ActionProxy, OutboundDefault, "proxy:ai", false
+		}
 		ip := net.ParseIP(host)
 		if rule, ok := r.matchCustomRule(hostLower, ip, dstPort, procLower); ok {
 			return rule.Action, rule.Outbound, rule.Tag, false
